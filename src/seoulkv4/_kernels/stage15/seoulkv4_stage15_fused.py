@@ -100,6 +100,8 @@ def build_stage15(
     core_points=None,
     debug_snapshots=False,
     posting_lists=None,
+    static_postings=None,
+    device_postings=None,
 ):
     """Build the sole production Stage-1.5 program.
 
@@ -122,9 +124,7 @@ def build_stage15(
             "require context divisible by 4, N15 divisible by W*G*32, and M15<=N15"
         )
     if m15 != 2048 or n15 // workers < m15:
-        raise ValueError(
-            "native TopK-XL Stage 1.5 requires M15=2048 and LOCAL>=M15"
-        )
+        raise ValueError("native TopK-XL Stage 1.5 requires M15=2048 and LOCAL>=M15")
     if not 0 < union_m15 <= m15 or union_m15 % 16:
         raise ValueError("union_m15 must be an aligned value in (0, M15]")
 
@@ -148,6 +148,8 @@ def build_stage15(
         minimum=m15,
         groups=groups,
         diagnostics=debug_snapshots,
+        prepacked=static_postings,
+        device_blocks=device_postings,
     )
     prefix2, candidates, cluster_ids = (
         ingest["prefix"],

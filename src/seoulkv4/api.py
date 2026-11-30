@@ -22,8 +22,6 @@ class SeoulKV4:
         self,
         *,
         device,
-        k: torch.Tensor,
-        v: torch.Tensor,
         index: SeoulKV4Index,
         config: SeoulKV4Config | None = None,
     ):
@@ -39,18 +37,9 @@ class SeoulKV4:
             raise ValueError(
                 "unsupported context for the fixed SeoulKV4 candidate/tag profile"
             )
-        for name, value in (("K", k), ("V", v)):
-            if (
-                not isinstance(value, torch.Tensor)
-                or value.device.type != "cpu"
-                or value.dtype != torch.bfloat16
-                or tuple(value.shape) != (4, context, 256)
-            ):
-                raise ValueError(f"expected CPU BF16 {name} [4,{context},256]")
-        index._check_keys(k)
+        index._acquire(device)
         self._device = device
         self._index = index
-        self._host_kv = (k, v)
         self._args = _KernelOptions(
             context, self._config.stage15_capacity, self._config.debug
         )
@@ -104,9 +93,8 @@ class SeoulKV4:
         if self._state is None:
             self._tt = _runtime._ttnn()
             self._state = _runtime.initialize(
-                self._tt, self._device, *self._host_kv, q, self._index, self._args
+                self._tt, self._device, q, self._index, self._args
             )
-            self._host_kv = None
         self._bind_query(q)
         return self._run_bound()
 
@@ -142,7 +130,8 @@ class SeoulKV4:
             self.synchronize()
         finally:
             self._closed = True
-            self._state = self._host_kv = self._index = None
+            self._index._release()
+            self._state = self._index = None
             self._tt = self._device = None
 
     def __enter__(self):

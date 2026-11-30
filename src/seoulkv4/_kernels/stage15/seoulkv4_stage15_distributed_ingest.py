@@ -10,7 +10,6 @@ import math
 
 import torch
 from seoulkv4._kernels.stage15.abi import StandaloneIngestSemaphore as SEM
-from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
 from seoulkv4._kernels.stage15.abi import StandaloneIngestCB, INGEST_CT
 from seoulkv4._kernels.codegen import stage15 as source_codegen
@@ -50,7 +49,9 @@ def compact_shard_layout(unique, shard, workers=6, group=4):
     return counts, offsets, total
 
 
-SOURCE = INGEST_CT.cpp_defines("SKV4_ARG_INGEST_CT") + r"""
+SOURCE = (
+    INGEST_CT.cpp_defines("SKV4_ARG_INGEST_CT")
+    + r"""
 #include "api/dataflow/dataflow_api.h"
 constexpr uint32_t NC = get_compile_time_arg_val(0), CTX = get_compile_time_arg_val(1);
 constexpr uint32_t CAP = get_compile_time_arg_val(2), FW = get_compile_time_arg_val(3);
@@ -491,6 +492,7 @@ void kernel_main() {
     /*@DI_OUTPUT_E*/
 }
 """
+)
 
 
 def posting_bound(offsets, selected_clusters):
@@ -505,7 +507,11 @@ def layout(nc, fw, capacity, workers, block, *, posting_capacity=None):
     local = math.ceil((fw - 16) / workers)
     # A cluster block includes 8B of token/mate metadata per 64B prefix.
     # Even with aligned metadata, floor(block/72) bounds the posting count.
-    idcap = local * (block // (64 + 2 * 4)) if posting_capacity is None else posting_capacity
+    idcap = (
+        local * (block // (64 + 2 * 4))
+        if posting_capacity is None
+        else posting_capacity
+    )
     idbytes = math.ceil(idcap * 4 / 64) * 64
     mw = math.ceil(math.ceil(nc / 32) / (workers * 16)) * 16
     own = math.ceil((capacity // 64) / workers) * 64
@@ -535,6 +541,8 @@ def build(
     minimum=2048,
     groups,
     diagnostics=True,
+    prepacked=None,
+    device_blocks=None,
 ):
     from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
 
@@ -550,10 +558,25 @@ def build(
         raise ValueError("capacity must form 32-key-aligned scorer segments")
     if len({p for g in groups for p in g}) != sum(map(len, groups)):
         raise ValueError("overlapping groups")
-    if token_prefix.device.type != "cpu":
-        raise ValueError("prefill prefixes must be CPU tensors")
-    host = token_prefix.reshape(len(cells), cells[0]["context"], 64)
-    packs = [pack_cluster_blocks(c, p, include_mates=True) for c, p in zip(cells, host)]
+    host = (
+        None
+        if token_prefix is None
+        else token_prefix.reshape(len(cells), cells[0]["context"], 64)
+    )
+    if prepacked is None:
+        if host is None or host.device.type != "cpu":
+            raise ValueError("prefill prefixes must be CPU tensors")
+        packs = [
+            pack_cluster_blocks(c, p, include_mates=True) for c, p in zip(cells, host)
+        ]
+    else:
+        packs = prepacked
+        if (
+            len(packs) != len(cells)
+            or device_blocks is None
+            or len(device_blocks) != len(cells)
+        ):
+            raise ValueError("precomputed posting blocks must match the index cells")
     specs = []
     for c, h, g, pack in zip(cells, cluster_ids, groups, packs):
         if not g:
@@ -566,7 +589,11 @@ def build(
         # Deduplication only decreases this count; no runtime truncation occurs.
         posting_capacity = posting_bound(c["offsets"], local)
         local, scratch = layout(
-            len(c["offsets"]) - 1, fw, capacity, len(g), block,
+            len(c["offsets"]) - 1,
+            fw,
+            capacity,
+            len(g),
+            block,
             posting_capacity=posting_capacity,
         )
         if scratch > 750000:
@@ -609,19 +636,27 @@ def build(
     ):
         fw, block, local, scratch, posting_capacity = spec
         st = pack["stats"]
-        d = tt.from_torch(
-            pack["descriptors"],
-            device=device,
-            dtype=tt.uint32,
-            layout=tt.ROW_MAJOR_LAYOUT,
-            memory_config=tt.L1_MEMORY_CONFIG,
+        d = (
+            device_blocks[slot]["descriptors"]
+            if device_blocks is not None
+            else tt.from_torch(
+                pack["descriptors"],
+                device=device,
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                memory_config=tt.L1_MEMORY_CONFIG,
+            )
         )
-        b = tt.from_torch(
-            pack["pages"],
-            device=device,
-            dtype=tt.uint8,
-            layout=tt.ROW_MAJOR_LAYOUT,
-            memory_config=tt.DRAM_MEMORY_CONFIG,
+        b = (
+            device_blocks[slot]["pages"]
+            if device_blocks is not None
+            else tt.from_torch(
+                pack["pages"],
+                device=device,
+                dtype=tt.uint8,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                memory_config=tt.DRAM_MEMORY_CONFIG,
+            )
         )
         io = [h, d, b, ids, prefix, status]
         from seoulkv4._kernels.stage15.abi import INGEST_CT, ingest_runtime

@@ -31,29 +31,38 @@ from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 # k and v: CPU BF16 [4, T, 256]; k is post-RoPE
 # q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, 256], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
-# Optionally save and reuse this index without clustering again:
-# index.dump("stage1_index.npz")
-# index = SeoulKV4Index.load("stage1_index.npz")
-with SeoulKV4(device=device, k=k, v=v, index=index,
+del k, v  # The index owns all static summaries and quantized K/V records.
+# index.dump("cache_index.npz")
+# index = SeoulKV4Index.load("cache_index.npz")
+with SeoulKV4(device=device, index=index,
               config=SeoulKV4Config()) as attention:
     attention.run(q0)                       # builds workspace on first use
     y = attention.run(q1).to_torch()          # CPU BF16 [1, 1, 16, 256]
+index.close()                                # after all attention instances
 ```
 
 `build()` clusters the retrieval zone of K with PyTorch, then packs the
-centroids and spill-2 posting lists into the same in-memory format as `load()`.
-It needs no Q, TTNN, or file. V is optional and is only checked for matching
-shape, dtype, and device. Clustering runs on CPU by default; use
+centroids, spill-2 posting blocks, key bit planes and FP8 K/V records into a
+complete static artifact. Both K and V are required; neither original tensor
+is retained. It needs no Q, TTNN, or file. Clustering runs on CPU by default; use
 `build_device="cuda:0"` to run it on a PyTorch CUDA device. The returned index
 is CPU-resident in either case. Set one `nprobe` for all heads or pass four
 values; the native selectors require multiples of 16 between 16 and 512,
-bounded by the number of centroids. The default is 384; the first decode
+bounded by the number of centroids. The default is 256; the first decode
 still checks that the actual candidate pool fits the Stage-1.5 budget.
 
-`dump(path)` writes the index to the given path as a static NPZ. It stores
-the Stage-I summary and K fingerprints. K, V, and Q themselves are supplied
-separately when running attention. `load()` accepts both these files and
-existing grouped Stage-I fixtures.
+`dump(path)` writes all summaries and quantized K/V to a version-5 NPZ.
+`load()` restores it without original K/V or clustering. Older Stage-I-only
+files require explicit conversion with
+`SeoulKV4Index.from_legacy(path, k, v)`, which packs missing data without
+rerunning clustering. TT-Metal index building is not implemented yet.
+
+The index uploads static buffers once on first use, or explicitly with
+`index.to(device)`. Sequential attention instances on that device reuse them.
+`attention.close()` releases execution workspace; `index.close()` releases
+the static buffers after all attention instances are closed. The caller
+keeps the device open. One index can be materialized on only one MeshDevice;
+load a separate copy for another device.
 
 `run(q)` also accepts a BF16 TTNN tensor on the borrowed single-board device,
 including row-major/tile and interleaved/sharded layouts. The first call can

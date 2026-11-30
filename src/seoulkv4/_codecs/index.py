@@ -131,9 +131,9 @@ def _load_archive(path, *, allow_index):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"]))
         version = meta["version"]
-        if version not in (1, 2, VERSION, _INDEX_VERSION):
+        if version not in (1, 2, VERSION, _INDEX_VERSION, 5):
             raise ValueError("unsupported Stage-I fixture version")
-        static = version == _INDEX_VERSION
+        static = version >= _INDEX_VERSION
         if static and not allow_index:
             raise ValueError(
                 "this Stage-I index has no replay query; use SeoulKV4Index.load()"
@@ -184,12 +184,12 @@ def _archive_arrays(cells, meta, *, version):
     for i, cell in enumerate(cells):
         scalar = {}
         for name, value in cell.items():
-            if version == _INDEX_VERSION and name in QUERY_FIELDS:
+            if version >= _INDEX_VERSION and name in QUERY_FIELDS:
                 continue
             if isinstance(value, torch.Tensor):
                 key = f"{i}_{name}"
                 if value.dtype == torch.bfloat16:
-                    if version == _INDEX_VERSION:
+                    if version >= _INDEX_VERSION:
                         # NumPy has no native BF16 dtype. Store its raw words
                         # with a manifest so load can restore the exact dtype.
                         value = value.view(torch.int16)
@@ -201,7 +201,7 @@ def _archive_arrays(cells, meta, *, version):
                 scalar[name] = value
         rows.append(scalar)
     metadata = dict(meta, version=version, cells=rows)
-    if version == _INDEX_VERSION:
+    if version >= _INDEX_VERSION:
         metadata["bf16_arrays"] = bf16
     data["metadata"] = np.array(json.dumps(metadata))
     return data

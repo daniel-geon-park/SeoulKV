@@ -15,9 +15,6 @@ from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
 
 import torch
 
-from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
-    prepack_upper,
-)
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
 from seoulkv4._kernels.stage1_coarse.configuration import consolidate
@@ -180,6 +177,7 @@ def build_cell(
     external_query=None,
     external_norm=None,
     wait_query=False,
+    static_buffers=None,
 ):
     """Build one dense cell scorer over a fixed, disjoint worker group."""
     if debug_heads and not select:
@@ -190,33 +188,15 @@ def build_cell(
     if not points or len(points) != len(set(points)) or len(points) > chunks:
         raise ValueError("coarse scoring needs distinct workers, at most one per chunk")
 
-    upper = torch.zeros((padded, 64), dtype=torch.uint8)
-    upper[:ncentroids] = cell["upper"]
-    upper = _upload(tt, device, prepack_upper(upper).reshape(-1, 4096), tt.uint8)
+    if static_buffers is None:
+        from seoulkv4._payload import coarse_arrays
 
-    scales_per_centroid = torch.zeros(padded, dtype=torch.float32)
-    scales_per_centroid[:ncentroids] = cell["scale"].float() / 4
-    if not torch.equal(
-        scales_per_centroid.reshape(chunks, 32),
-        scales_per_centroid.reshape(chunks, 32)[:, :1].expand(-1, 32),
-    ):
-        raise ValueError("Stage-I coarse requires one shared scale per 32 centroids")
-    scales = torch.zeros((chunks, 16), dtype=torch.float32)
-    scales[:, 0] = scales_per_centroid.reshape(chunks, 32)[:, 0]
-    scales = _upload(
-        tt,
-        device,
-        scales.contiguous().view(torch.uint8).reshape(-1, 64),
-        tt.uint8,
-    )
-
-    residual = torch.zeros(padded, dtype=torch.bfloat16)
-    residual[:ncentroids] = cell["coarse_residual_norm"].bfloat16()
-    residual = _upload(
-        tt,
-        device,
-        residual.contiguous().view(torch.uint8).reshape(-1, 64),
-        tt.uint8,
+        static_buffers = {
+            name: _upload(tt, device, value, tt.uint8)
+            for name, value in coarse_arrays(cell).items()
+        }
+    upper, scales, residual = (
+        static_buffers[name] for name in ("upper", "scales", "residual")
     )
     qnorm = external_norm
     if qnorm is None:
@@ -438,6 +418,7 @@ def build_all(
     external_queries=None,
     external_norms=None,
     wait_query=False,
+    static_buffers=None,
 ):
     """Build four disjoint cell scorers as one TT program."""
     if len(cells) != len(groups):
@@ -456,11 +437,12 @@ def build_all(
             group,
             select=select,
             debug_heads=debug_heads,
-            external_query=None
-            if external_queries is None
-            else external_queries[index],
+            external_query=(
+                None if external_queries is None else external_queries[index]
+            ),
             external_norm=None if external_norms is None else external_norms[index],
             wait_query=wait_query,
+            static_buffers=None if static_buffers is None else static_buffers[index],
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

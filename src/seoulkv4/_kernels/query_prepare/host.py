@@ -61,6 +61,7 @@ def build(
     core_points=None,
     consumer_groups=None,
     consumer_ready_semaphore=0,
+    static_scale=None,
 ):
     if tuple(scales.shape) != (4, 256) or len(lambdas) != 4:
         raise ValueError("QueryPrepare supports GQA4x4, dimension256 only")
@@ -79,12 +80,16 @@ def build(
     # A physical page is a whole four-head group, not one head. The public Q
     # view is unchanged; this storage-only reshape makes the bulk read legal.
     raw = allocate((1, 1, 4, 1024), dram=True)
-    scale = tt.from_torch(
-        prepack_scale_tiles(scales),
-        dtype=tt.uint8,
-        layout=tt.ROW_MAJOR_LAYOUT,
-        device=device,
-        memory_config=tt.L1_MEMORY_CONFIG,
+    scale = (
+        static_scale
+        if static_scale is not None
+        else tt.from_torch(
+            prepack_scale_tiles(scales),
+            dtype=tt.uint8,
+            layout=tt.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=tt.L1_MEMORY_CONFIG,
+        )
     )
     zeros = tt.from_torch(
         torch.zeros(1, abi.SCRATCH_BYTES, dtype=torch.uint8),

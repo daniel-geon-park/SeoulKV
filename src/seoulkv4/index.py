@@ -1,4 +1,4 @@
-"""Build or load a grouped Stage-I index without importing TTNN."""
+"""Build or load a complete static cache/index without importing TTNN."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ from pathlib import Path
 
 import torch
 
+from seoulkv4 import _payload
+from seoulkv4._codecs import complete
 from seoulkv4._codecs.index import (
     QUERY_FIELDS,
-    dump_index,
     fingerprint,
     load_index,
     require_group_scale_cell,
@@ -38,9 +39,9 @@ def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
 
 
 class SeoulKV4Index:
-    """Query-independent CPU index for four ordered KV heads."""
+    """Own every static retrieval summary and FP8 K/V record for one cache."""
 
-    def __init__(self, cells, metadata):
+    def __init__(self, cells, metadata, *, payload):
         if len(cells) != 4:
             raise ValueError("SeoulKV4 requires four ordered index cells")
         self._zones = AttentionZones.from_fixture(
@@ -56,13 +57,34 @@ class SeoulKV4Index:
             for cell in cells
         )
         self._nprobe_source = metadata.get("nprobe_source")
+        self._payload = payload
+        context = self._zones.context
+        if payload["kv8"].dtype != torch.uint8 or tuple(payload["kv8"].shape) != (
+            4,
+            1,
+            context,
+            512,
+        ):
+            raise ValueError("invalid FP8 attention record payload")
+        for name, shape, dtype in (
+            ("scales", (4, 256), torch.float32),
+            ("residual2", (4 * context, 64), torch.uint8),
+            ("residual4", (4 * context, 128), torch.uint8),
+        ):
+            if tuple(payload[name].shape) != shape or payload[name].dtype != dtype:
+                raise ValueError(f"invalid static payload: {name}")
+        if any(len(payload[name]) != 4 for name in ("coarse", "fine", "postings")):
+            raise ValueError("four static cell payloads required")
+        self._device = self._tt = self._device_payload = None
+        self._borrowers = 0
+        self._closed = False
 
     @classmethod
     def load(
         cls, path: str | Path, *, nprobe: int | Sequence[int] | None = None
     ) -> SeoulKV4Index:
-        """Read an index, discarding legacy Q and optionally overriding its probe budget."""
-        cells, metadata = load_index(path)
+        """Read a complete artifact; Stage-I-only files need from_legacy()."""
+        cells, metadata, payload = complete.load(path)
         if nprobe is not None:
             if len(cells) != 4:
                 raise ValueError("SeoulKV4 requires four ordered index cells")
@@ -71,17 +93,40 @@ class SeoulKV4Index:
             )
             cells = [dict(cell, p=p) for cell, p in zip(cells, probes, strict=True)]
             metadata = dict(metadata, nprobe_source="load override")
-        return cls(cells, metadata)
+        return cls(cells, metadata, payload=payload)
+
+    @classmethod
+    def from_legacy(cls, path, k, v, *, nprobe=None):
+        """Complete an old Stage-I archive using original K/V, without clustering."""
+        cls._validate_kv(k, v)
+        cells, metadata = load_index(path)
+        if len(cells) != 4 or any(c["context"] != k.shape[1] for c in cells):
+            raise ValueError("legacy index and K/V context mismatch")
+        for head, cell in enumerate(cells):
+            if fingerprint(k[head]) != cell["key_hash"]:
+                raise ValueError(f"Stage-I index K fingerprint mismatch at cell {head}")
+        if nprobe is not None:
+            probes = _probe_counts(nprobe, min(len(c["centroids"]) for c in cells))
+            cells = [dict(c, p=p) for c, p in zip(cells, probes)]
+            metadata = dict(metadata, nprobe_source="load override")
+        cells = [
+            {name: value for name, value in c.items() if name not in QUERY_FIELDS}
+            for c in cells
+        ]
+        return cls(cells, metadata, payload=_payload.build(cells, k, v))
 
     def dump(self, path: str | Path) -> None:
-        """Save the static index as an NPZ that `load()` can reopen."""
-        dump_index(path, self._cells, {"nprobe_source": self._nprobe_source})
+        """Save all summaries and FP8 K/V, without requiring original inputs."""
+        self._require_open()
+        complete.dump(
+            path, self._cells, {"nprobe_source": self._nprobe_source}, self._payload
+        )
 
     @classmethod
     def build(
         cls,
         k: torch.Tensor,
-        v: torch.Tensor | None = None,
+        v: torch.Tensor,
         *,
         sink: int = 128,
         local: int = 256,
@@ -90,28 +135,8 @@ class SeoulKV4Index:
         seed: int = 0,
         build_device: str | torch.device = "cpu",
     ) -> SeoulKV4Index:
-        """Index CPU BF16 post-RoPE K [4,T,256] with the existing Stage-I codec.
-
-        V, when supplied, is checked for matching layout and dtype. Only K
-        contributes to the index. PyTorch may cluster on CPU or CUDA; the
-        returned index is always CPU-resident and contains no query or V data.
-        """
-        if not (
-            isinstance(k, torch.Tensor)
-            and k.device.type == "cpu"
-            and k.dtype == torch.bfloat16
-            and k.ndim == 3
-            and k.shape[0] == 4
-            and k.shape[2] == 256
-        ):
-            raise ValueError("expected CPU BF16 post-RoPE K [4,T,256]")
-        if v is not None and not (
-            isinstance(v, torch.Tensor)
-            and v.device == k.device
-            and v.dtype == k.dtype
-            and v.shape == k.shape
-        ):
-            raise ValueError("V must match K's shape, dtype, and CPU device")
+        """Build a complete host artifact from CPU BF16 K/V [4,T,256]."""
+        cls._validate_kv(k, v)
         context = k.shape[1]
         if not 6400 <= context <= 524288 or context % 4:
             raise ValueError("unsupported context for the fixed SeoulKV4 profile")
@@ -157,12 +182,84 @@ class SeoulKV4Index:
             )
             for head, p in enumerate(probes)
         ]
-        return cls(cells, {"nprobe_source": "explicit (build)"})
+        return cls(
+            cells,
+            {"nprobe_source": "explicit (build)"},
+            payload=_payload.build(cells, k, v),
+        )
 
-    def _check_keys(self, k):
-        for i, cell in enumerate(self._cells):
-            if fingerprint(k[i]) != cell["key_hash"]:
-                raise ValueError(f"Stage-I index K fingerprint mismatch at cell {i}")
+    @staticmethod
+    def _validate_kv(k, v):
+        if not (
+            isinstance(k, torch.Tensor)
+            and k.device.type == "cpu"
+            and k.dtype == torch.bfloat16
+            and k.ndim == 3
+            and k.shape[0] == 4
+            and k.shape[2] == 256
+        ):
+            raise ValueError(
+                "expected CPU BF16 post-RoPE K [4,T,256]; TT build is not implemented"
+            )
+        if not (
+            isinstance(v, torch.Tensor)
+            and v.device == k.device
+            and v.dtype == k.dtype
+            and v.shape == k.shape
+        ):
+            raise ValueError("V must match K's shape, dtype, and CPU device")
+        if not torch.isfinite(k).all() or not torch.isfinite(v).all():
+            raise ValueError("K/V must be finite")
+
+    def _require_open(self):
+        if self._closed:
+            raise RuntimeError("SeoulKV4Index is closed")
+
+    def _acquire(self, device):
+        self._require_open()
+        if self._device is not None and self._device.id() != device.id():
+            raise ValueError("index is materialized on another MeshDevice")
+        self._borrowers += 1
+
+    def _release(self):
+        self._borrowers -= 1
+
+    def _materialize(self, tt, device):
+        self._require_open()
+        if self._device is not None:
+            if self._device.id() != device.id():
+                raise ValueError("index is materialized on another MeshDevice")
+            return self._device_payload
+        buffers = _payload.upload(tt, device, self._payload)
+        self._tt, self._device, self._device_payload = tt, device, buffers
+        return buffers
+
+    def to(self, device):
+        """Materialize static buffers once on the borrowed device; return self."""
+        self._require_open()
+        from seoulkv4._runtime import _ttnn
+
+        self._materialize(_ttnn(), device)
+        return self
+
+    def close(self):
+        if self._closed:
+            return
+        if self._borrowers:
+            raise RuntimeError("close all SeoulKV4 borrowers before closing the index")
+        if self._device is not None:
+            self._tt.synchronize_device(self._device)
+        self._device_payload = self._tt = self._device = self._payload = self._cells = (
+            None
+        )
+        self._closed = True
+
+    def __enter__(self):
+        self._require_open()
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     def _live_cells(self, q=None):
         """Private per-instance descriptors; the selector receives live device tags."""
@@ -185,6 +282,7 @@ class SeoulKV4Index:
         ]
 
     def metadata(self) -> dict:
+        self._require_open()
         return {
             **self._zones.metadata(),
             "summary_codec": "group-scale-32-v1",
@@ -192,4 +290,7 @@ class SeoulKV4Index:
             "lambda": [float(cell["lam"]) for cell in self._cells],
             "key_hashes": [cell["key_hash"] for cell in self._cells],
             "nprobe_source": self._nprobe_source,
+            "complete": True,
+            "format_version": complete.VERSION,
+            "materialized": self._device is not None,
         }

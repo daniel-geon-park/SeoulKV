@@ -316,6 +316,7 @@ def build(
     dynamic_external=False,
     shared_upper=None,
     external_query=None,
+    static_buffers=None,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     selected = selected.long()
@@ -353,9 +354,14 @@ def build(
             prepack_fine_lower,
         )
 
-        lower_value = prepack_fine_lower(lower_value)
+        if static_buffers is None:
+            lower_value = prepack_fine_lower(lower_value)
         query_order = fine_coordinate_order()
-    lower = upload(lower_value, tt.uint8, dram=True)
+    lower = (
+        upload(lower_value, tt.uint8, dram=True)
+        if static_buffers is None
+        else static_buffers["lower"]
+    )
     if cell.get("centroid_codec") != "fp16-scale-odd-v1":
         raise ValueError(
             "convert the reference cell with upgrade_cell before Fine construction"
@@ -372,8 +378,12 @@ def build(
     if not torch.equal(group_scales, scales[:, 0]):
         raise ValueError("Fine group-scale table disagrees with the reference view")
     group_scales = torch.nn.functional.pad(group_scales, (0, (-len(group_scales)) % 16))
-    tables = upload(
-        group_scales.contiguous().view(torch.uint8).reshape(-1, 64), tt.uint8
+    tables = (
+        static_buffers["tables"]
+        if static_buffers is not None
+        else upload(
+            group_scales.contiguous().view(torch.uint8).reshape(-1, 64), tt.uint8
+        )
     )
     if external_tags is None:
         ids = torch.zeros(n, dtype=torch.int32)
@@ -640,6 +650,7 @@ def build_all(
     dynamic_external=False,
     shared_upper=None,
     external_queries=None,
+    static_buffers=None,
 ):
     """Single-program, disjoint-cell scorer/decoder correctness checkpoint."""
     if len(cells) != len(groups):
@@ -665,9 +676,10 @@ def build_all(
             external_tags=None if external_tags is None else external_tags[index],
             dynamic_external=dynamic_external,
             shared_upper=None if shared_upper is None else shared_upper[index],
-            external_query=None
-            if external_queries is None
-            else external_queries[index],
+            external_query=(
+                None if external_queries is None else external_queries[index]
+            ),
+            static_buffers=None if static_buffers is None else static_buffers[index],
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

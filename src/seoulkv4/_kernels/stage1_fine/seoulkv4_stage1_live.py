@@ -81,7 +81,7 @@ def _read_handoff(tt, cells, coarse_states, fine_states, args):
     return coarse_tags, selected, pools, counts, padded
 
 
-def prepare(tt, device, k, q, args, *, index):
+def prepare(tt, device, q, args, *, index, static_buffers):
     """Build both Stage-I programs before observing any runtime survivor count."""
     if (args.n_conc, args.seq_len, args.n_kv_heads, args.n_heads) != (1, 1, 4, 16):
         raise ValueError("live Stage I currently supports c1/seq1/GQA4x4 only")
@@ -96,12 +96,13 @@ def prepare(tt, device, k, q, args, *, index):
     prepared_query = query_prepare.build(
         tt,
         device,
-        k.float().abs().amax(dim=1).clamp_min(1e-9),
+        index._payload["scales"],
         [cell["lam"] for cell in live_cells],
         profile=os.environ.get("SKV4_QUERY_PREPARE_PROFILE", "0") == "1",
         core_points=query_points,
         consumer_groups=coarse_groups,
         consumer_ready_semaphore=int(CoarseSemaphore.QUERY_READY),
+        static_scale=static_buffers["query_scales"],
     )
     query_prepare.bind(tt, prepared_query, q)
     coarse = build_coarse(
@@ -114,6 +115,7 @@ def prepare(tt, device, k, q, args, *, index):
         external_queries=prepared_query["coarse"],
         external_norms=prepared_query["norm"],
         wait_query=True,
+        static_buffers=static_buffers["coarse"],
     )
     qp = prepared_query["program"]
     cp = coarse["descriptor"]
@@ -142,6 +144,7 @@ def prepare(tt, device, k, q, args, *, index):
         dynamic_external=True,
         shared_upper=upper_tensors,
         external_queries=prepared_query["fine"],
+        static_buffers=static_buffers["fine"],
     )
 
     # Untimed initialization supplies host references/capacity checks only.

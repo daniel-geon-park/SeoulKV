@@ -2,9 +2,7 @@
 
 import os
 
-import torch
-
-from seoulkv4._codecs.keys import _stage15_key_codec, encode_planes
+from seoulkv4 import _payload
 from seoulkv4._kernels.query_prepare import abi as query_prepare_abi
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
 from seoulkv4._kernels.stage15 import seoulkv4_stage15_fused as fused_stage15
@@ -33,63 +31,37 @@ def _chain_mark(message):
         print(f"[skv4-chain] {message}", flush=True)
 
 
-def initialize(ttnn, device, k, v, q, index, args):
-    context, d = k.shape[1], k.shape[-1]
+def initialize(ttnn, device, q, index, args):
+    context, d = index._zones.context, 256
     group = args.n_heads // args.n_kv_heads
     slots = args.n_conc * args.n_kv_heads
     n = group * args.skv4_stage15_union_m
 
-    stage1_state = stage1_live.prepare(ttnn, device, k, q, args, index=index)
+    static = index._materialize(ttnn, device)
+    stage1_state = stage1_live.prepare(
+        ttnn, device, q, args, index=index, static_buffers=static
+    )
     stage15_candidates = stage1_state["candidates"]
     candidates = stage15_candidates
     stage15_lookup = None
     stage15_cluster_lookup = stage1_state["cluster_ids"]
 
-    encoded = encode_planes(_stage15_key_codec(k), args.n_conc, args.n_kv_heads)
     stage16_inputs = {
-        "residual2": ttnn.from_torch(
-            encoded["residual2"].reshape(1, 1, slots * context, d // 4),
-            device=device,
-            dtype=ttnn.uint8,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        ),
-        "residual4": ttnn.from_torch(
-            encoded["residual4"].reshape(1, 1, slots * context, d // 2),
-            device=device,
-            dtype=ttnn.uint8,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        ),
+        "residual2": static["residual2"],
+        "residual4": static["residual4"],
+        "prefix2": None,
     }
     # Stage1.5 prefill duplicates upper bits into cluster blocks; do not
     # upload or retain a second token-major GDDR copy.
-    stage16_inputs["prefix2"] = encoded["prefix2_token"]
     if args.skv4_debug_indices:
         # Debug-only host reference. Production keeps the stage-start
         # cluster gather in distributed L1.
-        stage16_inputs["reference_prefix2_token"] = encoded["prefix2_token"]
+        prefix = _payload.reference_prefix(index._cells, index._payload)
+        stage16_inputs["prefix2"] = prefix
+        stage16_inputs["reference_prefix2_token"] = prefix.reshape(slots * context, 64)
     prepared_query = stage1_state["query_prepare"]
     stage16_inputs["q15"] = prepared_query["stage15"]
-    del encoded
-
-    # sparse_sdpa stores V in the leading columns and K in the trailing
-    # columns.  Q=[0,q] therefore computes ordinary attention and returns V.
-    kv_one = torch.cat((v, k), dim=-1)
-    kv_host = (
-        kv_one.unsqueeze(0)
-        .expand(args.n_conc, -1, -1, -1)
-        .reshape(slots, 1, context, 2 * d)
-        .float()
-        .contiguous()
-    )
-    kv8 = ttnn.from_torch(
-        kv_host,
-        device=device,
-        dtype=ttnn.fp8_e4m3,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
+    kv8 = static["kv8"]
     # One compact L1 Q allocation serves every slot. The attention reader
     # uses global (slot,head) rows and builds its padded CB locally.
     q_sparse = [prepared_query["compact"]] * slots
@@ -109,6 +81,8 @@ def initialize(ttnn, device, k, v, q, index, args):
         workers=args.skv4_stage15_workers,
         debug_snapshots=args.skv4_debug_indices,
         posting_lists=stage1_state["cells"],
+        static_postings=index._payload["postings"],
+        device_postings=static["postings"],
     )
     lookup = selector15["ids"]
     # The common per-head-control ABI still reserves this accessor. Union
