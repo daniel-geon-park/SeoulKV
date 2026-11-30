@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from seoulkv4 import _runtime
@@ -9,9 +11,12 @@ from seoulkv4.config import SeoulKV4Config, _KernelOptions
 from seoulkv4.index import SeoulKV4Index
 from seoulkv4.result import DecodeResult
 
+if TYPE_CHECKING:
+    import ttnn
+
 
 class SeoulKV4:
-    """Static-cache PoC. Call run with a fresh CPU BF16 post-RoPE query."""
+    """Static-cache PoC accepting CPU or same-device TTNN BF16 post-RoPE Q."""
 
     def __init__(
         self,
@@ -55,14 +60,18 @@ class SeoulKV4:
         self._closed = False
 
     @staticmethod
-    def _validate_query(q):
-        if (
-            not isinstance(q, torch.Tensor)
-            or q.device.type != "cpu"
-            or q.dtype != torch.bfloat16
-            or tuple(q.shape) != (1, 1, 16, 256)
-        ):
-            raise ValueError("expected CPU BF16 Q [1,1,16,256]")
+    def _validate_query(q, *, device=None):
+        if isinstance(q, torch.Tensor):
+            if (
+                q.device.type != "cpu"
+                or q.dtype != torch.bfloat16
+                or tuple(q.shape) != (1, 1, 16, 256)
+            ):
+                raise ValueError("expected CPU BF16 Q [1,1,16,256]")
+            return
+        from seoulkv4._kernels.query_prepare.host import validate_device_query
+
+        validate_device_query(_runtime._ttnn(), q, device=device)
 
     def _require_open(self):
         if self._closed:
@@ -79,8 +88,8 @@ class SeoulKV4:
         return self._state is not None
 
     def _bind_query(self, q):
-        # Private benchmark trace bridge: upload stays outside capture/replay.
-        self._validate_query(q)
+        # Private benchmark trace bridge: binding stays outside capture/replay.
+        self._validate_query(q, device=self._device)
         _runtime.bind_query(self._require_initialized(), q, self._args)
 
     def _run_bound(self):
@@ -88,10 +97,10 @@ class SeoulKV4:
         self._generation += 1
         return DecodeResult(self, self._generation)
 
-    def run(self, q: torch.Tensor) -> DecodeResult:
+    def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
         """Build on the first invocation, then bind Q and enqueue without readback."""
         self._require_open()
-        self._validate_query(q)
+        self._validate_query(q, device=self._device)
         if self._state is None:
             self._tt = _runtime._ttnn()
             self._state = _runtime.initialize(

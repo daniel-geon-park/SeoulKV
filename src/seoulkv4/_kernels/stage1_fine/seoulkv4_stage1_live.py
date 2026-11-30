@@ -86,7 +86,10 @@ def prepare(tt, device, k, q, args, *, index):
     if (args.n_conc, args.seq_len, args.n_kv_heads, args.n_heads) != (1, 1, 4, 16):
         raise ValueError("live Stage I currently supports c1/seq1/GQA4x4 only")
     attention_zones = index._zones
-    live_cells = index._live_cells(q)
+    if isinstance(q, torch.Tensor):
+        live_cells = index._live_cells(q)
+    else:
+        live_cells = index._live_cells()
 
     groups = _worker_groups(device)
     coarse_groups, query_points = _overlap_groups(device)

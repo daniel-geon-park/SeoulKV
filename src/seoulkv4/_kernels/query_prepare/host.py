@@ -306,17 +306,58 @@ def build(
     )
 
 
+def validate_device_query(tt, q, *, device=None):
+    """Metadata checks only; do not synchronize, upload or read back a query."""
+    if not isinstance(q, tt.Tensor):
+        raise ValueError("expected a CPU Torch or device TTNN BF16 Q [1,1,16,256]")
+    if tuple(q.shape) != (1, 1, 16, 256) or q.dtype != tt.bfloat16:
+        raise ValueError("expected device BF16 Q [1,1,16,256]")
+    if not tt.is_tensor_storage_on_device(q) or not q.is_allocated():
+        raise ValueError("TTNN Q must have allocated device storage")
+    source = q.device()
+    if len(source.get_device_ids()) != 1:
+        raise ValueError("TTNN Q must belong to a single-board MeshDevice")
+    if device is not None and source.id() != device.id():
+        raise ValueError("TTNN Q must belong to SeoulKV4's borrowed MeshDevice")
+    if q.layout not in (tt.ROW_MAJOR_LAYOUT, tt.TILE_LAYOUT):
+        raise ValueError("TTNN Q must use row-major or tile layout")
+
+
 def bind(tt, state, q):
-    if tuple(q.shape) != (1, 1, 16, 256) or q.dtype != torch.bfloat16:
-        raise ValueError("expected CPU BF16 Q [1,1,16,256]")
-    if q.device.type != "cpu":
-        raise ValueError("the current decodebench input is a host Q tensor")
-    host = tt.from_torch(
-        q.reshape(1, 1, 4, 1024).contiguous(),
-        dtype=tt.bfloat16,
-        layout=tt.ROW_MAJOR_LAYOUT,
-    )
-    tt.copy_host_to_device_tensor(host, state["raw"])
+    if isinstance(q, torch.Tensor):
+        if (
+            tuple(q.shape) != (1, 1, 16, 256)
+            or q.dtype != torch.bfloat16
+            or q.device.type != "cpu"
+        ):
+            raise ValueError("expected CPU BF16 Q [1,1,16,256]")
+        host = tt.from_torch(
+            q.reshape(1, 1, 4, 1024).contiguous(),
+            dtype=tt.bfloat16,
+            layout=tt.ROW_MAJOR_LAYOUT,
+        )
+        tt.copy_host_to_device_tensor(host, state["raw"])
+        state["binding_source"] = "host"
+        state.pop("device_query_buffers", None)
+        return
+
+    validate_device_query(tt, q, device=state["raw"].device())
+    source = q
+    # TTNN handles untilizing/unpadding and sharded-to-interleaved conversion
+    # entirely on the device. Keep our accessor's four 2-KiB pages unchanged.
+    buffers = [q]
+    if tt.is_sharded(source):
+        source = tt.to_memory_config(source, tt.DRAM_MEMORY_CONFIG)
+        buffers.append(source)
+    if source.layout != tt.ROW_MAJOR_LAYOUT:
+        source = tt.to_layout(source, tt.ROW_MAJOR_LAYOUT)
+        buffers.append(source)
+    source = tt.reshape(source, (1, 1, 4, 1024))
+    buffers.append(source)
+    tt.copy(source, state["raw"])
+    # Preserve intermediate allocations for externally captured device copies.
+    state["device_query_buffers"] = tuple(buffers)
+    state["binding_source"] = "device"
 
 
 def readback(tt, state):

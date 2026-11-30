@@ -23,7 +23,7 @@ from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: a single-board TTNN MeshDevice opened by the caller.
 # k and v: CPU BF16 tensors of shape [4, T, 256]. K is already post-RoPE.
-# q0 and q1: post-RoPE CPU BF16 tensors of shape [1, 1, 16, 256].
+# q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, 16, 256].
 index = SeoulKV4Index.build(k, v)
 # To reuse an index, save it with index.dump("stage1_index.npz") and
 # reopen it with SeoulKV4Index.load("stage1_index.npz").
@@ -113,7 +113,7 @@ class SeoulKV4:
         config: SeoulKV4Config | None = None,
     ): ...
 
-    def run(self, q: torch.Tensor) -> "DecodeResult": ...
+    def run(self, q: torch.Tensor | ttnn.Tensor) -> "DecodeResult": ...
     def synchronize(self) -> None: ...
     def metadata(self) -> dict: ...
     def debug_snapshot(self) -> dict: ...
@@ -125,20 +125,30 @@ class SeoulKV4:
 
 **Inputs and ownership.** The caller opens and owns the TTNN MeshDevice.
 K and V are CPU BF16 tensors of shape `[4, T, 256]`. Each `run(q)` takes a
-CPU BF16 tensor of shape `[1, 1, 16, 256]`. Q and K must already have RoPE
-applied. Model projections, Q/K normalization, RoPE, and output gating are
-the caller's responsibility. Device-resident Q is not supported.
+CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, 16, 256]`. Device Q
+must be allocated on the same single-board MeshDevice; row-major and tile
+layouts in DRAM or L1, including sharded inputs, are supported. Q and K must
+already have RoPE applied. Model projections, Q/K normalization, RoPE, and
+output gating are the caller's responsibility.
 
 **First call.** The constructor validates and retains the inputs. The first
 `run(q)` uses the supplied Q to initialize the workspace and run the
-pipeline. This call may compile kernels, allocate buffers, and read back
+pipeline. Device-first initialization uses CPU shape witnesses for the legacy
+builders, while QueryPrepare supplies every actual query operand. Q is never
+read back. This call may compile kernels, allocate buffers, and read back
 initialization data. Keep it outside trace capture and latency measurements.
 `initialized` indicates whether the workspace is ready.
 
 **Later calls.** Each `run(q)` writes Q into the same GDDR buffer and enqueues
 `query_prepare_coarse → fine → stage15 → refinement_attention`. It reuses the
 device workspace and returns without reading back the result or synchronizing
-the device. Call `synchronize()` to wait for the work to finish.
+the device. CPU Q uses one host upload. Device Q uses device-side layout/sharding
+conversion as needed, reshape into four 2-KiB pages, and a device-to-device copy
+into that stable buffer. There is no Q readback or host upload for device inputs.
+`metadata()["query_binding"]` reports the current binding source and host payload.
+Device layout/copy operations are additional to the four retrieval programs;
+no performance equivalence with CPU binding is implied. Call `synchronize()`
+to wait for the work to finish.
 
 **Inspection.** `metadata()` returns host-side information such as the index
 configuration and program list without a device readback. With `debug=True`,
@@ -176,8 +186,17 @@ next run or close. Read back or copy the output before then if needed.
 
 SeoulKV4 does not create or manage traces. The first `run(q)` must happen
 outside capture, and any externally managed trace must be released before
-closing the instance. Direct binding of device-resident Q and model-level
-trace integration are outside the public API.
+closing the instance.
+
+For a trace that captures `run(device_q)`, device normalization and the copy
+are included. Keep the captured source allocation alive and update its contents
+before replay; changing the Python tensor object does not change captured
+addresses. Normalization intermediates are retained until the next binding or
+close. Release the trace before rebinding with another source allocation.
+The library does not own the caller's command queues or establish cross-queue
+dependencies: supply Q on the same queue as `run()` (queue 0), or establish the
+dependency externally before calling it. Full model-level trace integration
+remains the caller's responsibility.
 
 ## Source layout
 

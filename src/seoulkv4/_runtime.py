@@ -195,6 +195,9 @@ def enqueue(state):
 
 
 def metadata(state):
+    device_query = (
+        state["stage1_state"]["query_prepare"].get("binding_source") == "device"
+    )
     implementation = (
         "Stage 1.5 -> source-owned GQA union -> matrix Stage 1.6 -> "
         "union matrix Stage II -> sparse attention"
@@ -218,8 +221,10 @@ def metadata(state):
         "query_preparation_included": True,
         "trace_programs": list(PRODUCTION_PROGRAMS),
         "query_binding": {
-            "host_uploads_per_invocation": 1,
-            "host_query_bytes": 8192,
+            "source": "device" if device_query else "host",
+            "host_uploads_per_invocation": 0 if device_query else 1,
+            "host_query_bytes": 0 if device_query else 8192,
+            "device_query_payload_bytes": 8192 if device_query else 0,
             "raw_query_tier": "T2/GDDR",
             "derived_query_tier": "T1/L1",
             "derived_query_bytes": 336128,
@@ -362,7 +367,9 @@ def metadata(state):
         "stage16_schedule": state.get("selector", {}).get("stage16_schedule", {}),
         "refinement_fusion": {
             "program_count": 1,
-            "frontier_publication_ranks": state["selector"]["frontier_publication_ranks"],
+            "frontier_publication_ranks": state["selector"][
+                "frontier_publication_ranks"
+            ],
             "cb_bytes_per_core": state["selector"]["fusion_cb_bytes"],
             "list_packet_bytes": state["selector"]["list_packet_bytes"],
             "attention_separate_program": False,

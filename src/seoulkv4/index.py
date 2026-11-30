@@ -31,7 +31,9 @@ def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
     if len(probes) != 4 or any(
         type(p) is not int or not 16 <= p <= min(512, nc) or p % 16 for p in probes
     ):
-        raise ValueError(f"each nprobe must be a multiple of 16 in [16, {min(512, nc)}]")
+        raise ValueError(
+            f"each nprobe must be a multiple of 16 in [16, {min(512, nc)}]"
+        )
     return probes
 
 
@@ -162,8 +164,12 @@ class SeoulKV4Index:
             if fingerprint(k[i]) != cell["key_hash"]:
                 raise ValueError(f"Stage-I index K fingerprint mismatch at cell {i}")
 
-    def _live_cells(self, q):
+    def _live_cells(self, q=None):
         """Private per-instance descriptors; the selector receives live device tags."""
+        # Builders need CPU shape witnesses only when external Q/norm operands
+        # are supplied. Device-first initialization must never read back Q.
+        if q is None:
+            q = torch.zeros((1, 1, 16, 256), dtype=torch.bfloat16)
         queries = q.reshape(4, 4, 256)
         return [
             dict(

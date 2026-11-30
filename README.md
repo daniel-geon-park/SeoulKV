@@ -29,7 +29,7 @@ from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: caller-owned, single-board TTNN MeshDevice
 # k and v: CPU BF16 [4, T, 256]; k is post-RoPE
-# q0 and q1: CPU BF16 [1, 1, 16, 256], post-RoPE
+# q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, 256], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
 # Optionally save and reuse this index without clustering again:
 # index.dump("stage1_index.npz")
@@ -55,7 +55,13 @@ the Stage-I summary and K fingerprints. K, V, and Q themselves are supplied
 separately when running attention. `load()` accepts both these files and
 existing grouped Stage-I fixtures.
 
-Subsequent `run(q)` calls upload Q and enqueue work on the device. Use
+`run(q)` also accepts a BF16 TTNN tensor on the borrowed single-board device,
+including row-major/tile and interleaved/sharded layouts. The first call can
+already use device Q. Device input is normalized and copied to the stable Q
+buffer entirely on the device; it is never read back or re-uploaded through
+PyTorch. This is a device-to-device copy, not zero-copy binding.
+
+Subsequent `run(q)` calls bind Q and enqueue work on the device. Use
 `synchronize()` to wait, or `to_torch()` to wait and read back. The four
 `result.device_tensors` use the kernel's native layout and borrow storage from
 the instance. Read back or copy the result before the next run if it must
@@ -66,7 +72,7 @@ instance's buffers; the caller keeps the device and its TTNN program cache.
 This profile uses one request, one query token, four KV heads and 16 query
 heads of dimension 256. It selects 100 retrieval tokens per query head and
 includes the index's sink and local zones. Cache append, paged attention,
-MTP, concurrent use, and device-resident Q are outside this PoC.
+MTP and concurrent use are outside this PoC.
 
 The validated device configuration is Blackhole with TTNN/TT-Metal 0.77.0
 and 1,355,904 bytes of worker L1. Use a 16 MiB trace region if capturing a
