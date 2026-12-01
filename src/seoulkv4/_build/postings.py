@@ -1,6 +1,6 @@
 """Device spill-2 CSR, mate records and next-fit cluster prefix blocks."""
 
-from seoulkv4._build.dm import allocate, launch
+from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
 HISTO = r"""
@@ -202,7 +202,7 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
-    stat = tt.to_torch(status).flatten().tolist()
+    stat = read_control(tt, status, 16)
     if stat[0]:
         raise ValueError("invalid spill-2 membership or count total")
     _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]

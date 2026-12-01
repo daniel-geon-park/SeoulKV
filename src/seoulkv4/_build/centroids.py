@@ -1,9 +1,7 @@
 """Device grouped-centroid quantization and native Coarse/Fine layouts."""
 
-import torch
-from seoulkv4._build.dm import allocate, launch
+from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs
-from seoulkv4._kernels.stage1_coarse.coarse_native_codec import layout
 
 HALF = r"""
 auto half_word=[](float x)->uint16_t {
@@ -141,7 +139,39 @@ for(uint32_t g=get_arg_val<uint32_t>(BUILD_RT_FIRST);g<get_arg_val<uint32_t>(BUI
 )
 
 
-def build(tt, device, source):
+MAPS = r"""
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto out = reinterpret_cast<uint32_t*>(base);
+// A packed physical field index is a bit permutation of the source
+// [row, coordinate] index. Fine uses the same word order for one row.
+constexpr uint8_t upper_bits[] = {4,5,6,1,7,8,9,10,11,0,12,2,3};
+constexpr uint8_t lower_bits[] = {4,5,6,1,7,0,2,3};
+auto permute = [](uint32_t i, const uint8_t* bits, uint32_t length) {
+    uint32_t source = 0;
+    for (uint32_t bit = 0; bit < length; ++bit)
+        source |= ((i >> bit) & 1u) << bits[bit];
+    return source;
+};
+for (uint32_t i = 0; i < 8192; ++i) out[i] = permute(i, upper_bits, 13);
+noc_async_write(base, get_noc_addr(0, native_map), 32768);
+noc_async_write_barrier();
+for (uint32_t i = 0; i < 256; ++i) out[i] = permute(i, lower_bits, 8);
+noc_async_write(base, get_noc_addr(0, fine_map), 1024);
+noc_async_write_barrier();
+"""
+
+
+def build_maps(tt, device):
+    maps = {
+        "native_map": allocate(tt, device, 1, 8192, tt.uint32),
+        "fine_map": allocate(tt, device, 1, 256, tt.uint32),
+    }
+    launch(tt, device, MAPS, maps, pages=dict(native_map=32768, fine_map=1024),
+           scalars={}, jobs=[dict(first=0, last=1)])
+    return maps
+
+
+def build(tt, device, source, maps):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
         raise ValueError("grouped centroid count must be32-aligned, <=65536")
@@ -169,20 +199,8 @@ def build(tt, device, source):
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
-    if int(tt.to_torch(status)[0, 0]):
+    if read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
-    native_map = tt.from_torch(
-        layout()[0].int().reshape(1, -1),
-        device=device,
-        dtype=tt.uint32,
-        layout=tt.ROW_MAJOR_LAYOUT,
-    )
-    fine_map = tt.from_torch(
-        layout()[1].int().reshape(1, -1),
-        device=device,
-        dtype=tt.uint32,
-        layout=tt.ROW_MAJOR_LAYOUT,
-    )
     upper_groups = (nc + 63) // 64 * 2
     coarse = dict(
         upper=allocate(tt, device, upper_groups // 2, 4096, tt.uint8, l1=True),
@@ -196,8 +214,7 @@ def build(tt, device, source):
     tensors = dict(
         rows=rows,
         permutation=permutation,
-        native_map=native_map,
-        fine_map=fine_map,
+        **maps,
         **coarse,
         lower=fine["lower"],
         tables=fine["tables"],

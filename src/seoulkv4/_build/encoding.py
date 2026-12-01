@@ -1,6 +1,6 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
-from seoulkv4._build.dm import allocate, launch
+from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
 
 UNTILE = r"""
@@ -149,6 +149,21 @@ noc_async_write(base+3328,get_noc_addr(head*16+shard,status),64);noc_async_write
 """
 
 
+REDUCE_ERRORS = r"""
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+uint32_t error = 0;
+for (uint32_t i = 0; i < 64; ++i) {
+    noc_async_read(get_noc_addr(i, flags), base, 64);
+    noc_async_read_barrier();
+    error |= packet[0];
+}
+packet[0] = error;
+noc_async_write(base, get_noc_addr(0, result), 64);
+noc_async_write_barrier();
+"""
+
+
 def prepare(tt, device, k, v, *, r0, r1):
     """Device-only encoding. Original K/V remain caller-owned."""
     context = int(k.shape[-2])
@@ -216,9 +231,10 @@ def prepare(tt, device, k, v, *, r0, r1):
         scalars=dict(context=context, r0=r0, r1=r1),
         jobs=jobs,
     )
-    tt.synchronize_device(device)
-    flags = tt.to_torch(status)
-    if flags[:, 0].any():
+    result = allocate(tt, device, 1, 16, tt.uint32)
+    launch(tt, device, REDUCE_ERRORS, dict(flags=status, result=result),
+           pages=dict(flags=64, result=64), scalars={}, jobs=[dict(first=0,last=1)])
+    if read_control(tt, result, 16)[0]:
         raise ValueError("K/V must be finite")
     return dict(
         scales=scales,

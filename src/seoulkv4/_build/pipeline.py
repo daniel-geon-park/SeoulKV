@@ -20,6 +20,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     bounds = []
     specs = []
     stats = []
+    maps = centroids.build_maps(tt, device)
     for head in range(4):
         at = perf_counter()
         logger.info("head %s: hierarchical clustering", head)
@@ -28,7 +29,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         times[f"head{head}_clustering"] = perf_counter() - at
         at = perf_counter()
         logger.info("head %s: centroid packing", head)
-        co, fi, inverse, _ = centroids.build(tt, device, clustered["centroids"])
+        co, fi, inverse, _ = centroids.build(tt, device, clustered["centroids"], maps)
         logger.info("head %s: spill-2 posting packing", head)
         packed, bound, st = postings.build(
             tt,

@@ -1,6 +1,7 @@
 """Named-ABI TT-Metal dataflow launch helpers for index construction."""
 
 from enum import IntEnum
+from math import prod
 from seoulkv4._kernels.common.argument_abi import CompileABI, layout
 from seoulkv4._kernels.common.core_ranges import core_ranges
 
@@ -19,7 +20,14 @@ def allocate(tt, device, rows, cols, dtype, *, l1=False):
     )
 
 
-def launch(tt, device, body, tensors, *, pages, scalars, jobs, scratch=65536):
+def read_control(tt, tensor, words):
+    """Blocking transfer of a known-size device-produced UInt32 packet."""
+    if tensor.dtype != tt.uint32 or prod(tensor.shape) != words:
+        raise ValueError("unexpected build control packet")
+    return memoryview(tensor.cpu().to_numpy()).cast("B").cast("I")
+
+
+def launch(tt, device, body, tensors, *, pages, scalars, jobs, scratch=65536, preamble=""):
     """One independent job/core; a job is a dict of named uint32 values."""
     names = tuple(tensors)
     rt = layout(*names, *jobs[0])
@@ -70,6 +78,7 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     return y;
 }
 """
+        + preamble
         + "\n".join(accessors)
         + "\nvoid kernel_main() {\n"
         + handles
