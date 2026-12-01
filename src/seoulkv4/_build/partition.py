@@ -54,8 +54,8 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
 """
 
 EMIT = r"""
-const uint32_t offset=get_compile_time_arg_val(BUILD_CT_OFFSET),leaf=get_compile_time_arg_val(BUILD_CT_LEAF);
-const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0),nc=get_compile_time_arg_val(BUILD_CT_NC);
+const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET),leaf=get_arg_val<uint32_t>(BUILD_RT_LEAF);
+const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0),nc=get_arg_val<uint32_t>(BUILD_RT_NC);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
@@ -135,6 +135,9 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
         pages=dict(
             labels=64, tokens=64, local_centroids=512, centroids=512, memberships=64
         ),
-        scalars=dict(offset=offset, leaf=leaf, nc=nc, r0=r0),
-        jobs=[dict(j, stride=len(work), worker=w) for w, j in enumerate(work)],
+        scalars=dict(r0=r0),
+        jobs=[
+            dict(j, stride=len(work), worker=w, offset=offset, leaf=leaf, nc=nc)
+            for w, j in enumerate(work)
+        ],
     )

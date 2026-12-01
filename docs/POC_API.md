@@ -22,7 +22,7 @@ supported.
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: a single-board TTNN MeshDevice opened by the caller.
-# k and v: CPU BF16 tensors of shape [4, T, 256]. K is already post-RoPE.
+# k and v: CPU Torch or same-device TTNN BF16 [4, T, 256], K post-RoPE.
 # q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, 16, 256].
 index = SeoulKV4Index.build(k, v)
 del k, v
@@ -47,7 +47,7 @@ for the device configuration and TT-Metal requirements.
 class SeoulKV4Index:
     @classmethod
     def build(cls, k, v, *, sink=128, local=256, nprobe=256,
-              lam=0.0625, seed=0, build_device="cpu") -> "SeoulKV4Index": ...
+              lam=0.0625, seed=0, build_device=None) -> "SeoulKV4Index": ...
 
     @classmethod
     def load(cls, path: str | Path, *, nprobe=None) -> "SeoulKV4Index": ...
@@ -64,29 +64,36 @@ class SeoulKV4Index:
     def close(self) -> None: ...
 ```
 
-- `build()` clusters post-RoPE K in the retrieval range for each KV head.
-  The index uses CSR posting lists with two memberships per key and one
-  quantization scale per 32 centroids. Pass `build_device="cuda:0"` to cluster
-  with PyTorch on CUDA; the returned index is always on the CPU. Both inputs
-  must be finite CPU BF16 `[4,T,256]`. V is required for the final FP8 `[V|K]`
-  record, although clustering depends only on K. The index also precomputes
-  key planes, spill-duplicated prefix blocks, native centroid layouts and
-  static scale tiles. Original K/V are not retained. Building requires no Q
-  or TT device. TTNN K/V input and TT-Metal building remain future work.
+- `build()` clusters post-RoPE K in the retrieval range, with spill-2 posting
+  lists and a shared scale per 32 centroids. CPU Torch inputs must be finite
+  BF16 `[4,T,256]`; the Torch backend returns a CPU artifact and optionally
+  uses `build_device="cuda:0"` for clustering. Omitted `build_device` means CPU.
+  Device TTNN K/V must be matching, allocated BF16 interleaved row-major/tile
+  tensors on the same single-board MeshDevice. They select the TT-Metal backend;
+  omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
+  rejected. Both paths construct all key planes, posting blocks, centroid
+  layouts, scale tiles and FP8 `[V|K]` records. No original K/V is retained.
+  The TT build keeps keys, centroids and membership arrays on device; only
+  bounded control metadata returns to CPU. It is synchronous and takes no Q.
+  The borrowed MeshDevice must remain open until the index is closed.
+  Cross-command-queue input dependencies remain the caller's responsibility.
 - `nprobe` is the number of centroids selected per query head in Stage I Fine.
   It defaults to 256 when building an index. Loading keeps the saved probe
   budget unless `nprobe` is supplied; changing it does not rebuild the index.
   Pass one value for all KV groups or four values in KV head order. Each value
   must be a multiple of 16 between 16 and 512 and cannot exceed the centroid
-  count. The first execution checks that the resulting key pool fits the
-  Stage 1.5 capacity.
-- `dump(path)` saves a complete version-5 NPZ: context, head order, zones,
+  count. Each execution checks that the key pool fits Stage 1.5 capacity and
+  contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
+  does not supply enough candidates; budgets are never silently reduced.
+- `dump(path)` saves a complete NPZ (Torch version 5, native version 6): context, head order, zones,
   centroid/posting summaries, key planes, scale tiles and quantized FP8 K/V.
   Payload arrays carry SHA-256 checksums. Queries, execution workspace and
-  device addresses are excluded. FP8 uses the pinned TT-Metal E4M3 codec:
+  device addresses are excluded. Native export explicitly reads device buffers
+  back; build and run never do a bulk readback. Original-K fingerprints may be
+  absent in TT-built files; payload checksums are still mandatory. FP8 uses the pinned TT-Metal E4M3 codec:
   saturation at 448, input-subnormal flush to signed zero and nearest-even
   rounding. The stored FP8 bytes are not re-quantized from original K/V at run.
-- `load(path)` restores a complete artifact without clustering or original K/V.
+- `load(path)` accepts versions 5 and 6 and restores a complete artifact without clustering or original K/V.
   Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
   convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
   and builds the missing payloads without rerunning clustering.
@@ -95,7 +102,8 @@ class SeoulKV4Index:
   instances on that device reuse these allocations. One index materializes
   on one MeshDevice only; load another copy for a different device. Host
   payloads remain available for `dump()` and diagnostics.
-- `metadata()` returns settings, legacy K fingerprints, format version and
+- `metadata()` returns settings, optional legacy K fingerprints, build backend,
+  build wall seconds (including compilation), format version and
   materialization status. Query-dependent state belongs to the workspace.
   To change the cache or its sink/local ranges, build a new matching index.
 - `close()` synchronizes and releases the index's host and device references;
@@ -146,7 +154,7 @@ class SeoulKV4:
 ```
 
 **Inputs and ownership.** The caller opens and owns the TTNN MeshDevice.
-K and V are CPU BF16 tensors of shape `[4, T, 256]`. Each `run(q)` takes a
+K and V are CPU Torch or device TTNN BF16 `[4,T,256]` inputs to the index builder. Each `run(q)` takes a
 CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, 16, 256]`. Device Q
 must be allocated on the same single-board MeshDevice; row-major and tile
 layouts in DRAM or L1, including sharded inputs, are supported. Q and K must

@@ -8,7 +8,7 @@ GATHER = r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+64);
-const uint32_t live=get_compile_time_arg_val(BUILD_CT_LIVE);
+const uint32_t live=get_arg_val<uint32_t>(BUILD_RT_LIVE);
 const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST),last=get_arg_val<uint32_t>(BUILD_RT_LAST);
 uint32_t cached=0xffffffffu;
 for(uint32_t i=first;i<last;++i) {
@@ -21,7 +21,7 @@ for(uint32_t i=first;i<last;++i) {
 """
 
 ASSIGN = r"""
-const uint32_t live=get_compile_time_arg_val(BUILD_CT_LIVE),width=get_compile_time_arg_val(BUILD_CT_WIDTH);
+const uint32_t live=get_arg_val<uint32_t>(BUILD_RT_LIVE),width=get_compile_time_arg_val(BUILD_CT_WIDTH);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH),out=base+width*4;
 auto values=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto labels=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);
@@ -126,8 +126,8 @@ def gather(tt, device, x, ids):
         GATHER,
         dict(keys=x, indices=indices, centroids=centroids),
         pages=dict(keys=512, indices=64, centroids=512),
-        scalars=dict(live=nc),
-        jobs=jobs(device, padded),
+        scalars={},
+        jobs=jobs(device, padded, extra=lambda _: dict(live=nc)),
     )
     return centroids
 
@@ -164,8 +164,10 @@ def assign(tt, device, x, centroids, *, live, chunk=8192):
             ASSIGN,
             dict(scores=score, output=out),
             pages=dict(scores=width * 4, output=64),
-            scalars=dict(live=live, width=width),
-            jobs=jobs(device, end - start, extra=lambda _: dict(offset=start)),
+            scalars=dict(width=width),
+            jobs=jobs(
+                device, end - start, extra=lambda _: dict(offset=start, live=live)
+            ),
             scratch=max(65536, width * 4 + 64),
         )
     return out

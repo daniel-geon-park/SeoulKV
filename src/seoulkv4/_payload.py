@@ -78,6 +78,8 @@ def build(cells, k, v):
 
 
 def upload(tt, device, payload):
+    from seoulkv4._native import fp8_from_bytes
+
     def tensor(value, dtype, *, dram=False):
         return tt.from_torch(
             value,
@@ -88,7 +90,7 @@ def upload(tt, device, payload):
         )
 
     context = payload["kv8"].shape[2]
-    return {
+    buffers = {
         "query_scales": tensor(payload["query_scales"], tt.uint8),
         "residual2": tensor(
             payload["residual2"].reshape(1, 1, 4 * context, 64), tt.uint8, dram=True
@@ -96,11 +98,7 @@ def upload(tt, device, payload):
         "residual4": tensor(
             payload["residual4"].reshape(1, 1, 4 * context, 128), tt.uint8, dram=True
         ),
-        # Exact FP8 values expanded only for TTNN's host transport API; this
-        # does not quantize the original K/V or reconstruct BF16 cache inputs.
-        "kv8": tensor(
-            payload["kv8"].view(torch.float8_e4m3fn).float(), tt.fp8_e4m3, dram=True
-        ),
+        "kv8": fp8_from_bytes(tt, device, payload["kv8"]),
         "coarse": [
             {name: tensor(value, tt.uint8) for name, value in row.items()}
             for row in payload["coarse"]
@@ -120,23 +118,24 @@ def upload(tt, device, payload):
             for p in payload["postings"]
         ],
     }
+    if "posting_bounds" in payload:
+        buffers["posting_bounds"] = [
+            tensor(v, tt.uint32, dram=True) for v in payload["posting_bounds"]
+        ]
+    return buffers
 
 
 def reference_prefix(cells, payload):
     """Explicit debug-only reconstruction from stored cluster blocks."""
+    from seoulkv4._native import posting_entries
+
     out = torch.zeros(4, cells[0]["context"], 64, dtype=torch.uint8)
     for h, (cell, pack) in enumerate(zip(cells, payload["postings"])):
-        desc = pack["descriptors"].reshape(-1, 4)[: len(cell["offsets"]) - 1].long()
-        for page, offset, count, _ in desc.tolist():
-            if count:
-                data = pack["pages"][page]
-                ids = (
-                    data[offset : offset + count * 8]
-                    .contiguous()
-                    .view(torch.int32)
-                    .reshape(-1, 2)[:, 0]
-                    .long()
-                )
-                start = offset + (count * 8 + 63) // 64 * 64
-                out[h, ids] = data[start : start + count * 64].reshape(count, 64)
+        _, ids, _, _, starts = posting_entries(pack)
+        flat = pack["pages"].flatten()
+        # Bound the expanded indexing workspace for 128K+ explicit inspection.
+        for first in range(0, len(ids), 8192):
+            stop = first + 8192
+            at = starts[first:stop, None] + torch.arange(64)
+            out[h, ids[first:stop]] = flat[at]
     return out

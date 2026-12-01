@@ -1,6 +1,45 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
 from seoulkv4._build.dm import allocate, launch
+from seoulkv4._build.kmeans import jobs as parallel_jobs
+
+UNTILE = r"""
+const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT),blocks=(context+31)/32;
+const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+auto tiles=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+auto rows=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+16384);
+for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUILD_RT_LAST);++b) {
+    for(uint32_t t=0;t<8;++t)noc_async_read(get_noc_addr(b*8+t,source),base+t*2048,2048);
+    noc_async_read_barrier();
+    const uint32_t head=b/blocks,first=(b%blocks)*32;
+    for(uint32_t r=0;r<32 && first+r<context;++r) {
+        for(uint32_t d=0;d<256;++d) {
+            const uint32_t face=(r/16)*2+(d%32)/16;
+            rows[r*256+d]=tiles[(d/32)*1024+face*256+(r%16)*16+d%16];
+        }
+        noc_async_write(base+16384+r*512,get_noc_addr(head*context+first+r,output),512);
+    }
+    noc_async_write_barrier();
+}
+"""
+
+
+def row_storage(tt, device, source):
+    """Reorder BF16 words without PACK's signed-zero canonicalization."""
+    context = int(source.shape[-2])
+    if source.layout == tt.ROW_MAJOR_LAYOUT:
+        return tt.reshape(source, (4 * context, 256))
+    out = allocate(tt, device, 4 * context, 256, tt.bfloat16)
+    launch(
+        tt,
+        device,
+        UNTILE,
+        dict(source=source, output=out),
+        pages=dict(source=2048, output=512),
+        scalars=dict(context=context),
+        jobs=parallel_jobs(device, 4 * ((context + 31) // 32)),
+    )
+    return out
 
 
 PARTIAL_MAX = r"""
@@ -113,8 +152,8 @@ noc_async_write(base+3328,get_noc_addr(head*16+shard,status),64);noc_async_write
 def prepare(tt, device, k, v, *, r0, r1):
     """Device-only encoding. Original K/V remain caller-owned."""
     context = int(k.shape[-2])
-    k = tt.reshape(tt.to_layout(k, tt.ROW_MAJOR_LAYOUT), (4 * context, 256))
-    v = tt.reshape(tt.to_layout(v, tt.ROW_MAJOR_LAYOUT), (4 * context, 256))
+    k = row_storage(tt, device, k)
+    v = row_storage(tt, device, v)
     partials = allocate(tt, device, 64, 256, tt.uint32)
     status = allocate(tt, device, 64, 16, tt.uint32)
     jobs = [

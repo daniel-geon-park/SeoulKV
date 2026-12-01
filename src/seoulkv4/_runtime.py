@@ -56,7 +56,8 @@ def initialize(ttnn, device, q, index, args):
     if args.skv4_debug_indices:
         # Debug-only host reference. Production keeps the stage-start
         # cluster gather in distributed L1.
-        prefix = _payload.reference_prefix(index._cells, index._payload)
+        cells, payload = index._reference_bundle()
+        prefix = _payload.reference_prefix(cells, payload)
         stage16_inputs["prefix2"] = prefix
         stage16_inputs["reference_prefix2_token"] = prefix.reshape(slots * context, 64)
     prepared_query = stage1_state["query_prepare"]

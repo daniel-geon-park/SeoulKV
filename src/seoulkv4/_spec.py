@@ -32,6 +32,8 @@ class CellSpec:
 class IndexSpec:
     cells: tuple[CellSpec, ...]
     postings: tuple[dict, ...]
+    backend: str = "torch"
+    seed: int | None = None
 
     @classmethod
     def from_host(cls, cells, payload):
@@ -49,4 +51,5 @@ class IndexSpec:
                 for c in cells
             ),
             tuple(dict(p["stats"]) for p in payload["postings"]),
+            seed=cells[0].get("seed"),
         )

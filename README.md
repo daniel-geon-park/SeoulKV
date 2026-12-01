@@ -28,7 +28,7 @@ entire K/V cache in GDDR at every decode step.
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: caller-owned, single-board TTNN MeshDevice
-# k and v: CPU BF16 [4, T, 256]; k is post-RoPE
+# k and v: CPU Torch or same-device TTNN BF16 [4, T, 256]; k is post-RoPE
 # q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, 256], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
 del k, v  # The index owns all static summaries and quantized K/V records.
@@ -41,23 +41,34 @@ with SeoulKV4(device=device, index=index,
 index.close()                                # after all attention instances
 ```
 
-`build()` clusters the retrieval zone of K with PyTorch, then packs the
-centroids, spill-2 posting blocks, key bit planes and FP8 K/V records into a
-complete static artifact. Both K and V are required; neither original tensor
-is retained. It needs no Q, TTNN, or file. Clustering runs on CPU by default; use
-`build_device="cuda:0"` to run it on a PyTorch CUDA device. The returned index
-is CPU-resident in either case. Set one `nprobe` for all heads or pass four
-values; the native selectors require multiples of 16 between 16 and 512,
-bounded by the number of centroids. The default is 256; the first decode
-still checks that the actual candidate pool fits the Stage-1.5 budget.
+`build()` clusters the retrieval zone of K and packs all static summaries and
+FP8 K/V records. Both K and V are required; neither original tensor is retained.
+It takes no Q. CPU Torch inputs use the Torch backend, require no TT runtime,
+and return a CPU artifact. `build_device="cuda:0"` optionally moves Torch
+clustering to CUDA while keeping the returned artifact on CPU.
 
-`dump(path)` writes all summaries and quantized K/V to a version-5 NPZ.
-`load()` restores it without original K/V or clustering. Older Stage-I-only
-files require explicit conversion with
-`SeoulKV4Index.from_legacy(path, k, v)`, which packs missing data without
-rerunning clustering. TT-Metal index building is not implemented yet.
+Device TTNN inputs select the TT-Metal backend on their single-board MeshDevice.
+Use interleaved BF16 row-major or tile K/V of the same shape and device; omit
+`build_device`. Clustering, key encoding, centroid packing and posting construction
+run on device. Only small status packets, bucket counts and allocation metadata
+return to the host. Build is synchronous: source K/V can be released when it
+returns. The resulting index already owns native device buffers; first decode
+does not reconstruct or upload CPU summaries. Sharded build inputs, build trace
+capture and multi-board construction are not supported.
 
-The index uploads static buffers once on first use, or explicitly with
+Set one `nprobe` for all heads or pass four values. Native selectors require
+multiples of 16 between 16 and 512, bounded by the centroid count. The default
+is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;
+a small or concentrated cache can need a larger probe budget.
+
+`dump(path)` saves a complete NPZ without original K/V. Torch artifacts retain
+the version-5 format; device-built artifacts use version 6 for native packed
+buffers and specifications. For device indexes, export explicitly synchronizes
+and reads the static buffers back. `load()` accepts both versions without
+clustering or re-encoding. Older Stage-I-only files require explicit conversion
+with `SeoulKV4Index.from_legacy(path, k, v)`.
+
+A CPU-resident index uploads static buffers once on first use, or explicitly with
 `index.to(device)`. Sequential attention instances on that device reuse them.
 `attention.close()` releases execution workspace; `index.close()` releases
 the static buffers after all attention instances are closed. The caller
