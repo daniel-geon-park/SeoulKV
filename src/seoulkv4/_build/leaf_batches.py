@@ -282,13 +282,50 @@ def assign_batch(tt, device, buckets, *, refining=False):
     return leaf_scoring.score(tt, device, groups, ranges)
 
 
-def fit(tt, device, bucketed, initial, slices, *, iterations):
+GATHER_BUCKETS = (
+    r"""
+const auto source = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
+const auto dest = TensorAccessor(centroids_args, get_arg_val<uint32_t>(BUILD_RT_CENT_BASE), 512);
+"""
+    + kmeans.GATHER_ROWS
+)
+
+
+def seed_buckets(tt, device, bucketed, initial, slices):
+    keys = extract_keys(tt, device, bucketed, slices)
     buckets = []
-    for (offset, leaf, size, leaves), keys in zip(
-        slices, extract_keys(tt, device, bucketed, slices), strict=True
-    ):
-        centers = kmeans.gather(tt, device, keys, initial, leaves, offset=leaf)
-        buckets.append(Bucket(offset, leaf, size, leaves, keys, centers))
+    for (offset, leaf, size, leaves), rows in zip(slices, keys, strict=True):
+        padded = (leaves + 31) // 32 * 32
+        centers = allocate(tt, device, padded, 256, tt.bfloat16)
+        buckets.append(Bucket(offset, leaf, size, leaves, rows, centers))
+    jobs = [
+        dict(
+            first=first,
+            last=last,
+            live=buckets[i].leaves,
+            id_offset=buckets[i].leaf,
+            key_base=buckets[i].keys.buffer_address(),
+            cent_base=buckets[i].centers.buffer_address(),
+        )
+        for i, first, last in row_ranges(
+            device, [int(b.centers.shape[-2]) for b in buckets]
+        )
+    ]
+    launch(
+        tt,
+        device,
+        GATHER_BUCKETS,
+        dict(keys=keys[0], indices=initial, centroids=buckets[0].centers),
+        pages=dict(keys=512, indices=64, centroids=512),
+        scalars={},
+        jobs=jobs,
+        scratch=576,
+    )
+    return buckets
+
+
+def fit(tt, device, bucketed, initial, slices, *, iterations):
+    buckets = seed_buckets(tt, device, bucketed, initial, slices)
     active = [b for b in buckets if b.size >= b.leaves]
     if active:
         # The bounded scorer owns stable key, center and label buffers. After

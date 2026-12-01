@@ -53,23 +53,36 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
 }
 """
 
-EMIT = r"""
+EMIT_ROWS = r"""
 const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET),leaf=get_arg_val<uint32_t>(BUILD_RT_LEAF);
-const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0),nc=get_arg_val<uint32_t>(BUILD_RT_NC);
+const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,labels),base,64);
+    noc_async_read(get_noc_addr(r,source_labels),base,64);
     noc_async_read(get_noc_addr(offset+r,tokens),base+64,64);noc_async_read_barrier();
     label[0]+=leaf;label[1]+=leaf;
     noc_async_write(base,get_noc_addr(token[0]-r0,memberships),64);noc_async_write_barrier();
 }
-for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_WORKER);c<nc;c+=get_arg_val<uint32_t>(BUILD_RT_STRIDE)) {
-    noc_async_read(get_noc_addr(c,local_centroids),base+128,512);noc_async_read_barrier();
+for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_CFIRST);c<get_arg_val<uint32_t>(BUILD_RT_CLAST);++c) {
+    noc_async_read(get_noc_addr(c,source_centroids),base+128,512);noc_async_read_barrier();
     noc_async_write(base+128,get_noc_addr(leaf+c,centroids),512);noc_async_write_barrier();
 }
 """
+
+
+EMIT = (
+    "const auto& source_labels=labels; const auto& source_centroids=local_centroids;\n"
+    + EMIT_ROWS
+)
+EMIT_BUCKETS = (
+    r"""
+const auto source_labels = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
+const auto source_centroids = TensorAccessor(local_centroids_args, get_arg_val<uint32_t>(BUILD_RT_CENT_BASE), 512);
+"""
+    + EMIT_ROWS
+)
 
 
 def partition(tt, device, x, labels, *, k0, r0):
@@ -116,13 +129,11 @@ def partition(tt, device, x, labels, *, k0, r0):
 def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc, r0):
     n = int(labels.shape[-2])
     work = jobs(device, n)
-    # Centroid copying uses an independent strided worker ID, not FIRST (which
-    # partitions key rows and can leave gaps when a bucket has few centroids).
-    body = EMIT
+    # Cover all centroid rows independently of the key range on each worker.
     launch(
         tt,
         device,
-        body,
+        EMIT,
         dict(
             labels=labels,
             tokens=tokens,
@@ -135,7 +146,49 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
         ),
         scalars=dict(r0=r0),
         jobs=[
-            dict(j, stride=len(work), worker=w, offset=offset, leaf=leaf, nc=nc)
+            dict(
+                j,
+                cfirst=nc * w // len(work),
+                clast=nc * (w + 1) // len(work),
+                offset=offset,
+                leaf=leaf,
+            )
             for w, j in enumerate(work)
         ],
+    )
+
+
+def emit_buckets(tt, device, buckets, tokens, centroids, memberships, *, r0, ranges):
+    jobs = []
+    for i, first, last in ranges:
+        b = buckets[i]
+        jobs.append(
+            dict(
+                first=first,
+                last=last,
+                offset=b.offset,
+                leaf=b.leaf,
+                cfirst=b.leaves * first // b.size,
+                clast=b.leaves * last // b.size,
+                label_base=b.labels.buffer_address(),
+                cent_base=b.centers.buffer_address(),
+            )
+        )
+    launch(
+        tt,
+        device,
+        EMIT_BUCKETS,
+        dict(
+            labels=buckets[0].labels,
+            tokens=tokens,
+            local_centroids=buckets[0].centers,
+            centroids=centroids,
+            memberships=memberships,
+        ),
+        pages=dict(
+            labels=64, tokens=64, local_centroids=512, centroids=512, memberships=64
+        ),
+        scalars=dict(r0=r0),
+        jobs=jobs,
+        scratch=640,
     )

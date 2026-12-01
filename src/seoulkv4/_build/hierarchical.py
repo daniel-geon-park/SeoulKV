@@ -6,7 +6,7 @@ from .planner import plan_buckets
 
 from seoulkv4._build import kmeans
 from seoulkv4._build.dm import allocate
-from seoulkv4._build.partition import partition, emit
+from seoulkv4._build.partition import partition, emit_buckets
 from seoulkv4._build.initialization import make_ids
 
 
@@ -47,29 +47,27 @@ def build_cell(
         offset += size
         leaf += nleaf
     slices.sort(key=lambda item: item[2])
-    batch_size = 32
+    grid = device.compute_with_storage_grid_size()
+    batch_size = min(32, grid.x * grid.y)
     for start in range(0, len(slices), batch_size):
-        for bucket in leaf_batches.fit(
+        buckets = leaf_batches.fit(
             tt,
             device,
             bucketed,
             initial,
             slices[start : start + batch_size],
             iterations=local_iters,
-        ):
-            emit(
-                tt,
-                device,
-                bucket.centers,
-                bucket.labels,
-                tokens,
-                centroids,
-                memberships,
-                offset=bucket.offset,
-                leaf=bucket.leaf,
-                nc=bucket.leaves,
-                r0=r0,
-            )
+        )
+        emit_buckets(
+            tt,
+            device,
+            buckets,
+            tokens,
+            centroids,
+            memberships,
+            r0=r0,
+            ranges=leaf_batches.row_ranges(device, [b.size for b in buckets]),
+        )
     if offset != n or leaf != nc:
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
     return dict(

@@ -6,7 +6,7 @@ from . import leaf_scoring
 from .initialization import make_ids
 from seoulkv4._build.dm import allocate, launch
 
-GATHER = r"""
+GATHER_ROWS = r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+64);
@@ -17,11 +17,13 @@ for(uint32_t i=first;i<last;++i) {
     if(i<live) {
         const uint32_t pos = get_arg_val<uint32_t>(BUILD_RT_ID_OFFSET) + i;
         if(pos/16!=cached) {noc_async_read(get_noc_addr(pos/16,indices),base,64);noc_async_read_barrier();cached=pos/16;}
-        noc_async_read(get_noc_addr(ids[pos%16],keys),base+64,512);noc_async_read_barrier();
+        noc_async_read(get_noc_addr(ids[pos%16],source),base+64,512);noc_async_read_barrier();
     } else for(uint32_t d=0;d<256;++d) row[d]=0;
-    noc_async_write(base+64,get_noc_addr(i,centroids),512);noc_async_write_barrier();
+    noc_async_write(base+64,get_noc_addr(i,dest),512);noc_async_write_barrier();
 }
 """
+
+GATHER = "const auto& source = keys; const auto& dest = centroids;\n" + GATHER_ROWS
 
 ASSIGN = r"""
 const uint32_t live=get_arg_val<uint32_t>(BUILD_RT_LIVE),width=get_compile_time_arg_val(BUILD_CT_WIDTH);
