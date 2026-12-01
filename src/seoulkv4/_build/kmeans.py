@@ -1,6 +1,7 @@
 """Device spherical Lloyd: tensor-FPU scores and owner-reduced centroid updates."""
 
 import torch
+import struct
 from seoulkv4._build.dm import allocate, launch
 
 GATHER = r"""
@@ -84,7 +85,8 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
     } else {
         float norm=0;
         for(uint32_t d=0;d<256;++d) {sum[d]/=float(n);norm+=sum[d]*sum[d];}
-        float inv=invnorm(norm);
+        FloatWord epsilon; epsilon.u=get_compile_time_arg_val(BUILD_CT_EPSILON_BITS);
+        float inv=invnorm(norm,epsilon.f);
         for(uint32_t d=0;d<256;++d) row[d]=to_bf16(sum[d]*inv);
     }
     noc_async_write(base+2112,get_noc_addr(cfirst+c,output),512);noc_async_write_barrier();
@@ -169,7 +171,7 @@ def assign(tt, device, x, centroids, *, live, chunk=8192):
     return out
 
 
-def update(tt, device, x, labels, previous, *, live):
+def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
     n = int(x.shape[-2])
     padded = int(previous.shape[-2])
     out = allocate(tt, device, padded, 256, tt.bfloat16)
@@ -195,13 +197,18 @@ def update(tt, device, x, labels, previous, *, live):
             FINALIZE,
             dict(sums=sums, counts=counts, previous=previous, output=out),
             pages=dict(sums=1024, counts=64, previous=512, output=512),
-            scalars=dict(count=count, cfirst=start, workers=workers),
+            scalars=dict(
+                count=count,
+                cfirst=start,
+                workers=workers,
+                epsilon_bits=struct.unpack("<I", struct.pack("<f", epsilon))[0],
+            ),
             jobs=jobs(device, count, workers=min(count, 32)),
         )
     return out
 
 
-def spherical(tt, device, x, nc, *, iterations, seed, initial_ids=None):
+def spherical(tt, device, x, nc, *, iterations, seed, initial_ids=None, epsilon=1e-9):
     if initial_ids is None:
         g = torch.Generator().manual_seed(seed)
         n = int(x.shape[-2])
@@ -211,5 +218,5 @@ def spherical(tt, device, x, nc, *, iterations, seed, initial_ids=None):
     c = gather(tt, device, x, initial_ids)
     for _ in range(iterations):
         labels = assign(tt, device, x, c, live=nc)
-        c = update(tt, device, x, labels, c, live=nc)
+        c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)
     return c, assign(tt, device, x, c, live=nc)

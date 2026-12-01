@@ -60,8 +60,8 @@ inline uint8_t fp8(uint16_t x) {
     if(low>8 || (low==8 && (q&1u))) ++q;
     return sign | (q>126?126:q);
 }
-inline float invnorm(float sum) {
-    if(sum<1e-18f) return 1e9f;
+inline float invnorm(float sum, float epsilon=1e-9f) {
+    if(sum<epsilon*epsilon) return 1.f/epsilon;
     FloatWord v; v.f=sum;
     if(v.u>=0x7f800000u) return 0.f;
     v.u=0x5f3759dfu-(v.u>>1);
