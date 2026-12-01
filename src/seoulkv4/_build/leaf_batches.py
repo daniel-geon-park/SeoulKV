@@ -244,6 +244,79 @@ def extract_keys(tt, device, bucketed, slices):
     return outputs
 
 
+TILE_OPERANDS = r"""
+constexpr uint32_t row_bytes = 512, tile_bytes = 2048, tiles_per_block = 8;
+const auto src = TensorAccessor(rows_args, get_arg_val<uint32_t>(BUILD_RT_SRC), row_bytes);
+const auto dst = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_DST), tile_bytes);
+const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS_COUNT);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH), packed = base + 32*row_bytes;
+auto input = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+auto output = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packed);
+for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_t>(BUILD_RT_LAST); ++b) {
+    const uint32_t valid = n-b*32 < 32 ? n-b*32 : 32;
+    for (uint32_t r = 0; r < valid; ++r)
+        noc_async_read(get_noc_addr(b*32+r, src), base+r*row_bytes, row_bytes);
+    noc_async_read_barrier();
+    for (uint32_t r = valid; r < 32; ++r)
+        for (uint32_t w = 0; w < 128; ++w) input[r*128+w] = 0;
+    for (uint32_t t = 0; t < tiles_per_block; ++t) {
+        for (uint32_t face = 0; face < 4; ++face) {
+            for (uint32_t r = 0; r < 16; ++r) {
+                const uint32_t from = (face/2*16+r)*128+t*16+face%2*8;
+                const uint32_t to = t*512+face*128+r*8;
+                for (uint32_t w = 0; w < 8; ++w) output[to+w] = input[from+w];
+            }
+        }
+        noc_async_write(packed+t*tile_bytes, get_noc_addr(b*tiles_per_block+t, dst), tile_bytes);
+    }
+    noc_async_write_barrier();
+}
+"""
+
+
+def tile_operands(tt, device, buckets):
+    operands = []
+
+    def tile_buffer(source):
+        dest = tt.allocate_tensor_on_device(
+            source.shape, tt.bfloat16, tt.TILE_LAYOUT, device, tt.DRAM_MEMORY_CONFIG
+        )
+        operands.append((source, dest, int(source.shape[-2])))
+        return dest
+
+    for bucket in buckets:
+        if bucket.key_tiles is None:
+            bucket.key_tiles = tile_buffer(bucket.keys)
+            bucket.center_tiles = tile_buffer(bucket.centers)
+    # Two operands per bucket may exceed the grid on smaller test devices.
+    grid = device.compute_with_storage_grid_size()
+    workers = grid.x * grid.y
+    for start in range(0, len(operands), workers):
+        wave = operands[start : start + workers]
+        jobs = [
+            dict(
+                first=first,
+                last=last,
+                src=wave[i][0].buffer_address(),
+                dst=wave[i][1].buffer_address(),
+                rows_count=wave[i][2],
+            )
+            for i, first, last in row_ranges(
+                device, [(n + 31) // 32 for _, _, n in wave]
+            )
+        ]
+        launch(
+            tt,
+            device,
+            TILE_OPERANDS,
+            dict(rows=wave[0][0], tiles=wave[0][1]),
+            pages=dict(rows=512, tiles=2048),
+            scalars={},
+            jobs=jobs,
+            scratch=32768,
+        )
+
+
 def assign_batch(tt, device, buckets, *, refining=False):
     """Score independent leaf buckets and select labels in worker-local SRAM."""
     native = []
@@ -257,17 +330,12 @@ def assign_batch(tt, device, buckets, *, refining=False):
             native.append(bucket)
     if not native:
         return
+    tile_operands(tt, device, native)
     groups = []
     for bucket in native:
         bucket.track_changes = refining and bucket.labels is not None
-        if bucket.key_tiles is None:
-            bucket.key_tiles = tt.to_layout(bucket.keys, tt.TILE_LAYOUT, pad_value=0)
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
-        if bucket.center_tiles is None:
-            bucket.center_tiles = tt.to_layout(
-                bucket.centers, tt.TILE_LAYOUT, pad_value=0
-            )
         groups.append(
             leaf_scoring.ScoreGroup(
                 bucket.key_tiles,
