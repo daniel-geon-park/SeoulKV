@@ -1,39 +1,206 @@
-"""Seed-only initialization schedules from the allowed aggregate bucket counts."""
+"""Device seed schedules for coarse and bucket-local spherical Lloyd."""
 
-import torch
-from seoulkv4._clustering import _MAX_SCORE_ELEMENTS
+from .dm import allocate, launch
+from .planner import TOPK
+
+# State lives in the circular buffer. Keep the RNG and STL selection arrays
+# off the small dataflow RISC stack.
+SEED_TYPES = (
+    TOPK
+    + r"""
+struct SeedRng {
+    uint32_t state[624], next;
+    void reset(uint32_t seed) {
+        state[0] = seed;
+        for (uint32_t i = 1; i < 624; ++i)
+            state[i] = 1812433253u * (state[i-1] ^ (state[i-1] >> 30)) + i;
+        next = 624;
+    }
+    uint32_t draw() {
+        if (next == 624) {
+            for (uint32_t i = 0; i < 624; ++i) {
+                uint32_t y = (state[i] & 0x80000000u) |
+                             (state[i == 623 ? 0 : i+1] & 0x7fffffffu);
+                state[i] = state[i < 227 ? i+397 : i-227] ^ (y >> 1) ^
+                           ((y & 1) ? 0x9908b0dfu : 0u);
+            }
+            next = 0;
+        }
+        uint32_t y = state[next++];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        return y ^ (y >> 18);
+    }
+};
+
+struct Priority { uint32_t value, row; };
+struct RandomRows {
+    using iterator_category = std::input_iterator_tag;
+    using value_type = Priority;
+    using difference_type = int32_t;
+    using pointer = const Priority*;
+    using reference = Priority;
+    SeedRng* rng;
+    uint32_t pos, valid, end;
+    Priority current;
+    void load() {
+        uint32_t bits = rng->draw() & 0xffffffu;
+        current = {pos < valid ? bits : 0xffffffffu, pos};
+    }
+    Priority operator*() const { return current; }
+    RandomRows& operator++() {
+        if (++pos < end) load();
+        return *this;
+    }
+    bool operator!=(const RandomRows& b) const { return pos != b.pos; }
+    bool operator==(const RandomRows& b) const { return pos == b.pos; }
+};
+"""
+)
+
+# The first two 64B packets stage permutation pages, the third is the append
+# buffer. Large randperm inputs use a reusable paged GDDR permutation; small
+# buckets use the same forward shuffle in L1. The consumed position never
+# needs updating once its selected row has been emitted.
+COMMON = r"""
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto page = reinterpret_cast<uint32_t*>(base);
+auto selected = page + 32;
+auto primary = reinterpret_cast<SeedRng*>(base + 192);
+auto fallback = primary + 1;
+auto ends = reinterpret_cast<uint32_t*>(base + 5248);
+auto storage = reinterpret_cast<uint32_t*>(base + 6400);
+constexpr uint32_t capacity = 32768;
+const uint32_t seed = get_arg_val<uint32_t>(BUILD_RT_SEED);
+uint32_t written = 0;
+auto flush = [&](uint32_t block) {
+    noc_async_write(base + 128, get_noc_addr(block, indices), 64);
+    noc_async_write_barrier();
+};
+auto append = [&](uint32_t row) {
+    selected[written % 16] = row;
+    if ((++written % 16) == 0) flush(written/16 - 1);
+};
+auto shuffle = [&](uint32_t n, uint32_t k, uint32_t local_seed) {
+    if (n < k) {
+        for (uint32_t i = 0; i < k; ++i) append(i % n);
+        return;
+    }
+    fallback->reset(local_seed);
+    if (n <= capacity) {
+        for (uint32_t i = 0; i < n; ++i) storage[i] = i;
+        for (uint32_t i = 0; i < k; ++i) {
+            uint32_t j = i + fallback->draw() % (n-i);
+            append(storage[j]);
+            storage[j] = storage[i];
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; i += 16) {
+        for (uint32_t a = 0; a < 16; ++a) page[a] = i+a;
+        noc_async_write(base, get_noc_addr(i/16, scratch_perm), 64);
+        noc_async_write_barrier();
+    }
+    for (uint32_t i = 0; i < k; ++i) {
+        uint32_t j = i + fallback->draw() % (n-i);
+        noc_async_read(get_noc_addr(i/16, scratch_perm), base, 64);
+        noc_async_read(get_noc_addr(j/16, scratch_perm), base+64, 64);
+        noc_async_read_barrier();
+        append(page[16+j%16]);
+        page[16+j%16] = page[i%16];
+        noc_async_write(base+64, get_noc_addr(j/16, scratch_perm), 64);
+        noc_async_write_barrier();
+    }
+};
+"""
+
+FINISH = r"""
+if (written % 16) {
+    for (uint32_t i = written % 16; i < 16; ++i) selected[i] = 0;
+    flush(written/16);
+}
+"""
+
+COARSE = (
+    COMMON
+    + r"""
+shuffle(get_arg_val<uint32_t>(BUILD_RT_KEYS), get_arg_val<uint32_t>(BUILD_RT_LEAVES), seed);
+"""
+    + FINISH
+)
+
+LOCAL = (
+    COMMON
+    + r"""
+const uint32_t buckets = get_arg_val<uint32_t>(BUILD_RT_BUCKETS);
+noc_async_read(get_noc_addr(0, schedule), base+5248,
+               get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
+noc_async_read_barrier();
+auto size = [&](uint32_t i, uint32_t field) {
+    return ends[16+2*i+field] - (i ? ends[14+2*i+field] : 0u);
+};
+primary->reset(seed + 0x48494552u);
+auto rows = reinterpret_cast<Priority*>(storage);
+auto before = [](const Priority& a, const Priority& b) { return a.value < b.value; };
+for (uint32_t start = 0; start < buckets; start += 16) {
+    uint32_t stop = std::min<uint32_t>(start + 16, buckets);
+    uint32_t max_n = 0, max_l = 0;
+    for (uint32_t i = start; i < stop; ++i) {
+        max_n = std::max(max_n, size(i,0));
+        max_l = std::max(max_l, size(i,1));
+    }
+    if (!max_n) continue;
+    bool separate = uint64_t(stop-start) * max_n * max_l > (16u << 20) || max_l > max_n;
+    for (uint32_t i = start; i < stop; ++i) {
+        uint32_t n = size(i,0), k = size(i,1);
+        if (separate) {
+            if (n) shuffle(n, k, seed + 0x48494552u + i);
+            continue;
+        }
+        RandomRows first{primary,0,n,max_n,{}}, last{primary,max_n,n,max_n,{}};
+        first.load();
+        if (max_n <= capacity) {
+            for (uint32_t r = 0; r < max_n; ++r, ++first) rows[r] = *first;
+            ordered_topk(rows, max_n, max_l, before);
+        } else {
+            // The 2^24 product limit implies k*64 <= max_n here, exactly
+            // the reference's partial_sort branch. Stream through a bounded heap.
+            std::partial_sort_copy(first, last, rows, rows+max_l, before);
+        }
+        for (uint32_t r = 0; r < k; ++r) append(rows[r < n ? r : 0].row);
+    }
+}
+"""
+    + FINISH
+)
 
 
-def local_initial_ids(counts, leaves, seed, batch=16):
-    """Match Torch's batched random-key selection without downloading any key."""
-    gen = torch.Generator().manual_seed(seed + 0x48494552)
-    result = [None] * len(counts)
-    for start in range(0, len(counts), batch):
-        cb, lb = counts[start : start + batch], leaves[start : start + batch]
-        max_n, max_l = int(cb.max()), int(lb.max())
-        if not int(cb.sum()):
-            continue
-        if len(cb) * max_n * max_l > _MAX_SCORE_ELEMENTS or max_l > max_n:
-            for j, (size, nleaf) in enumerate(zip(cb.tolist(), lb.tolist())):
-                if not size:
-                    continue
-                if size < nleaf:
-                    ids = torch.arange(nleaf) % size
-                else:
-                    g = torch.Generator().manual_seed(seed + 0x48494552 + start + j)
-                    ids = torch.randperm(size, generator=g)[:nleaf]
-                result[start + j] = ids.tolist()
-            continue
-        valid = torch.arange(max_n)[None] < cb[:, None]
-        ids = (
-            torch.rand(len(cb), max_n, generator=gen)
-            .masked_fill(~valid, torch.inf)
-            .topk(max_l, dim=1, largest=False)
-            .indices
-        )
-        cols = torch.arange(max_l)[None]
-        ids = torch.where((cols < lb[:, None]) & (cols >= cb[:, None]), ids[:, :1], ids)
-        for j, nleaf in enumerate(lb.tolist()):
-            if nleaf:
-                result[start + j] = ids[j, :nleaf].tolist()
-    return result
+def make_ids(tt, device, *, keys, leaves, seed, plan=None):
+    ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
+    permutation = allocate(tt, device, (keys + 15) // 16, 16, tt.uint32)
+    tensors = dict(indices=ids, scratch_perm=permutation)
+    pages = dict(indices=64, scratch_perm=64)
+    # Torch's CPU MT19937 initializes its state from the seed's low word.
+    job = dict(seed=seed & 0xFFFFFFFF)
+    scalars = {}
+    if plan is None:
+        job.update(keys=keys, leaves=leaves)
+        body = COARSE
+    else:
+        tensors["schedule"] = plan.tensor
+        pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
+        job["buckets"] = len(plan.ends)
+        body = LOCAL
+    launch(
+        tt,
+        device,
+        body,
+        tensors,
+        pages=pages,
+        scalars=scalars,
+        jobs=[job],
+        preamble=SEED_TYPES,
+        scratch=6400 + 32768 * (8 if plan else 4),
+    )
+    return ids

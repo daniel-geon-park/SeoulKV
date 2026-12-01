@@ -1,7 +1,8 @@
 """Device spherical Lloyd: tensor-FPU scores and owner-reduced centroid updates."""
 
-import torch
 import struct
+
+from .initialization import make_ids
 from seoulkv4._build.dm import allocate, launch
 
 GATHER = r"""
@@ -13,8 +14,9 @@ const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST),last=get_arg_val<uint
 uint32_t cached=0xffffffffu;
 for(uint32_t i=first;i<last;++i) {
     if(i<live) {
-        if(i/16!=cached) {noc_async_read(get_noc_addr(i/16,indices),base,64);noc_async_read_barrier();cached=i/16;}
-        noc_async_read(get_noc_addr(ids[i%16],keys),base+64,512);noc_async_read_barrier();
+        const uint32_t pos = get_arg_val<uint32_t>(BUILD_RT_ID_OFFSET) + i;
+        if(pos/16!=cached) {noc_async_read(get_noc_addr(pos/16,indices),base,64);noc_async_read_barrier();cached=pos/16;}
+        noc_async_read(get_noc_addr(ids[pos%16],keys),base+64,512);noc_async_read_barrier();
     } else for(uint32_t d=0;d<256;++d) row[d]=0;
     noc_async_write(base+64,get_noc_addr(i,centroids),512);noc_async_write_barrier();
 }
@@ -111,14 +113,8 @@ def jobs(device, n, *, workers=None, extra=None):
     ]
 
 
-def gather(tt, device, x, ids):
-    nc = len(ids)
+def gather(tt, device, x, indices, nc, *, offset=0):
     padded = (nc + 31) // 32 * 32
-    source = torch.zeros((padded + 15) // 16, 16, dtype=torch.int32)
-    source.flatten()[:nc] = torch.tensor(ids, dtype=torch.int32)
-    indices = tt.from_torch(
-        source, device=device, dtype=tt.uint32, layout=tt.ROW_MAJOR_LAYOUT
-    )
     centroids = allocate(tt, device, padded, 256, tt.bfloat16)
     launch(
         tt,
@@ -127,7 +123,7 @@ def gather(tt, device, x, ids):
         dict(keys=x, indices=indices, centroids=centroids),
         pages=dict(keys=512, indices=64, centroids=512),
         scalars={},
-        jobs=jobs(device, padded, extra=lambda _: dict(live=nc)),
+        jobs=jobs(device, padded, extra=lambda _: dict(live=nc, id_offset=offset)),
     )
     return centroids
 
@@ -210,14 +206,12 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
     return out
 
 
-def spherical(tt, device, x, nc, *, iterations, seed, initial_ids=None, epsilon=1e-9):
+def spherical(
+    tt, device, x, nc, *, iterations, seed, initial_ids=None, id_offset=0, epsilon=1e-9
+):
     if initial_ids is None:
-        g = torch.Generator().manual_seed(seed)
-        n = int(x.shape[-2])
-        initial_ids = (
-            torch.randperm(n, generator=g)[:nc] if nc <= n else torch.arange(nc) % n
-        ).tolist()
-    c = gather(tt, device, x, initial_ids)
+        initial_ids = make_ids(tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed)
+    c = gather(tt, device, x, initial_ids, nc, offset=id_offset)
     for _ in range(iterations):
         labels = assign(tt, device, x, c, live=nc)
         c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)

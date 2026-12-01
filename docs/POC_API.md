@@ -73,8 +73,11 @@ class SeoulKV4Index:
   omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
   rejected. Both paths construct all key planes, posting blocks, centroid
   layouts, scale tiles and FP8 `[V|K]` records. No original K/V is retained.
-  The TT build keeps keys, centroids and membership arrays on device; only
-  bounded control metadata returns to CPU. It is synchronous and takes no Q.
+  On TTNN inputs the device also generates seeded row IDs, apportions the leaf
+  budget, constructs packing maps and reduces validation flags. The host reads
+  bucket slice boundaries and status packets to schedule kernels. A build with
+  128 buckets in each of four heads returns 4,928 bytes in 13 control reads.
+  The synchronous build takes no Q.
   The borrowed MeshDevice must remain open until the index is closed.
   Cross-command-queue input dependencies remain the caller's responsibility.
 - `nprobe` is the number of centroids selected per query head in Stage I Fine.

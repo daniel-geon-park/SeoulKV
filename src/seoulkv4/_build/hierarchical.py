@@ -1,28 +1,13 @@
 """Device hierarchical spherical k-means with bounded bucket workspaces."""
 
 import logging
-import torch
 
 from .planner import plan_buckets
 
 from seoulkv4._build import kmeans
 from seoulkv4._build.dm import allocate
 from seoulkv4._build.partition import partition, emit
-from seoulkv4._build.initialization import local_initial_ids
-from seoulkv4._clustering import _allocate_leaves, _withdraw
-
-
-def leaf_allocation(counts, nc):
-    leaves = _allocate_leaves(counts, nc)
-    need = (2 - leaves).clamp_min(0) * (counts > 0)
-    spare = (leaves - 2).clamp_min(0)
-    deficit = int(need.sum())
-    if int(spare.sum()) < deficit:
-        raise ValueError("insufficient leaves for distinct spill-2 lists")
-    donors = spare.argsort(descending=True, stable=True)
-    leaves += need
-    leaves[donors] -= _withdraw(spare[donors], deficit)
-    return leaves
+from seoulkv4._build.initialization import make_ids
 
 
 def build_cell(
@@ -51,9 +36,7 @@ def build_cell(
         (end - key, stop - leaf)
         for (key, leaf), (end, stop) in zip(previous, plan.ends)
     ]
-    initial = local_initial_ids(
-        torch.tensor([v[0] for v in sizes]), torch.tensor([v[1] for v in sizes]), seed
-    )
+    initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=plan)
     centroids = allocate(tt, device, nc, 256, tt.bfloat16)
     memberships = allocate(tt, device, n, 16, tt.uint32)
     offset = leaf = 0
@@ -64,7 +47,7 @@ def build_cell(
         if not size:
             continue
         local_x = tt.slice(bucketed, (offset, 0), (offset + size, 256))
-        c, l = kmeans.spherical(
+        local_centroids, labels = kmeans.spherical(
             tt,
             device,
             local_x,
@@ -72,13 +55,14 @@ def build_cell(
             iterations=0 if size < nleaf else local_iters,
             seed=seed + 0x48494552 + bucket,
             epsilon=1e-12,
-            initial_ids=initial[bucket],
+            initial_ids=initial,
+            id_offset=leaf,
         )
         emit(
             tt,
             device,
-            c,
-            l,
+            local_centroids,
+            labels,
             tokens,
             centroids,
             memberships,
