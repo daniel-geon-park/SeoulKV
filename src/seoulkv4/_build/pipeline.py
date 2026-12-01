@@ -3,6 +3,7 @@
 import logging
 from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
+from .accumulator import clear_build_accumulators
 from seoulkv4._spec import CellSpec, IndexSpec
 
 
@@ -20,6 +21,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     bounds = []
     specs = []
     stats = []
+    clear_build_accumulators(tt, device, encoded["normalized"])
     maps = centroids.build_maps(tt, device)
     for head in range(4):
         at = perf_counter()
