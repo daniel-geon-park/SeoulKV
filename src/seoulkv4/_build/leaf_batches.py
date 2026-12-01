@@ -127,10 +127,64 @@ def update_batch(tt, device, buckets):
         bucket.centers = out
 
 
+COPY_ROWS = r"""
+constexpr uint32_t row_bytes = 512, depth = 16;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t offset = get_arg_val<uint32_t>(BUILD_RT_OFFSET);
+const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_DEST), row_bytes);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t row = get_arg_val<uint32_t>(BUILD_RT_FIRST); row < last; row += depth) {
+    const uint32_t count = last-row < depth ? last-row : depth;
+    for (uint32_t i = 0; i < count; ++i)
+        noc_async_read(get_noc_addr(offset+row+i, keys), base+i*row_bytes, row_bytes);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < count; ++i)
+        noc_async_write(base+i*row_bytes, get_noc_addr(row+i, dst), row_bytes);
+    noc_async_write_barrier();
+}
+"""
+
+
+def row_ranges(device, sizes):
+    """Partition nonempty buckets into contiguous ranges that fit one worker grid."""
+    grid = device.compute_with_storage_grid_size()
+    slots = max(1, grid.x * grid.y - len(sizes) + 1)
+    chunk = (sum(sizes) + slots - 1) // slots
+    for bucket, size in enumerate(sizes):
+        for first in range(0, size, chunk):
+            yield bucket, first, min(first + chunk, size)
+
+
+def extract_keys(tt, device, bucketed, slices):
+    sizes = [size for _, _, size, _ in slices]
+    outputs = [allocate(tt, device, size, 256, tt.bfloat16) for size in sizes]
+    work = [
+        dict(
+            first=first,
+            last=last,
+            offset=slices[i][0],
+            dest=outputs[i].buffer_address(),
+        )
+        for i, first, last in row_ranges(device, sizes)
+    ]
+    launch(
+        tt,
+        device,
+        COPY_ROWS,
+        dict(keys=bucketed, output=outputs[0]),
+        pages=dict(keys=512, output=512),
+        scalars={},
+        jobs=work,
+        scratch=16 * 512,
+    )
+    return outputs
+
+
 def fit(tt, device, bucketed, initial, slices, *, iterations):
     buckets = []
-    for offset, leaf, size, leaves in slices:
-        keys = tt.slice(bucketed, (offset, 0), (offset + size, 256))
+    for (offset, leaf, size, leaves), keys in zip(
+        slices, extract_keys(tt, device, bucketed, slices), strict=True
+    ):
         centers = kmeans.gather(tt, device, keys, initial, leaves, offset=leaf)
         buckets.append(Bucket(offset, leaf, size, leaves, keys, centers))
     active = [b for b in buckets if b.size >= b.leaves]
