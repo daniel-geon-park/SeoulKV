@@ -49,21 +49,17 @@ const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST), last=get_arg_val<uin
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
 auto maxima=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+512);
-uint32_t error=0;
+const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
 for(uint32_t d=0;d<256;++d) maxima[d]=0;
 for(uint32_t i=first;i<last;++i) {
     noc_async_read(get_noc_addr(head*context+i, keys),base,512); noc_async_read_barrier();
     for(uint32_t d=0;d<256;++d) {
         const uint32_t a=row[d]&0x7fff;
-        if(a>=0x7f80u) error=1;
-        else if(a>maxima[d]) maxima[d]=a;
+        if(a<0x7f80u && a>maxima[d]) maxima[d]=a;
     }
 }
-noc_async_write(base+512,get_noc_addr(head*16+shard,partials),1024);
+noc_async_write(base+512,get_noc_addr(head*shards+shard,partials),1024);
 noc_async_write_barrier();
-maxima[0]=error;
-for(uint32_t d=1;d<16;++d) maxima[d]=0;
-noc_async_write(base+512,get_noc_addr(head*16+shard,status),64);noc_async_write_barrier();
 """
 
 SCALE = r"""
@@ -72,8 +68,9 @@ auto input=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto output=reinterpret_cast<volatile tt_l1_ptr float*>(base+1024);
 auto packet=reinterpret_cast<volatile tt_l1_ptr float*>(base+2048);
 for(uint32_t d=0;d<256;++d) output[d]=0;
-for(uint32_t shard=0;shard<16;++shard) {
-    noc_async_read(get_noc_addr(head*16+shard,partials),base,1024);noc_async_read_barrier();
+const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
+for(uint32_t shard=0;shard<shards;++shard) {
+    noc_async_read(get_noc_addr(head*shards+shard,partials),base,1024);noc_async_read_barrier();
     for(uint32_t d=0;d<256;++d) {
         const float v=from_bf16(uint16_t(input[d]));
         if(v>output[d]) output[d]=v;
@@ -106,30 +103,40 @@ auto record=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+2304);
 auto norm=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+2816);
 auto flag=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+3328);
 noc_async_read(get_noc_addr(head,scales),base+1024,1024);noc_async_read_barrier();
+auto steps = reinterpret_cast<volatile tt_l1_ptr float*>(base+3392);
+for (uint32_t d = 0; d < 256; ++d) {
+    // Retain both FP32 rounding boundaries, including overflow of 2*a.
+    volatile float twice = 2.f * scale[d];
+    steps[d] = twice / 256.f;
+}
 uint32_t error=0;
 for(uint32_t i=first;i<last;++i) {
     noc_async_read(get_noc_addr(head*context+i,keys),base,512);
     noc_async_read(get_noc_addr(head*context+i,values),base+512,512);noc_async_read_barrier();
     float sum=0;
-    for(uint32_t j=0;j<64;++j) top[j]=mid[j]=0;
-    for(uint32_t j=0;j<128;++j) low[j]=0;
-    for(uint32_t d=0;d<256;++d) {
-        if((k[d]&0x7fff)>=0x7f80 || (v[d]&0x7fff)>=0x7f80) error=1;
-        const float x=from_bf16(k[d]), a=scale[d];
-        // TT's scalar compiler permits reassociation. These boundaries match
-        // Torch FP32's multiply, divide and add, including finite overflow.
-        volatile float twice=2.f*a;
-        volatile float step=twice/256.f;
-        volatile float shifted=x+a;
-        const float z=shifted/step;
-        FloatWord zw; zw.f=z;
-        const bool nan=(zw.u&0x7fffffffu)>0x7f800000u;
-        const uint32_t code=nan?0:z<=0.f?0:z>=255.f?255:uint32_t(z);
-        top[d/4] |= uint8_t((code>>6)<<(2*(d%4)));
-        mid[d/4] |= uint8_t(((code>>4)&3)<<(2*(d%4)));
-        low[d/2] |= uint8_t((code&15)<<(4*(d%2)));
-        record[d]=fp8(v[d]); record[256+d]=fp8(k[d]);
-        sum += x*x;
+    for (uint32_t group = 0; group < 64; ++group) {
+        uint32_t upper = 0, middle = 0, lower = 0;
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            const uint32_t d = 4*group + lane;
+            const uint16_t kb = k[d], vb = v[d];
+            if ((kb & 0x7fff) >= 0x7f80 || (vb & 0x7fff) >= 0x7f80) error = 1;
+            const float x = from_bf16(kb);
+            volatile float shifted = x + scale[d];
+            const float z = shifted / steps[d];
+            FloatWord zw; zw.f = z;
+            const bool nan = (zw.u & 0x7fffffffu) > 0x7f800000u;
+            const uint32_t code = nan || z <= 0.f ? 0 : z >= 255.f ? 255 : uint32_t(z);
+            upper |= (code >> 6) << (2*lane);
+            middle |= ((code >> 4) & 3) << (2*lane);
+            lower |= (code & 15) << (4*lane);
+            record[d] = fp8(vb);
+            record[256+d] = fp8(kb);
+            sum += x*x;
+        }
+        top[group] = uint8_t(upper);
+        mid[group] = uint8_t(middle);
+        low[2*group] = uint8_t(lower);
+        low[2*group+1] = uint8_t(lower >> 8);
     }
     const uint32_t row=head*context+i;
     noc_async_write(base+2048,get_noc_addr(row,prefix),64);
@@ -145,7 +152,7 @@ for(uint32_t i=first;i<last;++i) {
 }
 for(uint32_t d=0;d<16;++d) flag[d]=0;
 flag[0]=error;
-noc_async_write(base+3328,get_noc_addr(head*16+shard,status),64);noc_async_write_barrier();
+noc_async_write(base+3328,get_noc_addr(head*get_compile_time_arg_val(BUILD_CT_SHARDS)+shard,status),64);noc_async_write_barrier();
 """
 
 
@@ -153,7 +160,7 @@ REDUCE_ERRORS = r"""
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 uint32_t error = 0;
-for (uint32_t i = 0; i < 64; ++i) {
+for (uint32_t i = 0; i < get_compile_time_arg_val(BUILD_CT_PACKETS); ++i) {
     noc_async_read(get_noc_addr(i, flags), base, 64);
     noc_async_read_barrier();
     error |= packet[0];
@@ -169,21 +176,33 @@ def prepare(tt, device, k, v, *, r0, r1):
     context = int(k.shape[-2])
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
-    partials = allocate(tt, device, 64, 256, tt.uint32)
-    status = allocate(tt, device, 64, 16, tt.uint32)
-    jobs = [
-        dict(head=h, shard=s, first=context * s // 16, last=context * (s + 1) // 16)
-        for h in range(4)
-        for s in range(16)
-    ]
+    grid = device.compute_with_storage_grid_size()
+    shards = min(context, grid.x * grid.y // 4)
+    encode_shards = min(context, 2 * shards)
+    packets = 4 * encode_shards
+    partials = allocate(tt, device, 4 * shards, 256, tt.uint32)
+    status = allocate(tt, device, packets, 16, tt.uint32)
+
+    def shard_jobs(count):
+        return [
+            dict(
+                head=h,
+                shard=s,
+                first=context * s // count,
+                last=context * (s + 1) // count,
+            )
+            for h in range(4)
+            for s in range(count)
+        ]
+
     launch(
         tt,
         device,
         PARTIAL_MAX,
-        dict(keys=k, partials=partials, status=status),
-        pages=dict(keys=512, partials=1024, status=64),
-        scalars=dict(context=context),
-        jobs=jobs,
+        dict(keys=k, partials=partials),
+        pages=dict(keys=512, partials=1024),
+        scalars=dict(context=context, shards=shards),
+        jobs=shard_jobs(shards),
     )
     scales = allocate(tt, device, 4, 256, tt.float32)
     query_scales = allocate(tt, device, 4, 32768, tt.uint8, l1=True)
@@ -193,7 +212,7 @@ def prepare(tt, device, k, v, *, r0, r1):
         SCALE,
         dict(partials=partials, scales=scales, query_scales=query_scales),
         pages=dict(partials=1024, scales=1024, query_scales=32768),
-        scalars={},
+        scalars=dict(shards=shards),
         jobs=[dict(head=h) for h in range(4)],
     )
     prefix = allocate(tt, device, 4 * context, 64, tt.uint8)
@@ -212,6 +231,7 @@ def prepare(tt, device, k, v, *, r0, r1):
         normalized=normalized,
         status=status,
     )
+    encode_jobs = shard_jobs(encode_shards)
     launch(
         tt,
         device,
@@ -228,12 +248,21 @@ def prepare(tt, device, k, v, *, r0, r1):
             normalized=512,
             status=64,
         ),
-        scalars=dict(context=context, r0=r0, r1=r1),
-        jobs=jobs,
+        scalars=dict(context=context, r0=r0, r1=r1, shards=encode_shards),
+        jobs=encode_jobs[::2],
+        writer_jobs=encode_jobs[1::2],
+        scratch=4608,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
-    launch(tt, device, REDUCE_ERRORS, dict(flags=status, result=result),
-           pages=dict(flags=64, result=64), scalars={}, jobs=[dict(first=0,last=1)])
+    launch(
+        tt,
+        device,
+        REDUCE_ERRORS,
+        dict(flags=status, result=result),
+        pages=dict(flags=64, result=64),
+        scalars=dict(packets=packets),
+        jobs=[dict(first=0, last=1)],
+    )
     if read_control(tt, result, 16)[0]:
         raise ValueError("K/V must be finite")
     return dict(

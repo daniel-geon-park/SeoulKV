@@ -8,6 +8,7 @@ from seoulkv4._kernels.common.core_ranges import core_ranges
 
 class BuildCB(IntEnum):
     SCRATCH = 0
+    WRITER_SCRATCH = 1
 
 
 def allocate(tt, device, rows, cols, dtype, *, l1=False):
@@ -27,8 +28,20 @@ def read_control(tt, tensor, words):
     return memoryview(tensor.cpu().to_numpy()).cast("B").cast("I")
 
 
-def launch(tt, device, body, tensors, *, pages, scalars, jobs, scratch=65536, preamble=""):
-    """One independent job/core; a job is a dict of named uint32 values."""
+def launch(
+    tt,
+    device,
+    body,
+    tensors,
+    *,
+    pages,
+    scalars,
+    jobs,
+    scratch=65536,
+    preamble="",
+    writer_jobs=None,
+):
+    """Run independent row ranges, optionally on both data-movement RISCs per core."""
     names = tuple(tensors)
     rt = layout(*names, *jobs[0])
     ct = CompileABI(layout(*scalars), names)
@@ -47,10 +60,7 @@ def launch(tt, device, body, tensors, *, pages, scalars, jobs, scratch=65536, pr
         for n in names
     )
     source = (
-        ct.cpp_defines("BUILD_CT")
-        + rt.cpp_defines("BUILD_RT")
-        + f"#define BUILD_SCRATCH {int(BuildCB.SCRATCH)}\n"
-        + r"""
+        r"""
 #include "api/dataflow/dataflow_api.h"
 union FloatWord { uint32_t u; float f; };
 inline float from_bf16(uint16_t x) { FloatWord v; v.u=uint32_t(x)<<16; return v.f; }
@@ -91,38 +101,48 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     if len(jobs) > len(points):
         raise ValueError("build jobs exceed usable worker grid")
     points = points[: len(jobs)]
-    args = tt.RuntimeArgs()
-    for (x, y), job in zip(points, jobs):
-        args[x][y] = rt.pack(
-            **{n: t.buffer_address() for n, t in tensors.items()}, **job
-        )
     cores = core_ranges(tt, points)
-    program = tt.ProgramDescriptor(
-        kernels=[
+    processors = [(jobs, BuildCB.SCRATCH, tt.ReaderConfigDescriptor())]
+    if writer_jobs is not None:
+        if len(writer_jobs) != len(jobs):
+            raise ValueError("paired jobs must cover the same workers")
+        processors.append(
+            (writer_jobs, BuildCB.WRITER_SCRATCH, tt.WriterConfigDescriptor())
+        )
+    addresses = {name: tensor.buffer_address() for name, tensor in tensors.items()}
+    compile_args = ct.pack(tt, tensors=tensors, **scalars)
+    kernels, cbs = [], []
+    for work, cb, config in processors:
+        args = tt.RuntimeArgs()
+        for (x, y), job in zip(points, work):
+            args[x][y] = rt.pack(**addresses, **job)
+        kernels.append(
             tt.KernelDescriptor(
-                kernel_source=source,
+                kernel_source=(
+                    ct.cpp_defines("BUILD_CT")
+                    + rt.cpp_defines("BUILD_RT")
+                    + f"#define BUILD_SCRATCH {int(cb)}\n"
+                    + source
+                ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
-                compile_time_args=ct.pack(tt, tensors=tensors, **scalars),
+                compile_time_args=compile_args,
                 runtime_args=args,
-                config=tt.ReaderConfigDescriptor(),
+                config=config,
             )
-        ],
-        cbs=[
+        )
+        cbs.append(
             tt.CBDescriptor(
                 total_size=scratch,
                 core_ranges=cores,
                 format_descriptors=[
                     tt.CBFormatDescriptor(
-                        buffer_index=int(BuildCB.SCRATCH),
-                        data_format=tt.uint8,
-                        page_size=scratch,
+                        buffer_index=int(cb), data_format=tt.uint8, page_size=scratch
                     )
                 ],
             )
-        ],
-        semaphores=[],
-    )
+        )
+    program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     io = list(tensors.values())
     # generic_op requires two handles even for a write-only fill. Alias its
     # output as the input witness instead of allocating an unused tensor.
