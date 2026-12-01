@@ -319,21 +319,39 @@ def build(
     static_buffers=None,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
-    selected = selected.long()
-    if select and (not score or not torch.equal(selected, cell["coarse_ids"].long())):
-        raise ValueError("selection requires scoring the sorted full coarse fixture")
-    if external_tags is not None and not select:
-        raise ValueError("external Coarse tags require native Fine selection")
-    if dynamic_external and external_tags is None:
-        raise ValueError("dynamic Fine requires Program C's external tag tensor")
-    if (
-        selected.ndim != 1
-        or not len(selected)
-        or (selected < 0).any()
-        or (selected >= len(cell["levels"])).any()
-    ):
-        raise ValueError("nonempty in-range centroid IDs required")
-    live_capacity = len(cell["levels"]) if dynamic_external else len(selected)
+    native = static_buffers is not None and dynamic_external
+    if native:
+        if (
+            not select
+            or not score
+            or external_tags is None
+            or shared_upper is None
+            or external_query is None
+        ):
+            raise ValueError("native Fine requires external tags, shared upper and Q")
+        live_capacity = int(cell["ncentroids"])
+        selected_count = int(cell["p"])
+    else:
+        selected = selected.long()
+        if select and (
+            not score or not torch.equal(selected, cell["coarse_ids"].long())
+        ):
+            raise ValueError(
+                "selection requires scoring the sorted full coarse fixture"
+            )
+        if external_tags is not None and not select:
+            raise ValueError("external Coarse tags require native Fine selection")
+        if dynamic_external and external_tags is None:
+            raise ValueError("dynamic Fine requires external tags")
+        if (
+            selected.ndim != 1
+            or not len(selected)
+            or (selected < 0).any()
+            or (selected >= len(cell["levels"])).any()
+        ):
+            raise ValueError("nonempty in-range centroid IDs required")
+        selected_count = len(selected)
+        live_capacity = len(cell["levels"]) if dynamic_external else selected_count
     n = max(128 if select else 32, (live_capacity + 31) // 32 * 32)
 
     def upload(value, dtype, *, dram=False, tiled=False):
@@ -347,7 +365,7 @@ def build(
 
     upper = upload(cell["upper"], tt.uint8) if shared_upper is None else shared_upper
     query_order = coordinate_order()
-    lower_value = cell["lower"]
+    lower_value = None if native else cell["lower"]
     if shared_upper is not None:
         from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
             fine_coordinate_order,
@@ -368,23 +386,21 @@ def build(
         )
     if cell.get("group_scale_size") != 32:
         raise ValueError("Fine requires one resident scale per 32-centroid group")
-    scales = cell["fine_scale"].float().reshape(-1, 32)
-    if not torch.equal(scales, scales[:, :1].expand_as(scales)):
-        raise ValueError("Fine centroid scales are not shared within each group")
-    group_scales = cell.get("group_fine_scale")
-    if group_scales is None:
-        raise ValueError("Fine group-scale table is missing")
-    group_scales = group_scales.float()
-    if not torch.equal(group_scales, scales[:, 0]):
-        raise ValueError("Fine group-scale table disagrees with the reference view")
-    group_scales = torch.nn.functional.pad(group_scales, (0, (-len(group_scales)) % 16))
-    tables = (
-        static_buffers["tables"]
-        if static_buffers is not None
-        else upload(
+    if static_buffers is not None:
+        tables = static_buffers["tables"]
+        scale_transport_bytes = int(tables.shape[-2]) * 64
+    else:
+        scales = cell["fine_scale"].float().reshape(-1, 32)
+        group_scales = cell["group_fine_scale"].float()
+        if not torch.equal(scales, group_scales[:, None].expand_as(scales)):
+            raise ValueError("Fine group scale views disagree")
+        group_scales = torch.nn.functional.pad(
+            group_scales, (0, (-len(group_scales)) % 16)
+        )
+        tables = upload(
             group_scales.contiguous().view(torch.uint8).reshape(-1, 64), tt.uint8
         )
-    )
+        scale_transport_bytes = group_scales.numel() * 4
     if external_tags is None:
         ids = torch.zeros(n, dtype=torch.int32)
         ids[: len(selected)] = selected.int()
@@ -424,7 +440,7 @@ def build(
                 point,
                 first,
                 (end - first) * 32,
-                max(0, min(len(selected), end * 32) - first * 32),
+                max(0, min(selected_count, end * 32) - first * 32),
             )
         )
     max_local = max(row[2] for row in shards)
@@ -583,7 +599,7 @@ def build(
                 **(
                     dict(
                         total=n,
-                        live=len(selected),
+                        live=selected_count,
                         p=cell["p"],
                         out=selection["outwidth"],
                         max_local=selection["max_local"],
@@ -632,7 +648,7 @@ def build(
         dynamic_external=dynamic_external,
         input_supply="dual-risc" if dual_reader else "ncrisc",
         centroid_scale_group=32,
-        centroid_scale_t1_bytes=group_scales.numel() * 4,
+        centroid_scale_t1_bytes=scale_transport_bytes,
         query=query,
         query_order=query_order,
     )
@@ -669,7 +685,7 @@ def build_all(
             tt,
             device,
             cell,
-            cell["coarse_ids"],
+            cell.get("coarse_ids"),
             score=score,
             points=group,
             select=select,

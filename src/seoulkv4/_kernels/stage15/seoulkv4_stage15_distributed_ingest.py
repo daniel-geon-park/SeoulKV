@@ -449,11 +449,15 @@ void kernel_main() {
         noc_semaphore_set(
             reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(JOIN)), 0);
         /*@S15D_INGEST_JOIN_RESET_E*/
+        // Preserve a failed replay until the caller explicitly inspects status.
+        noc_async_read(get_noc_addr(SLOT, status), sp, 64);
+        noc_async_read_barrier();
         auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(sp);
+        const uint32_t previous_error = s[1];
         for (uint32_t i = 0; i < (DIAGNOSTICS ? 16u : 2u); ++i)
             s[i] = 0;
         s[0] = unique;
-        s[1] = error;
+        s[1] = previous_error | error;
         if constexpr (DIAGNOSTICS) {
             s[3] = n;
             for (uint32_t w = 0; w < NW; ++w) {
@@ -543,6 +547,7 @@ def build(
     diagnostics=True,
     prepacked=None,
     device_blocks=None,
+    posting_bound_fn=None,
 ):
     from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
 
@@ -578,7 +583,7 @@ def build(
         ):
             raise ValueError("precomputed posting blocks must match the index cells")
     specs = []
-    for c, h, g, pack in zip(cells, cluster_ids, groups, packs):
+    for slot, (c, h, g, pack) in enumerate(zip(cells, cluster_ids, groups, packs)):
         if not g:
             raise ValueError("empty ingestion group")
         fw = math.prod(h.shape)
@@ -587,9 +592,13 @@ def build(
         # Any worker owns at most LOCAL distinct selected clusters. Their raw
         # postings cannot exceed the sum of the LOCAL largest lists globally.
         # Deduplication only decreases this count; no runtime truncation occurs.
-        posting_capacity = posting_bound(c["offsets"], local)
+        posting_capacity = (
+            posting_bound(c["offsets"], local)
+            if posting_bound_fn is None
+            else posting_bound_fn(slot, local)
+        )
         local, scratch = layout(
-            len(c["offsets"]) - 1,
+            (c["ncentroids"] if "ncentroids" in c else len(c["offsets"]) - 1),
             fw,
             capacity,
             len(g),
@@ -615,7 +624,13 @@ def build(
 
     ids = alloc(slots * capacity // 16, 16, tt.uint32)
     prefix = alloc(slots * capacity // 64, 4096, tt.uint8)
-    status = alloc(slots, 16, tt.uint32)
+    status = tt.from_torch(
+        torch.zeros(slots, 16, dtype=torch.int32),
+        device=device,
+        dtype=tt.uint32,
+        layout=tt.ROW_MAJOR_LAYOUT,
+        memory_config=tt.L1_MEMORY_CONFIG,
+    )
     clusters = tt.from_torch(
         torch.arange(capacity // 4)
         .int()
@@ -662,7 +677,7 @@ def build(
         from seoulkv4._kernels.stage15.abi import INGEST_CT, ingest_runtime
 
         scalar_fields = dict(
-            nc=len(c["offsets"]) - 1,
+            nc=(c["ncentroids"] if "ncentroids" in c else len(c["offsets"]) - 1),
             context=c["context"],
             capacity=capacity,
             fine_width=fw,

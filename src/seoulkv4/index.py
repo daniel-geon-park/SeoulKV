@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from seoulkv4 import _payload
+from seoulkv4._spec import IndexSpec
 from seoulkv4._codecs import complete
 from seoulkv4._codecs.index import (
     QUERY_FIELDS,
@@ -58,6 +59,7 @@ class SeoulKV4Index:
         )
         self._nprobe_source = metadata.get("nprobe_source")
         self._payload = payload
+        self._spec = IndexSpec.from_host(self._cells, payload)
         context = self._zones.context
         if payload["kv8"].dtype != torch.uint8 or tuple(payload["kv8"].shape) != (
             4,
@@ -76,8 +78,37 @@ class SeoulKV4Index:
         if any(len(payload[name]) != 4 for name in ("coarse", "fine", "postings")):
             raise ValueError("four static cell payloads required")
         self._device = self._tt = self._device_payload = None
+        self._bound_provider = None
         self._borrowers = 0
         self._closed = False
+
+    @classmethod
+    def _from_device(cls, spec, buffers, *, tt, device, posting_bound):
+        if len(spec.cells) != 4 or len(spec.postings) != 4:
+            raise ValueError("four native index cells required")
+        required = {
+            "coarse",
+            "fine",
+            "query_scales",
+            "residual2",
+            "residual4",
+            "postings",
+            "kv8",
+        }
+        if set(buffers) != required:
+            raise ValueError("incomplete native static buffers")
+        obj = cls.__new__(cls)
+        obj._spec = spec
+        obj._zones = AttentionZones.from_fixture(
+            [c.runtime() for c in spec.cells], context=spec.cells[0].context
+        )
+        obj._nprobe_source = "device build"
+        obj._cells = obj._payload = None
+        obj._tt, obj._device, obj._device_payload = tt, device, buffers
+        obj._bound_provider = posting_bound
+        obj._borrowers = 0
+        obj._closed = False
+        return obj
 
     @classmethod
     def load(
@@ -252,6 +283,7 @@ class SeoulKV4Index:
         self._device_payload = self._tt = self._device = self._payload = self._cells = (
             None
         )
+        self._spec = self._bound_provider = None
         self._closed = True
 
     def __enter__(self):
@@ -260,6 +292,25 @@ class SeoulKV4Index:
 
     def __exit__(self, *args):
         self.close()
+
+    def _runtime_cells(self):
+        self._require_open()
+        return [c.runtime() for c in self._spec.cells]
+
+    def _posting_bound(self, slot, limit):
+        from seoulkv4._kernels.stage15.seoulkv4_stage15_distributed_ingest import (
+            posting_bound,
+        )
+
+        if self._bound_provider is not None:
+            return self._bound_provider(slot, limit)
+        return posting_bound(self._cells[slot]["offsets"], limit)
+
+    def _reference_cells(self, q=None):
+        self._require_open()
+        if self._cells is None:
+            raise RuntimeError("native reference inspection is not implemented yet")
+        return self._live_cells(q)
 
     def _live_cells(self, q=None):
         """Private per-instance descriptors; the selector receives live device tags."""
@@ -286,9 +337,9 @@ class SeoulKV4Index:
         return {
             **self._zones.metadata(),
             "summary_codec": "group-scale-32-v1",
-            "nprobe": [int(cell["p"]) for cell in self._cells],
-            "lambda": [float(cell["lam"]) for cell in self._cells],
-            "key_hashes": [cell["key_hash"] for cell in self._cells],
+            "nprobe": [cell.p for cell in self._spec.cells],
+            "lambda": [cell.lam for cell in self._spec.cells],
+            "key_hashes": [cell.key_hash for cell in self._spec.cells],
             "nprobe_source": self._nprobe_source,
             "complete": True,
             "format_version": complete.VERSION,

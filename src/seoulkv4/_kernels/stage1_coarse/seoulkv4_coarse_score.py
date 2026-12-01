@@ -182,7 +182,9 @@ def build_cell(
     """Build one dense cell scorer over a fixed, disjoint worker group."""
     if debug_heads and not select:
         raise ValueError("debug head export requires the Coarse selector")
-    ncentroids = int(cell["upper"].shape[0])
+    ncentroids = int(
+        cell["ncentroids"] if "ncentroids" in cell else cell["upper"].shape[0]
+    )
     padded = (ncentroids + 63) // 64 * 64
     chunks = padded // 32
     if not points or len(points) != len(set(points)) or len(points) > chunks:

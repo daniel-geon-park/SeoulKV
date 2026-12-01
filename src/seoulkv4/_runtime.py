@@ -81,7 +81,8 @@ def initialize(ttnn, device, q, index, args):
         workers=args.skv4_stage15_workers,
         debug_snapshots=args.skv4_debug_indices,
         posting_lists=stage1_state["cells"],
-        static_postings=index._payload["postings"],
+        static_postings=[{"stats": dict(p)} for p in index._spec.postings],
+        posting_bound_fn=index._posting_bound,
         device_postings=static["postings"],
     )
     lookup = selector15["ids"]
@@ -417,7 +418,7 @@ def metadata(state):
         "candidate_pool_scope": "Stage-1.5 GQA union, then Stage-1.6/Stage-II GQA union",
         "stage16_handoff": state.get("selector", {}).get("stage16_handoff"),
         "stage2_prefix_handoff_l1_bytes": state["slots"]
-        * state["candidates"].shape[-1]
+        * state["selector15"]["stage15_candidates"]
         * 64,
         "stage16_partition": "source-ordered deduplicated union balanced by live count across four workers",
         "stage16_local_selection": (
@@ -433,3 +434,16 @@ def metadata(state):
         "stage2_intermediate_scores": "L1 only",
         "topk_handoff": "persistent L1 final-ID mailbox inside fused refinement/attention",
     }
+
+
+def check_status(state):
+    """Read compact sticky status only at an explicit host synchronization."""
+    if "selector15" not in state:
+        return
+    packet = (
+        state["ttnn"]
+        .to_torch(state["selector15"]["cluster_ingest"]["counts"])
+        .reshape(4, 16)
+    )
+    if (packet[:, 1] != 0).any():
+        raise RuntimeError(f"SeoulKV4 ingestion error: {packet[:, :2].tolist()}")

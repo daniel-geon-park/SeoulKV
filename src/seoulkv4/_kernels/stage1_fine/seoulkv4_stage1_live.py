@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 import torch
 
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import encounter_union
@@ -86,17 +87,14 @@ def prepare(tt, device, q, args, *, index, static_buffers):
     if (args.n_conc, args.seq_len, args.n_kv_heads, args.n_heads) != (1, 1, 4, 16):
         raise ValueError("live Stage I currently supports c1/seq1/GQA4x4 only")
     attention_zones = index._zones
-    if isinstance(q, torch.Tensor):
-        live_cells = index._live_cells(q)
-    else:
-        live_cells = index._live_cells()
+    live_cells = index._runtime_cells()
 
     groups = _worker_groups(device)
     coarse_groups, query_points = _overlap_groups(device)
     prepared_query = query_prepare.build(
         tt,
         device,
-        index._payload["scales"],
+        None,
         [cell["lam"] for cell in live_cells],
         profile=os.environ.get("SKV4_QUERY_PREPARE_PROFILE", "0") == "1",
         core_points=query_points,
@@ -147,14 +145,11 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         static_buffers=static_buffers["fine"],
     )
 
-    # Untimed initialization supplies host references/capacity checks only.
+    # Initialize the programs without reconstructing a host candidate pool.
     # Fine itself was already built without observing these runtime counts.
     run_coarse()
     fine["run"]()
     tt.synchronize_device(device)
-    coarse_tags, selected, pools, counts, padded = _read_handoff(
-        tt, live_cells, coarse["states"], fine["states"], args
-    )
 
     def run():
         run_coarse()
@@ -162,15 +157,16 @@ def prepare(tt, device, q, args, *, index, static_buffers):
 
     return dict(
         cells=live_cells,
+        reference_index=index,
         attention_zones=attention_zones,
         meta={"nprobe_source": index._nprobe_source},
         coarse=coarse,
-        coarse_tags=coarse_tags,
+        coarse_tags=None,
         fine=fine["states"],
-        selected=selected,
-        pools=pools,
-        counts=counts,
-        candidates=padded,
+        selected=None,
+        pools=None,
+        counts=None,
+        candidates=None,
         run=run,
         program_count=2,
         programs=(dict(descriptor=combined, io=combined_io, run=run_coarse), fine),
@@ -187,8 +183,9 @@ def bind_query(tt, state, q):
     query_prepare.bind(tt, state["query_prepare"], q)
 
 
-def refresh_handoff(tt, state, args):
+def refresh_handoff(tt, state, args, *, q=None):
     """Refresh host references from the most recently completed query."""
+    state["cells"] = state["reference_index"]._reference_cells(q)
     values = _read_handoff(
         tt, state["cells"], state["coarse"]["states"], state["fine"], args
     )
@@ -205,20 +202,23 @@ def refresh_handoff(tt, state, args):
 
 def verify_initial(tt, state, stage15):
     """Verify the initialization query before any per-run Q replacement."""
-    for coarse_state, expected_tags in zip(
-        state["coarse"]["states"], state["coarse_tags"]
-    ):
-        got = read_coarse(tt, coarse_state["selection"])
-        if not torch.equal(got, expected_tags):
-            raise AssertionError("live Coarse tags changed across replay")
-    for fine_state, expected in zip(state["fine"], state["selected"]):
-        got = _selected_clusters(tt, fine_state)
-        if not torch.equal(got, expected):
-            raise AssertionError("live Fine cluster union changed across replay")
-    from seoulkv4._kernels.stage15.seoulkv4_stage15_ingest import verify
+    packet = tt.to_torch(stage15["cluster_ingest"]["counts"]).reshape(4, 16).long()
+    if (packet[:, 1] != 0).any():
+        raise RuntimeError(f"Stage1.5 ingestion failed: {packet[:, :2].tolist()}")
+    state["counts"] = packet[:, 0].tolist()
+    stage15["cluster_ingest_status"] = packet.tolist()
+    if stage15["cluster_ingest"].get("diagnostics"):
+        refresh_handoff(
+            tt,
+            state,
+            SimpleNamespace(
+                skv4_stage15_m=2048,
+                skv4_stage15_candidates=stage15["cluster_ingest"]["capacity"],
+            ),
+        )
+        from seoulkv4._kernels.stage15.seoulkv4_stage15_ingest import verify
 
-    _, status = verify(tt, stage15["cluster_ingest"], state["cells"], state["selected"])
-    stage15["cluster_ingest_status"] = status.tolist()
+        verify(tt, stage15["cluster_ingest"], state["cells"], state["selected"])
     state["live_verified"] = True
 
 
@@ -237,14 +237,19 @@ def metadata(state):
         centroid_codec="fp16-scale-odd-v1",
         centroid_scale_group=32,
         centroid_scale_t1_bytes=sum(
-            ((len(cell["group_fine_scale"]) + 15) // 16) * 64 for cell in state["cells"]
+            ((int(cell.get("ncentroids", 0)) // 32 + 15) // 16) * 64
+            for cell in state["reference_index"]._runtime_cells()
         ),
         interval_output_t2_bytes=0,
         debug_head_positions_t2_bytes=sum(
             0 if item["heads"] is None else 4 * int(cell["p"]) * 4
             for item, cell in zip(state["coarse"]["states"], state["cells"])
         ),
-        coarse_survivors=[len(tags) for tags in state["coarse_tags"]],
+        coarse_survivors=(
+            None
+            if state["coarse_tags"] is None
+            else [len(tags) for tags in state["coarse_tags"]]
+        ),
         reference_live_candidates=state["counts"],
         program_count=state["program_count"],
         workers=sum(state["worker_groups"]),

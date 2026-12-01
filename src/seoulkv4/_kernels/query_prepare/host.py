@@ -63,9 +63,11 @@ def build(
     consumer_ready_semaphore=0,
     static_scale=None,
 ):
-    if tuple(scales.shape) != (4, 256) or len(lambdas) != 4:
+    if len(lambdas) != 4 or (scales is not None and tuple(scales.shape) != (4, 256)):
         raise ValueError("QueryPrepare supports GQA4x4, dimension256 only")
-    if not torch.isfinite(scales).all() or (scales <= 0).any():
+    if scales is None and static_scale is None:
+        raise ValueError("key scale tiles required")
+    if scales is not None and (not torch.isfinite(scales).all() or (scales <= 0).any()):
         raise ValueError("positive finite key scales required")
 
     def allocate(shape, *, tiled=False, dram=False, dtype=None):

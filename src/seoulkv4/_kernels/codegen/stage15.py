@@ -492,11 +492,14 @@ __attribute__((noinline)) void run() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_INGEST_JOIN_RESET_E", 0);
 #endif
+        noc_async_read(get_noc_addr(SLOT, status), sp, 64);
+        noc_async_read_barrier();
         auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(sp);
+        const uint32_t previous_error = s[1];
         for (uint32_t i = 0; i < (DIAGNOSTICS ? 16u : 2u); ++i)
             s[i] = 0;
         s[0] = unique;
-        s[1] = error;
+        s[1] = previous_error | error;
         if constexpr (DIAGNOSTICS) {
             s[3] = n;
             for (uint32_t w = 0; w < NW; ++w) {
@@ -2004,11 +2007,14 @@ void kernel_main() {
         noc_semaphore_set(
             reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(JOIN)), 0);
         /*@S15D_INGEST_JOIN_RESET_E*/
+        noc_async_read(get_noc_addr(SLOT, status), sp, 64);
+        noc_async_read_barrier();
         auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(sp);
+        const uint32_t previous_error = s[1];
         for (uint32_t i = 0; i < (DIAGNOSTICS ? 16u : 2u); ++i)
             s[i] = 0;
         s[0] = unique;
-        s[1] = error;
+        s[1] = previous_error | error;
         if constexpr (DIAGNOSTICS) {
             s[3] = n;
             for (uint32_t w = 0; w < NW; ++w) {

@@ -102,6 +102,8 @@ class SeoulKV4:
         self._require_open()
         if self._tt is not None:
             self._tt.synchronize_device(self._device)
+            if self._state is not None:
+                _runtime.check_status(self._state)
 
     def metadata(self) -> dict:
         """Host-only configuration and program metadata; never reads device tensors."""

@@ -651,7 +651,7 @@ def prepare(
     if n > 65536:
         raise ValueError("global fused Fine positions exceed16 bits")
     outwidth = math.ceil((16 + 4 * p) / 16) * 16
-    live = len(cell["coarse_ids"])
+    live = int(cell["p"]) if external_tags is not None else len(cell["coarse_ids"])
     if external_tags is None:
         tags = torch.zeros(math.ceil(n / 1024) * 1024, dtype=torch.int64)
         tags[:live] = cell["coarse_ids"].long() | (cell["head_mask"].long() << 28)

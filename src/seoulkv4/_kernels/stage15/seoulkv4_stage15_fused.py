@@ -102,6 +102,7 @@ def build_stage15(
     posting_lists=None,
     static_postings=None,
     device_postings=None,
+    posting_bound_fn=None,
 ):
     """Build the sole production Stage-1.5 program.
 
@@ -150,6 +151,7 @@ def build_stage15(
         diagnostics=debug_snapshots,
         prepacked=static_postings,
         device_blocks=device_postings,
+        posting_bound_fn=posting_bound_fn,
     )
     prefix2, candidates, cluster_ids = (
         ingest["prefix"],
