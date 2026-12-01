@@ -24,6 +24,27 @@ const uint32_t id_addr = base + 2 * width * dim * 4 + width * 4;
 const uint32_t row_addr = id_addr + batch_rows * 64;
 auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(id_addr);
 auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(row_addr);
+const bool track = get_arg_val<uint32_t>(BUILD_RT_TRACK);
+auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr + batch_rows * 512);
+uint32_t dirty = ~0u;
+if (track) {
+    dirty = 0;
+    for (uint32_t r = 0; r < n; r += batch_rows) {
+        const uint32_t size = n-r < batch_rows ? n-r : batch_rows;
+        for (uint32_t i = 0; i < size; ++i)
+            noc_async_read(get_noc_addr(r+i, ids), id_addr+i*64, 64);
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint32_t next = label[i*16], old = label[i*16+2];
+            owners[r+i] = next;
+            if (next == old) continue;
+            if (next-first < width) dirty |= 1u << (next-first);
+            if (old-first < width) dirty |= 1u << (old-first);
+        }
+    }
+    // Identical membership and identical reduction order yield the same BF16 row.
+    if (!dirty) return;
+}
 for (uint32_t c = 0; c < width; ++c) counts[c] = 0;
 for (uint32_t d = 0; d < width * dim; ++d) total[d] = 0;
 for (uint32_t w = 0; w < shards; ++w) {
@@ -32,16 +53,20 @@ for (uint32_t w = 0; w < shards; ++w) {
     uint32_t touched = 0;
     for (uint32_t r = n * w / shards; r < end; r += batch_rows) {
         const uint32_t size = end - r < batch_rows ? end - r : batch_rows;
-        for (uint32_t i = 0; i < size; ++i)
-            noc_async_read(get_noc_addr(r + i, ids), id_addr + i * 64, 64);
-        noc_async_read_barrier();
-        for (uint32_t i = 0; i < size; ++i)
-            if (label[i * 16] - first < width)
+        if (!track) {
+            for (uint32_t i = 0; i < size; ++i)
+                noc_async_read(get_noc_addr(r + i, ids), id_addr + i * 64, 64);
+            noc_async_read_barrier();
+        }
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint32_t c = (track ? owners[r+i] : label[i*16]) - first;
+            if (c < width && (dirty & (1u << c)))
                 noc_async_read(get_noc_addr(r + i, x), row_addr + i * 512, 512);
+        }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < size; ++i) {
-            const uint32_t c = label[i * 16] - first;
-            if (c >= width) continue;
+            const uint32_t c = (track ? owners[r+i] : label[i*16]) - first;
+            if (c >= width || !(dirty & (1u << c))) continue;
             auto sum = partial + c * dim;
             const auto input = row + i * dim;
             const uint32_t bit = 1u << c;
@@ -60,8 +85,10 @@ for (uint32_t w = 0; w < shards; ++w) {
     }
 }
 for (uint32_t c = 0; c < width; ++c) {
+    if (!(dirty & (1u << c))) continue;
     const uint32_t members = counts[c];
     if (members == 0) {
+        if (track) continue;  // Empty clusters retain the old centroid in place.
         noc_async_read(get_noc_addr(first + c, prev), row_addr, 512);
         noc_async_read_barrier();
     } else {
@@ -90,6 +117,7 @@ class Bucket:
     centers: object
     labels: object = None
     key_tiles: object = None
+    track_changes: bool = False
 
 
 def update_batch(tt, device, buckets):
@@ -100,7 +128,11 @@ def update_batch(tt, device, buckets):
     for bucket in buckets:
         padded = int(bucket.centers.shape[-2])
         assert padded % 32 == 0
-        out = allocate(tt, device, padded, 256, tt.bfloat16)
+        out = (
+            bucket.centers
+            if bucket.track_changes
+            else allocate(tt, device, padded, 256, tt.bfloat16)
+        )
         outputs.append(out)
         shards = min(capacity, (bucket.size + 255) // 256)
         for first in range(0, padded, 32):
@@ -113,6 +145,7 @@ def update_batch(tt, device, buckets):
                     rows=bucket.size,
                     shards=shards,
                     cfirst=first,
+                    track=int(bucket.track_changes),
                 )
             )
     first = buckets[0]
@@ -132,7 +165,8 @@ def update_batch(tt, device, buckets):
             pages=dict(keys=512, labels=64, previous=512, output=512),
             scalars={},
             jobs=wave,
-            scratch=81920,
+            scratch=81920
+            + 64 * max(((j["rows"] + 31) // 32 for j in wave if j["track"]), default=0),
         )
     for bucket, out in zip(buckets, outputs, strict=True):
         bucket.centers = out
@@ -191,7 +225,7 @@ def extract_keys(tt, device, bucketed, slices):
     return outputs
 
 
-def assign_batch(tt, device, buckets):
+def assign_batch(tt, device, buckets, *, refining=False):
     """Score independent leaf buckets and select labels in worker-local SRAM."""
     native = []
     for bucket in buckets:
@@ -206,6 +240,7 @@ def assign_batch(tt, device, buckets):
         return
     centers = []
     for bucket in native:
+        bucket.track_changes = refining and bucket.labels is not None
         if bucket.key_tiles is None:
             bucket.key_tiles = tt.to_layout(bucket.keys, tt.TILE_LAYOUT, pad_value=0)
         centers.append(tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0))
@@ -225,7 +260,7 @@ def fit(tt, device, bucketed, initial, slices, *, iterations):
     active = [b for b in buckets if b.size >= b.leaves]
     if active:
         for _ in range(iterations):
-            assign_batch(tt, device, active)
+            assign_batch(tt, device, active, refining=True)
             update_batch(tt, device, active)
     assign_batch(tt, device, buckets)
     return buckets

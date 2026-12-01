@@ -14,7 +14,9 @@ class CB(IntEnum):
     LABELS = 3
 
 
-ARGS = layout("keys", "centers", "output", "first", "last", "rows", "leaves")
+ARGS = layout(
+    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes"
+)
 HEADER = cpp_defines(CB) + ARGS.cpp_defines("LEAF")
 READER = r"""
 #include "api/dataflow/dataflow_api.h"
@@ -83,10 +85,20 @@ void kernel_main() {
     const uint32_t live = get_arg_val<uint32_t>(LEAF_LEAVES);
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+    const bool track = get_arg_val<uint32_t>(LEAF_TRACK_CHANGES);
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
         uint32_t best[rows] = {}, second[rows] = {};
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
-        for (uint32_t i = 0; i < count*16; ++i) labels[i] = 0;
+        if (track) {
+            for (uint32_t r = 0; r < count; ++r)
+                noc_async_read(get_noc_addr(b*rows+r, output), base+r*page, page);
+            noc_async_read_barrier();
+        }
+        for (uint32_t r = 0; r < count; ++r) {
+            const uint32_t old = track ? labels[r*16] : 0;
+            for (uint32_t w = 0; w < 16; ++w) labels[r*16+w] = 0;
+            labels[r*16+2] = old;
+        }
         for (uint32_t first = 0; first < live; first += 32) {
             cb_wait_front(SKV4_CB_SCORE, 1);
             auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
@@ -128,6 +140,7 @@ def score(tt, device, buckets, centers, ranges):
             last=last,
             rows=b.size,
             leaves=b.leaves,
+            track_changes=int(b.track_changes),
         )
     cores = core_ranges(tt, points)
 
