@@ -238,16 +238,25 @@ def assign_batch(tt, device, buckets, *, refining=False):
             native.append(bucket)
     if not native:
         return
-    centers = []
+    groups = []
     for bucket in native:
         bucket.track_changes = refining and bucket.labels is not None
         if bucket.key_tiles is None:
             bucket.key_tiles = tt.to_layout(bucket.keys, tt.TILE_LAYOUT, pad_value=0)
-        centers.append(tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0))
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
+        groups.append(
+            leaf_scoring.ScoreGroup(
+                bucket.key_tiles,
+                tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0),
+                bucket.labels,
+                bucket.size,
+                bucket.leaves,
+                bucket.track_changes,
+            )
+        )
     ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
-    leaf_scoring.score(tt, device, native, centers, ranges)
+    leaf_scoring.score(tt, device, groups, ranges)
 
 
 def fit(tt, device, bucketed, initial, slices, *, iterations):

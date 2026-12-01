@@ -1,5 +1,6 @@
-"""Ragged leaf assignment on Blackhole. The matrix engine feeds a local FP32 selector."""
+"""Spherical k-means assignment on Blackhole. The matrix engine feeds a local FP32 selector."""
 
+from dataclasses import dataclass
 from enum import IntEnum
 
 from seoulkv4._kernels.common.argument_abi import layout
@@ -124,17 +125,27 @@ void kernel_main() {
 """
 
 
-def score(tt, device, buckets, centers, ranges):
+@dataclass(frozen=True)
+class ScoreGroup:
+    key_tiles: object
+    center_tiles: object
+    labels: object
+    size: int
+    leaves: int
+    track_changes: bool = False
+
+
+def score(tt, device, groups, ranges):
     grid = device.compute_with_storage_grid_size()
     args = tt.RuntimeArgs()
     points = []
     for worker, (i, first, last) in enumerate(ranges):
         x, y = worker % grid.x, worker // grid.x
         points.append((x, y))
-        b = buckets[i]
+        b = groups[i]
         args[x][y] = ARGS.pack(
             keys=b.key_tiles.buffer_address(),
-            centers=centers[i].buffer_address(),
+            centers=b.center_tiles.buffer_address(),
             output=b.labels.buffer_address(),
             first=first,
             last=last,
@@ -157,9 +168,11 @@ def score(tt, device, buckets, centers, ranges):
             config=config,
         )
 
-    first = buckets[0]
+    first = groups[0]
     kernels = [
-        kernel(READER, tt.ReaderConfigDescriptor(), (first.key_tiles, centers[0])),
+        kernel(
+            READER, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles)
+        ),
         kernel(
             COMPUTE,
             tt.ComputeConfigDescriptor(
@@ -189,7 +202,7 @@ def score(tt, device, buckets, centers, ranges):
         )
     ]
     tt.generic_op(
-        [first.key_tiles, centers[0], first.labels],
+        [first.key_tiles, first.center_tiles, first.labels],
         tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]),
     )
     tt.synchronize_device(device)

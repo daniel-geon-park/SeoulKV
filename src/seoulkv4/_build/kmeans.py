@@ -2,6 +2,7 @@
 
 import struct
 
+from . import leaf_scoring
 from .initialization import make_ids
 from seoulkv4._build.dm import allocate, launch
 
@@ -212,7 +213,17 @@ def spherical(
     if initial_ids is None:
         initial_ids = make_ids(tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed)
     c = gather(tt, device, x, initial_ids, nc, offset=id_offset)
-    for _ in range(iterations):
-        labels = assign(tt, device, x, c, live=nc)
-        c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)
-    return c, assign(tt, device, x, c, live=nc)
+    n = int(x.shape[-2])
+    key_tiles = tt.to_layout(x, tt.TILE_LAYOUT, pad_value=0)
+    labels = allocate(tt, device, n, 16, tt.uint32)
+    grid = device.compute_with_storage_grid_size()
+    blocks = (n + 31) // 32
+    work = jobs(device, blocks, workers=grid.x * grid.y)
+    ranges = [(0, job["first"], job["last"]) for job in work]
+    for round_id in range(iterations + 1):
+        center_tiles = tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
+        group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
+        leaf_scoring.score(tt, device, [group], ranges)
+        if round_id < iterations:
+            c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)
+    return c, labels
