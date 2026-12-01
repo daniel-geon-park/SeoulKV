@@ -1,6 +1,6 @@
 """Device hierarchical spherical k-means with bounded bucket workspaces."""
 
-import logging
+from . import leaf_batches
 
 from .planner import plan_buckets
 
@@ -40,39 +40,34 @@ def build_cell(
     centroids = allocate(tt, device, nc, 256, tt.bfloat16)
     memberships = allocate(tt, device, n, 16, tt.uint32)
     offset = leaf = 0
-    for bucket, (size, nleaf) in enumerate(sizes):
-        logging.getLogger(__name__).info(
-            "bucket %s: %s keys / %s leaves", bucket, size, nleaf
-        )
-        if not size:
-            continue
-        local_x = tt.slice(bucketed, (offset, 0), (offset + size, 256))
-        local_centroids, labels = kmeans.spherical(
-            tt,
-            device,
-            local_x,
-            nleaf,
-            iterations=0 if size < nleaf else local_iters,
-            seed=seed + 0x48494552 + bucket,
-            epsilon=1e-12,
-            initial_ids=initial,
-            id_offset=leaf,
-        )
-        emit(
-            tt,
-            device,
-            local_centroids,
-            labels,
-            tokens,
-            centroids,
-            memberships,
-            offset=offset,
-            leaf=leaf,
-            nc=nleaf,
-            r0=r0,
-        )
+    slices = []
+    for size, nleaf in sizes:
+        if size:
+            slices.append((offset, leaf, size, nleaf))
         offset += size
         leaf += nleaf
+    for start in range(0, len(slices), 8):
+        for bucket in leaf_batches.fit(
+            tt,
+            device,
+            bucketed,
+            initial,
+            slices[start : start + 8],
+            iterations=local_iters,
+        ):
+            emit(
+                tt,
+                device,
+                bucket.centers,
+                bucket.labels,
+                tokens,
+                centroids,
+                memberships,
+                offset=bucket.offset,
+                leaf=bucket.leaf,
+                nc=bucket.leaves,
+                r0=r0,
+            )
     if offset != n or leaf != nc:
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
     return dict(
