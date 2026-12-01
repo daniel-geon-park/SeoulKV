@@ -11,7 +11,7 @@ UPDATE = r"""
 constexpr uint32_t dim = 256, width = 32, batch_rows = 16;
 const auto x = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
 const auto ids = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
-const auto prev = TensorAccessor(previous_args, get_arg_val<uint32_t>(BUILD_RT_PREV_BASE), 512);
+const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
@@ -84,24 +84,39 @@ for (uint32_t w = 0; w < shards; ++w) {
         for (uint32_t d = c * dim; d < (c + 1) * dim; ++d) total[d] += partial[d];
     }
 }
+// Reuse the dead partial-sum storage for eight BF16 operand tiles.
+const uint32_t tile_addr = base + width * dim * sizeof(float);
+const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
+if (pack_tiles) {
+    for (uint32_t t = 0; t < 8; ++t)
+        noc_async_read(get_noc_addr(first / 32 * 8 + t, tiled), tile_addr + t*2048, 2048);
+    noc_async_read_barrier();
+}
+auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_addr);
+auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
 for (uint32_t c = 0; c < width; ++c) {
-    if (!(dirty & (1u << c))) continue;
     const uint32_t members = counts[c];
-    if (members == 0) {
-        if (track) continue;  // Empty clusters retain the old centroid in place.
-        noc_async_read(get_noc_addr(first + c, prev), row_addr, 512);
-        noc_async_read_barrier();
-    } else {
-        float norm = 0;
-        for (uint32_t d = 0; d < dim; ++d) {
-            total[c * dim + d] /= float(members);
-            norm += total[c * dim + d] * total[c * dim + d];
+    if (!members) continue;  // Empty and unchanged centroids stay in place.
+    float norm = 0;
+    for (uint32_t d = 0; d < dim; ++d) {
+        total[c * dim + d] /= float(members);
+        norm += total[c * dim + d] * total[c * dim + d];
+    }
+    const float inv = invnorm(norm, 1e-12f);
+    for (uint32_t d = 0; d < dim; ++d)
+        row[d] = to_bf16(total[c * dim + d] * inv);
+    if (pack_tiles) {
+        for (uint32_t face = 0; face < dim / 16; ++face) {
+            const uint32_t pos = (face/2)*512 + (c/16)*256 + (face%2)*128 + (c%16)*8;
+            for (uint32_t w = 0; w < 8; ++w) tile[pos+w] = words[face*8+w];
         }
-        const float inv = invnorm(norm, 1e-12f);
-        for (uint32_t d = 0; d < dim; ++d)
-            row[d] = to_bf16(total[c * dim + d] * inv);
     }
     noc_async_write(row_addr, get_noc_addr(first + c, dst), 512);
+    noc_async_write_barrier();
+}
+if (pack_tiles) {
+    for (uint32_t t = 0; t < 8; ++t)
+        noc_async_write(tile_addr+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
     noc_async_write_barrier();
 }
 """
@@ -118,30 +133,26 @@ class Bucket:
     labels: object = None
     key_tiles: object = None
     track_changes: bool = False
+    center_tiles: object = None
 
 
 def update_batch(tt, device, buckets):
     grid = device.compute_with_storage_grid_size()
     capacity = grid.x * grid.y
     work = []
-    outputs = []
     for bucket in buckets:
         padded = int(bucket.centers.shape[-2])
         assert padded % 32 == 0
-        out = (
-            bucket.centers
-            if bucket.track_changes
-            else allocate(tt, device, padded, 256, tt.bfloat16)
-        )
-        outputs.append(out)
         shards = min(capacity, (bucket.size + 255) // 256)
         for first in range(0, padded, 32):
             work.append(
                 dict(
                     key_base=bucket.keys.buffer_address(),
                     label_base=bucket.labels.buffer_address(),
-                    prev_base=bucket.centers.buffer_address(),
-                    out_base=out.buffer_address(),
+                    tile_base=bucket.center_tiles.buffer_address()
+                    if bucket.center_tiles is not None
+                    else 0,
+                    out_base=bucket.centers.buffer_address(),
                     rows=bucket.size,
                     shards=shards,
                     cfirst=first,
@@ -153,23 +164,31 @@ def update_batch(tt, device, buckets):
     # The per-worker addresses select the actual bucket. Keep ALL owners alive
     # until every wave finishes, including outputs from earlier waves.
     witnesses = dict(
-        keys=first.keys, labels=first.labels, previous=first.centers, output=outputs[0]
+        keys=first.keys,
+        labels=first.labels,
+        tiles=next(
+            (b.center_tiles for b in buckets if b.center_tiles is not None),
+            first.centers,
+        ),
+        output=first.centers,
     )
+    programs = []
     for start in range(0, len(work), capacity):
         wave = work[start : start + capacity]
-        launch(
+        program = launch(
             tt,
             device,
             UPDATE,
             witnesses,
-            pages=dict(keys=512, labels=64, previous=512, output=512),
+            pages=dict(keys=512, labels=64, tiles=2048, output=512),
             scalars={},
             jobs=wave,
             scratch=81920
             + 64 * max(((j["rows"] + 31) // 32 for j in wave if j["track"]), default=0),
         )
-    for bucket, out in zip(buckets, outputs, strict=True):
-        bucket.centers = out
+
+        programs.append((list(witnesses.values()), program))
+    return programs
 
 
 COPY_ROWS = r"""
@@ -245,10 +264,14 @@ def assign_batch(tt, device, buckets, *, refining=False):
             bucket.key_tiles = tt.to_layout(bucket.keys, tt.TILE_LAYOUT, pad_value=0)
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
+        if bucket.center_tiles is None:
+            bucket.center_tiles = tt.to_layout(
+                bucket.centers, tt.TILE_LAYOUT, pad_value=0
+            )
         groups.append(
             leaf_scoring.ScoreGroup(
                 bucket.key_tiles,
-                tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0),
+                bucket.center_tiles,
                 bucket.labels,
                 bucket.size,
                 bucket.leaves,
@@ -256,7 +279,7 @@ def assign_batch(tt, device, buckets, *, refining=False):
             )
         )
     ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
-    leaf_scoring.score(tt, device, groups, ranges)
+    return leaf_scoring.score(tt, device, groups, ranges)
 
 
 def fit(tt, device, bucketed, initial, slices, *, iterations):
@@ -268,8 +291,27 @@ def fit(tt, device, bucketed, initial, slices, *, iterations):
         buckets.append(Bucket(offset, leaf, size, leaves, keys, centers))
     active = [b for b in buckets if b.size >= b.leaves]
     if active:
-        for _ in range(iterations):
-            assign_batch(tt, device, active, refining=True)
-            update_batch(tt, device, active)
+        # The bounded scorer owns stable key, center and label buffers. After
+        # the first update, its tracking flags and all program arguments repeat.
+        repeatable = all(bucket.size <= 8192 for bucket in active)
+        for i in range(iterations):
+            assignment = assign_batch(tt, device, active, refining=True)
+            updates = update_batch(tt, device, active)
+            if repeatable and i == 1:
+                repeat_rounds(tt, device, [assignment, *updates], iterations - i - 1)
+                break
     assign_batch(tt, device, buckets)
     return buckets
+
+
+def repeat_rounds(tt, device, programs, count):
+    if count <= 0:
+        return
+    # One in-order command queue enforces Lloyd's score -> update dependency.
+    # The caller keeps ALL buckets alive, including non-witness tensor owners.
+    try:
+        for _ in range(count):
+            for inputs, program in programs:
+                tt.generic_op(inputs, program)
+    finally:
+        tt.synchronize_device(device)

@@ -201,8 +201,8 @@ def score(tt, device, groups, ranges):
             (CB.LABELS, tt.uint32, 2048, 1),
         )
     ]
-    tt.generic_op(
-        [first.key_tiles, first.center_tiles, first.labels],
-        tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]),
-    )
+    inputs = [first.key_tiles, first.center_tiles, first.labels]
+    program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+    tt.generic_op(inputs, program)
     tt.synchronize_device(device)
+    return inputs, program

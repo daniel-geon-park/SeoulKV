@@ -46,13 +46,15 @@ def build_cell(
             slices.append((offset, leaf, size, nleaf))
         offset += size
         leaf += nleaf
-    for start in range(0, len(slices), 8):
+    slices.sort(key=lambda item: item[2])
+    batch_size = 32
+    for start in range(0, len(slices), batch_size):
         for bucket in leaf_batches.fit(
             tt,
             device,
             bucketed,
             initial,
-            slices[start : start + 8],
+            slices[start : start + batch_size],
             iterations=local_iters,
         ):
             emit(
