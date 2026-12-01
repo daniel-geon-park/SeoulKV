@@ -219,6 +219,9 @@ def build(tt, device, source, maps):
         lower=fine["lower"],
         tables=fine["tables"],
     )
+    # Each group owns 32 rows, one scale word and disjoint packed fields.
+    groups = ((nc // 32 + 15) // 16) * 16
+    grid = device.compute_with_storage_grid_size()
     launch(
         tt,
         device,
@@ -236,7 +239,7 @@ def build(tt, device, source, maps):
             tables=64,
         ),
         scalars=dict(nc=nc, upper_groups=upper_groups),
-        jobs=jobs(device, ((nc // 32 + 15) // 16) * 16),
+        jobs=jobs(device, groups, workers=grid.x * grid.y),
         scratch=65536,
     )
     return coarse, fine, inverse, permutation
