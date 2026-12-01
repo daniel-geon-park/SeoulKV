@@ -17,9 +17,9 @@ const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-auto total = reinterpret_cast<volatile tt_l1_ptr float*>(base);
+auto total = reinterpret_cast<tt_l1_ptr float*>(base);
 auto partial = total + width * dim;
-auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(partial + width * dim);
+auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(partial + width * dim);
 const uint32_t id_addr = base + 2 * width * dim * 4 + width * 4;
 const uint32_t row_addr = id_addr + batch_rows * 64;
 auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(id_addr);
@@ -29,7 +29,7 @@ for (uint32_t d = 0; d < width * dim; ++d) total[d] = 0;
 for (uint32_t w = 0; w < shards; ++w) {
     // Match the production FP32 summation order, including shard boundaries.
     const uint32_t end = n * (w + 1) / shards;
-    for (uint32_t d = 0; d < width * dim; ++d) partial[d] = 0;
+    uint32_t touched = 0;
     for (uint32_t r = n * w / shards; r < end; r += batch_rows) {
         const uint32_t size = end - r < batch_rows ? end - r : batch_rows;
         for (uint32_t i = 0; i < size; ++i)
@@ -42,12 +42,22 @@ for (uint32_t w = 0; w < shards; ++w) {
         for (uint32_t i = 0; i < size; ++i) {
             const uint32_t c = label[i * 16] - first;
             if (c >= width) continue;
-            for (uint32_t d = 0; d < dim; ++d)
-                partial[c * dim + d] += from_bf16(row[i * dim + d]);
+            auto sum = partial + c * dim;
+            const auto input = row + i * dim;
+            const uint32_t bit = 1u << c;
+            if (touched & bit) {
+                for (uint32_t d = 0; d < dim; ++d) sum[d] += from_bf16(input[d]);
+            } else {
+                for (uint32_t d = 0; d < dim; ++d) sum[d] = 0.f + from_bf16(input[d]);
+                touched |= bit;
+            }
             ++counts[c];
         }
     }
-    for (uint32_t d = 0; d < width * dim; ++d) total[d] += partial[d];
+    for (uint32_t c = 0; c < width; ++c) {
+        if (!(touched & (1u << c))) continue;
+        for (uint32_t d = c * dim; d < (c + 1) * dim; ++d) total[d] += partial[d];
+    }
 }
 for (uint32_t c = 0; c < width; ++c) {
     const uint32_t members = counts[c];
