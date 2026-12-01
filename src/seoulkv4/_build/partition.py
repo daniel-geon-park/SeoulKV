@@ -110,9 +110,7 @@ def partition(tt, device, x, labels, *, k0, r0):
         scalars=dict(width=width, r0=r0),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
     )
-    # The only normal readback is the <=128 aggregate bucket counts.
-    host_counts = tt.to_torch(counts).flatten()[:k0].long()
-    return output, tokens, host_counts
+    return output, tokens, counts
 
 
 def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc, r0):

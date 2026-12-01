@@ -1,0 +1,139 @@
+"""Device cluster budgets and compact per-head launch dimensions."""
+
+from dataclasses import dataclass
+
+from .dm import allocate, launch, read_control
+
+# The CPU reference uses libstdc++ partial_sort/nth_element. Matching its pivot
+# order matters even for equal priorities since the selected IDs become labels.
+TOPK = r"""
+#include <algorithm>
+template <typename T, typename Compare>
+inline void ordered_topk(T* rows, uint32_t length, uint32_t k, Compare before) {
+    if (!k) return;
+    if (k * 64 <= length) {
+        std::partial_sort(rows, rows + k, rows + length, before);
+    } else {
+        std::nth_element(rows, rows + k - 1, rows + length, before);
+        std::sort(rows, rows + k - 1, before);
+    }
+}
+"""
+
+PLAN = r"""
+const uint32_t buckets = get_arg_val<uint32_t>(BUILD_RT_BUCKETS);
+const uint32_t nc = get_arg_val<uint32_t>(BUILD_RT_CENTROIDS);
+const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_KEYS);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto counts = reinterpret_cast<uint32_t*>(base);
+auto packet = counts + 128;
+auto leaves = packet + 16 + 256;
+auto order = leaves + 128;
+auto rank = reinterpret_cast<float*>(order + 128);
+noc_async_read(get_noc_addr(0, histogram), base, get_compile_time_arg_val(BUILD_CT_COUNT_BYTES));
+noc_async_read_barrier();
+std::fill_n(packet, get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES) / 4, 0u);
+const float ratio = float(nc) / float(n);
+uint32_t total = 0;
+for (uint32_t i = 0; i < buckets; ++i) {
+    // Force the same two FP32 rounding points as eager mul followed by sub.
+    volatile float raw = float(counts[i]) * ratio;
+    leaves[i] = counts[i] ? std::max<uint32_t>(1, uint32_t(raw)) : 0;
+    rank[i] = raw - float(leaves[i]);
+    total += leaves[i];
+    order[i] = i;
+}
+if (total < nc) {
+    const auto k = nc - total;
+    auto before = [&](uint32_t a, uint32_t b) {
+        if (bool(counts[a]) != bool(counts[b])) return bool(counts[a]);
+        return rank[a] > rank[b];
+    };
+    ordered_topk(order, buckets, k, before);
+    for (uint32_t j = 0; j < k; ++j) ++leaves[order[j]];
+} else if (total > nc) {
+    uint32_t k = total - nc, removable = 0;
+    for (uint32_t i = 0; i < buckets; ++i) removable += leaves[i] > 1;
+    auto before = [&](uint32_t a, uint32_t b) {
+        if ((leaves[a] > 1) != (leaves[b] > 1)) return leaves[a] > 1;
+        return rank[a] < rank[b];
+    };
+    if (k <= removable) {
+        ordered_topk(order, buckets, k, before);
+        for (uint32_t j = 0; j < k; ++j) --leaves[order[j]];
+    } else {
+        std::sort(order, order + buckets, [&](uint32_t a, uint32_t b) {
+            return before(a,b) || (!before(b,a) && a < b);
+        });
+        for (uint32_t j = 0; j < buckets && k; ++j) {
+            uint32_t i = order[j];
+            uint32_t take = leaves[i] ? std::min(leaves[i]-1, k) : 0;
+            leaves[i] -= take;
+            k -= take;
+        }
+    }
+}
+uint32_t deficit = 0;
+for (uint32_t i = 0; i < buckets; ++i) {
+    order[i] = i;
+    if (counts[i] && leaves[i] < 2) {
+        deficit += 2 - leaves[i];
+        leaves[i] = 2;
+    }
+}
+if (deficit) {
+    std::sort(order, order + buckets, [&](uint32_t a, uint32_t b) {
+        return leaves[a] == leaves[b] ? a < b : leaves[a] > leaves[b];
+    });
+    for (uint32_t j = 0; j < buckets && deficit; ++j) {
+        uint32_t i = order[j];
+        auto take = leaves[i] > 2 ? std::min(deficit, leaves[i]-2) : 0u;
+        leaves[i] -= take;
+        deficit -= take;
+    }
+}
+uint32_t end_key = 0, end_leaf = 0;
+uint64_t pairs = 0;
+for (uint32_t i = 0; i < buckets; ++i) {
+    end_key += counts[i];
+    end_leaf += leaves[i];
+    packet[16+2*i] = end_key;
+    packet[17+2*i] = end_leaf;
+    pairs += uint64_t(counts[i]) * leaves[i];
+}
+packet[0] = deficit || end_key != n || end_leaf != nc;
+packet[1] = uint32_t(pairs);
+packet[2] = uint32_t(pairs >> 32);
+noc_async_write(uint32_t(reinterpret_cast<uintptr_t>(packet)),
+                get_noc_addr(0, schedule), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
+noc_async_write_barrier();
+"""
+
+
+@dataclass
+class BucketPlan:
+    tensor: object
+    ends: tuple
+    pairs: int
+
+
+def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
+    if not 0 < buckets <= 128:
+        raise ValueError("device planner supports 1..128 buckets")
+    words = 16 + ((2 * buckets + 15) // 16) * 16
+    schedule = allocate(tt, device, 1, words, tt.uint32)
+    launch(
+        tt,
+        device,
+        PLAN,
+        dict(histogram=counts, schedule=schedule),
+        pages=dict(histogram=int(counts.shape[1]) * 4, schedule=words * 4),
+        scalars=dict(count_bytes=int(counts.shape[1]) * 4, schedule_bytes=words * 4),
+        jobs=[dict(buckets=buckets, keys=keys, centroids=centroids)],
+        preamble=TOPK,
+    )
+    packet = read_control(tt, schedule, words)
+    if packet[0]:
+        raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
+    ends = tuple((packet[16 + 2 * i], packet[17 + 2 * i]) for i in range(buckets))
+    return BucketPlan(schedule, ends, packet[1] | packet[2] << 32)

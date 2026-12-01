@@ -1,6 +1,9 @@
 """Device hierarchical spherical k-means with bounded bucket workspaces."""
 
 import logging
+import torch
+
+from .planner import plan_buckets
 
 from seoulkv4._build import kmeans
 from seoulkv4._build.dm import allocate
@@ -42,12 +45,19 @@ def build_cell(
             tt, device, x, k0, iterations=coarse_iters, seed=seed
         )
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
-    leaves = leaf_allocation(counts, nc)
-    initial = local_initial_ids(counts, leaves, seed)
+    plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)
+    previous = ((0, 0),) + plan.ends[:-1]
+    sizes = [
+        (end - key, stop - leaf)
+        for (key, leaf), (end, stop) in zip(previous, plan.ends)
+    ]
+    initial = local_initial_ids(
+        torch.tensor([v[0] for v in sizes]), torch.tensor([v[1] for v in sizes]), seed
+    )
     centroids = allocate(tt, device, nc, 256, tt.bfloat16)
     memberships = allocate(tt, device, n, 16, tt.uint32)
     offset = leaf = 0
-    for bucket, (size, nleaf) in enumerate(zip(counts.tolist(), leaves.tolist())):
+    for bucket, (size, nleaf) in enumerate(sizes):
         logging.getLogger(__name__).info(
             "bucket %s: %s keys / %s leaves", bucket, size, nleaf
         )
@@ -88,8 +98,8 @@ def build_cell(
             algorithm="hierarchical-tt",
             coarse_clusters=k0,
             coarse_score_pairs=n * k0 * (coarse_iters + 1),
-            local_score_pairs=int((counts * leaves).sum()) * (local_iters + 1),
+            local_score_pairs=plan.pairs * (local_iters + 1),
         ),
-        counts=counts.tolist(),
-        leaves=leaves.tolist(),
+        counts=[size for size, _ in sizes],
+        leaves=[count for _, count in sizes],
     )
