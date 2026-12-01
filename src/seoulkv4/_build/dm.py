@@ -114,7 +114,12 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
         ],
         semaphores=[],
     )
-    tt.generic_op(list(tensors.values()), program)
+    io = list(tensors.values())
+    # generic_op requires two handles even for a write-only fill. Alias its
+    # output as the input witness instead of allocating an unused tensor.
+    if len(io) == 1:
+        io.append(io[0])
+    tt.generic_op(io, program)
     # Initial build primitives are synchronous. Keep scratch inputs alive until
     # consumption completes before the allocator can recycle temporary buffers.
     tt.synchronize_device(device)
