@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import kmeans
+from . import kmeans, leaf_scoring
 from .dm import allocate, launch
 
 UPDATE = r"""
@@ -191,116 +191,28 @@ def extract_keys(tt, device, bucketed, slices):
     return outputs
 
 
-TOP2_TILES = r"""
-constexpr uint32_t rows = 32, page = 4096, label_bytes = 64;
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const auto src = TensorAccessor(scores_args, get_arg_val<uint32_t>(BUILD_RT_SRC), page);
-const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_DEST), label_bytes);
-const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
-const uint32_t live = get_arg_val<uint32_t>(BUILD_RT_LIVE);
-const uint32_t columns = (live + 31) / 32;
-auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + page);
-for (uint32_t block = get_arg_val<uint32_t>(BUILD_RT_FIRST);
-     block < get_arg_val<uint32_t>(BUILD_RT_LAST); ++block) {
-    uint32_t best[rows] = {}, second[rows] = {};
-    const uint32_t count = n - block * rows < rows ? n - block * rows : rows;
-    for (uint32_t i = 0; i < count * 16; ++i) labels[i] = 0;
-    for (uint32_t col = 0; col < columns; ++col) {
-        noc_async_read(get_noc_addr(block * columns + col, src), base, page);
-        noc_async_read_barrier();
-        const uint32_t valid = live - col * 32 < 32 ? live - col * 32 : 32;
-        for (uint32_t r = 0; r < count; ++r) {
-            uint32_t a = best[r], b = second[r], ai = labels[r*16], bi = labels[r*16+1];
-            // Four 16x16 faces in each FP32 tile. Visit columns in centroid-ID order.
-            const uint32_t row = (r/16)*512 + (r%16)*16;
-            for (uint32_t c = 0; c < valid; ++c) {
-                const uint32_t bits = tile[row + (c/16)*256 + c%16];
-                const uint32_t value = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
-                if (value > a) { b=a; bi=ai; a=value; ai=col*32+c; }
-                else if (value > b) { b=value; bi=col*32+c; }
-            }
-            best[r]=a; second[r]=b; labels[r*16]=ai; labels[r*16+1]=bi;
-        }
-    }
-    for (uint32_t r = 0; r < count; ++r)
-        noc_async_write(base + page + r*label_bytes, get_noc_addr(block*rows+r, dst), label_bytes);
-    noc_async_write_barrier();
-}
-"""
-
-
 def assign_batch(tt, device, buckets):
-    """Keep the tensor-FPU scoring shape per bucket and consume native tiles together."""
-    config = tt.WormholeComputeKernelConfig(
-        math_fidelity=tt.MathFidelity.HiFi4,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-    )
-    # Apply the same score workspace bound as the chunked single-bucket path.
-    max_elements = 16 * 2**20
-    group = []
-    elements = 0
+    """Score independent leaf buckets and select labels in worker-local SRAM."""
+    native = []
     for bucket in buckets:
-        rows = (bucket.size + 31) // 32 * 32
-        width = int(bucket.centers.shape[-2])
-        required = rows * width
-        if group and elements + required > max_elements:
-            _assign_group(tt, device, group, config)
-            group = []
-            elements = 0
-        if rows > 8192 or required > max_elements:
+        if bucket.size > 8192:
+            # Keep the tiled key workspace bounded for an unusually skewed bucket.
             bucket.labels = kmeans.assign(
                 tt, device, bucket.keys, bucket.centers, live=bucket.leaves
             )
         else:
-            group.append(bucket)
-            elements += required
-    if group:
-        _assign_group(tt, device, group, config)
-
-
-def _assign_group(tt, device, buckets, config):
-    operands = []
-    scores = []
-    for bucket in buckets:
+            native.append(bucket)
+    if not native:
+        return
+    centers = []
+    for bucket in native:
         if bucket.key_tiles is None:
             bucket.key_tiles = tt.to_layout(bucket.keys, tt.TILE_LAYOUT, pad_value=0)
-        centers = tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0)
-        transposed = tt.transpose(centers, -1, -2)
-        operands.append((centers, transposed))
-        scores.append(
-            tt.matmul(
-                bucket.key_tiles,
-                transposed,
-                dtype=tt.float32,
-                memory_config=tt.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=config,
-            )
-        )
+        centers.append(tt.to_layout(bucket.centers, tt.TILE_LAYOUT, pad_value=0))
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
-    work = [
-        dict(
-            first=first,
-            last=last,
-            src=scores[i].buffer_address(),
-            dest=buckets[i].labels.buffer_address(),
-            rows=buckets[i].size,
-            live=buckets[i].leaves,
-        )
-        for i, first, last in row_ranges(device, [(b.size + 31) // 32 for b in buckets])
-    ]
-    launch(
-        tt,
-        device,
-        TOP2_TILES,
-        dict(scores=scores[0], output=buckets[0].labels),
-        pages=dict(scores=4096, output=64),
-        scalars={},
-        jobs=work,
-        scratch=4096 + 32 * 64,
-    )
+    ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
+    leaf_scoring.score(tt, device, native, centers, ranges)
 
 
 def fit(tt, device, bucketed, initial, slices, *, iterations):
