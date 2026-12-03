@@ -112,6 +112,7 @@ def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=No
                     context=context,
                     sink=zones.sink,
                     local=zones.local,
+                    local_begin=zones.local_begin,
                 )
             elif index == 2:
                 values = attention_abi.WRITER_RT.pack(

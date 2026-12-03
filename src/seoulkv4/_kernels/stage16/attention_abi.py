@@ -3,7 +3,9 @@
 from seoulkv4._kernels.common.argument_abi import CompileABI, layout
 
 
-READER_RT = layout("query", "kv", "handoff", "slot", "head", "context", "sink", "local")
+READER_RT = layout(
+    "query", "kv", "handoff", "slot", "head", "context", "sink", "local", "local_begin"
+)
 READER_CT = CompileABI(layout("d", "handoff_bytes"), ("query", "kv", "handoff"))
 WRITER_RT = layout("output", "kv", "slot", "head", "context")
 WRITER_CT = CompileABI(layout("d"), ("output", "kv"))

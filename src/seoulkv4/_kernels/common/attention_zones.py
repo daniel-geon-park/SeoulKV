@@ -8,11 +8,12 @@ class AttentionZones:
     context: int
     sink: int
     local: int
+    padding: int = 0
 
     def __post_init__(self):
-        if self.context <= 0 or min(self.sink, self.local) < 0:
+        if self.context <= 0 or min(self.sink, self.local, self.padding) < 0:
             raise ValueError("require positive context and nonnegative sink/local")
-        if self.sink + self.local > self.context:
+        if self.sink + self.local + self.padding > self.context:
             raise ValueError("sink and local must be disjoint and inside context")
 
     @classmethod
@@ -49,7 +50,18 @@ class AttentionZones:
 
     @property
     def local_begin(self):
-        return self.context - self.local
+        return self.context - self.padding - self.local
+
+    def visible(self, end):
+        """Hide unused local capacity while keeping retrieval IDs and record strides fixed."""
+        if (
+            type(end) is not int
+            or not self.local_begin <= end <= self.context - self.padding
+        ):
+            raise ValueError("visible length must end in the local region")
+        return AttentionZones(
+            self.context, self.sink, end - self.local_begin, self.context - end
+        )
 
     @property
     def dense_count(self):
@@ -64,6 +76,7 @@ class AttentionZones:
         total = self.count(retrieval)
         return dict(
             context=self.context,
+            **({"visible_length": self.context - self.padding} if self.padding else {}),
             sink=self.sink,
             local=self.local,
             retrieval_begin=self.sink,

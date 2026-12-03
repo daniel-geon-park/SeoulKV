@@ -29,6 +29,7 @@ class _KernelOptions:
     context_len: int
     skv4_stage15_candidates: int
     skv4_debug_indices: bool
+    visible_length: int | None = None
     n_conc = seq_len = 1
     n_kv_heads = 4
     n_heads = 16

@@ -24,6 +24,7 @@ class SeoulKV4:
         device,
         index: SeoulKV4Index,
         config: SeoulKV4Config | None = None,
+        visible_length: int | None = None,
     ):
         self._config = SeoulKV4Config() if config is None else config
         if not isinstance(self._config, SeoulKV4Config) or not isinstance(
@@ -37,11 +38,13 @@ class SeoulKV4:
             raise ValueError(
                 "unsupported context for the fixed SeoulKV4 candidate/tag profile"
             )
+        if visible_length is not None:
+            index._zones.visible(visible_length)
         index._acquire(device)
         self._device = device
         self._index = index
         self._args = _KernelOptions(
-            context, self._config.stage15_capacity, self._config.debug
+            context, self._config.stage15_capacity, self._config.debug, visible_length
         )
         self._state = None
         self._tt = None

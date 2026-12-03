@@ -50,6 +50,7 @@ void kernel_main() {
     const uint32_t context = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_CONTEXT);
     const uint32_t sink = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_SINK);
     const uint32_t local = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_LOCAL);
+    const uint32_t local_begin = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_LOCAL_BEGIN);
     const uint32_t dense = sink + local;
     const uint32_t total = dense + RETRIEVAL_KEYS;
     const uint32_t chunks = (total + CHUNK_KEYS - 1) / CHUNK_KEYS;
@@ -103,7 +104,7 @@ void kernel_main() {
         }
         for (uint32_t j = 0; j < valid; ++j) {
             const uint32_t pos = begin + j;
-            indices[j] = pos < sink ? pos : pos < dense ? context - local + pos - sink : selected[pos - dense];
+            indices[j] = pos < sink ? pos : pos < dense ? local_begin + pos - sink : selected[pos - dense];
         }
         // Shared on-core index scratch stays live until both gather halves ACK.
         __sync_synchronize();

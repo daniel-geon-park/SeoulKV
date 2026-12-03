@@ -87,6 +87,8 @@ def prepare(tt, device, q, args, *, index, static_buffers):
     if (args.n_conc, args.seq_len, args.n_kv_heads, args.n_heads) != (1, 1, 4, 16):
         raise ValueError("live Stage I currently supports c1/seq1/GQA4x4 only")
     attention_zones = index._zones
+    if getattr(args, "visible_length", None) is not None:
+        attention_zones = attention_zones.visible(args.visible_length)
     live_cells = index._runtime_cells()
 
     groups = _worker_groups(device)

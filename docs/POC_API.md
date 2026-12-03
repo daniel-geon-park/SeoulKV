@@ -2,8 +2,8 @@
 
 SeoulKV4 runs sparse decode attention over a fixed, flat K/V cache on
 Tenstorrent Blackhole. The current profile supports one request, one query
-token, four KV heads, and 16 query heads of dimension 256. Paged attention,
-cache updates, and request scheduling are outside this API.
+token, four KV heads, and 16 query heads of dimension 256. A separate
+layer-cache helper appends generated tokens to a dense tail.
 
 | Public type | Purpose |
 |---|---|
@@ -15,6 +15,22 @@ cache updates, and request scheduling are outside this API.
 Each `SeoulKV4` instance serves one cache snapshot. Concurrent calls or
 interleaved execution of multiple instances on the same device are not
 supported.
+
+### Multi-layer evaluation
+
+`seoulkv4.layer_cache.LayerDecodeCache.build(device, k, v, capacity=...)`
+takes host BF16 `[4,T,256]` K/V, builds a native prompt index on the board
+once, and retains its packed payload in device DRAM. Use
+`cache.append_and_run(q, k_row, v_row, position=t)` with CPU BF16
+`[1,1,16,256]` Q and `[4,256]` K/V, starting at `t=T`. Each call stages
+the active layer’s lookup tables in L1,
+runs native sparse attention and releases its workspace. The FP8 cache, posting
+pages and key planes stay in device DRAM across calls. Call
+`cache.close()` after the example. This correctness-oriented path includes
+the 128 sink tokens, 100 retrieved prompt tokens per query head, the last
+256 prompt tokens and every generated token through the current position.
+Unused capacity and alignment padding are invisible to softmax. The prompt
+must have at least 6,400 tokens and capacity is at most 262,144.
 
 ## Quick start
 
