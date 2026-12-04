@@ -6,6 +6,7 @@ import os
 from types import SimpleNamespace
 import torch
 
+from seoulkv4.config import STAGE16_PER_HEAD
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import encounter_union
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import (
     build_all as build_coarse,
@@ -70,10 +71,10 @@ def _read_handoff(tt, cells, coarse_states, fine_states, args):
         pools.append(encounter_union(cell, chosen))
 
     counts = [len(pool) for pool in pools]
-    if min(counts) < args.skv4_stage15_m or max(counts) > args.skv4_stage15_candidates:
+    if min(counts) < STAGE16_PER_HEAD or max(counts) > args.skv4_stage15_candidates:
         raise ValueError(
             f"live Stage-I key counts {counts} outside "
-            f"[{args.skv4_stage15_m},{args.skv4_stage15_candidates}]; "
+            f"[{STAGE16_PER_HEAD},{args.skv4_stage15_candidates}]; "
             "change capacity, never truncate"
         )
     padded = torch.zeros((4, args.skv4_stage15_candidates), dtype=torch.long)
@@ -214,7 +215,6 @@ def verify_initial(tt, state, stage15):
             tt,
             state,
             SimpleNamespace(
-                skv4_stage15_m=2048,
                 skv4_stage15_candidates=stage15["cluster_ingest"]["capacity"],
             ),
         )

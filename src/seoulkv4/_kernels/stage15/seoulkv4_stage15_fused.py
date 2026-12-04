@@ -7,6 +7,7 @@ intentionally not selectable here.
 
 from __future__ import annotations
 
+from seoulkv4.config import STAGE16_PER_HEAD
 from seoulkv4._kernels.stage2.seoulkv4_stage2_fused import GQA_GROUP
 
 __all__ = ["build_stage15"]
@@ -146,7 +147,9 @@ def build_stage15(
         cluster_ids,
         prefix2,
         capacity=n15,
-        minimum=m15,
+        # TopK-XL pads its sorting frontier. Only live IDs are enumerated
+        # into the union; the next stage needs one full per-head list.
+        minimum=STAGE16_PER_HEAD,
         groups=groups,
         diagnostics=debug_snapshots,
         prepacked=static_postings,
