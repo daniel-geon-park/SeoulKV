@@ -17,6 +17,7 @@ from seoulkv4.config import STAGE16_PER_HEAD, STAGE16_PER_SHARD
 def build_chain(builder, ttnn, device, inputs, options):
     options = dict(options)
     attention_zones = options.pop("attention_zones", None)
+    visible_end = options.pop("visible_end", None)
     if (
         options["workers"] != 4
         or options["local_m"] != STAGE16_PER_SHARD
@@ -31,12 +32,13 @@ def build_chain(builder, ttnn, device, inputs, options):
     # Compact middle-bit pages survive program switches, with no root-sized
     # native-tile allocation. Upper bits already live in the Stage-1.5 cache.
     page_bytes = max(4096, ((local + 1) * 4 + 63) // 64 * 64)
+    memory = ttnn.L1_MEMORY_CONFIG if visible_end is None else ttnn.DRAM_MEMORY_CONFIG
     handoff = ttnn.allocate_tensor_on_device(
         ttnn.Shape((1, 1, options["slots"] * options["workers"], page_bytes // 4)),
         ttnn.uint32,
         ttnn.ROW_MAJOR_LAYOUT,
         device,
-        ttnn.L1_MEMORY_CONFIG,
+        memory,
     )
     middle_pages = ((local + 31) // 32) * 2
     middle = ttnn.allocate_tensor_on_device(
@@ -44,7 +46,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         ttnn.uint32,
         ttnn.ROW_MAJOR_LAYOUT,
         device,
-        ttnn.L1_MEMORY_CONFIG,
+        memory,
     )
     a = builder(
         ttnn,
@@ -96,6 +98,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         context=options["context"],
         debug=options.get("debug_indices", False),
         zones=attention_zones,
+        visible_end=visible_end,
     )
     programs = (combined,)
     return dict(
@@ -115,13 +118,18 @@ def build_chain(builder, ttnn, device, inputs, options):
         program_count=len(programs),
         programs=programs,
         handoff_tensor=handoff,
-        handoff_l1_bytes=options["slots"] * options["workers"] * page_bytes,
+        handoff_l1_bytes=options["slots"] * options["workers"] * page_bytes
+        if visible_end is None
+        else 0,
         middle_cache_tensor=middle,
         middle_cache_l1_bytes=options["slots"]
         * options["workers"]
         * middle_pages
-        * 1024,
-        stage2_middle_source="L1 retained Stage-1.6 bits",
+        * 1024
+        if visible_end is None
+        else 0,
+        stage2_middle_source=("L1" if visible_end is None else "GDDR")
+        + " retained Stage-1.6 bits",
         fusion_cb_specs=fused["fusion_cb_specs"],
         fusion_cb_bytes=fused["fusion_cb_bytes"],
         attention_overlap=combined["attention_overlap"],

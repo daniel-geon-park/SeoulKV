@@ -1343,6 +1343,7 @@ def build_full_stage16(
     _union_handoff=None,
     _union_middle=None,
     attention_zones=None,
+    visible_end=None,
 ):
     """Build sharded Stage 1.6 / Stage II / attention program chain."""
     if group != GQA_GROUP or workers != 4:
@@ -1411,6 +1412,7 @@ def build_full_stage16(
                 union_inputs=union_inputs,
                 union_profile_phase=union_profile_phase,
                 attention_zones=attention_zones,
+                visible_end=visible_end,
             ),
         )
     groups = _stage16_groups(ttnn, device, slots, core_points)

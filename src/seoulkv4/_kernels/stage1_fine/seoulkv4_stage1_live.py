@@ -104,6 +104,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         consumer_groups=coarse_groups,
         consumer_ready_semaphore=int(CoarseSemaphore.QUERY_READY),
         static_scale=static_buffers["query_scales"],
+        scratch_in_dram=getattr(args, "append_enabled", False),
     )
     query_prepare.bind(tt, prepared_query, q)
     coarse = build_coarse(
@@ -146,6 +147,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         shared_upper=upper_tensors,
         external_queries=prepared_query["fine"],
         static_buffers=static_buffers["fine"],
+        scratch_in_dram=getattr(args, "append_enabled", False),
     )
 
     # Initialize the programs without reconstructing a host candidate pool.

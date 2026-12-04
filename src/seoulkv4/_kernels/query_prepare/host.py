@@ -62,6 +62,7 @@ def build(
     consumer_groups=None,
     consumer_ready_semaphore=0,
     static_scale=None,
+    scratch_in_dram=False,
 ):
     if len(lambdas) != 4 or (scales is not None and tuple(scales.shape) != (4, 256)):
         raise ValueError("QueryPrepare supports GQA4x4, dimension256 only")
@@ -93,12 +94,13 @@ def build(
             memory_config=tt.L1_MEMORY_CONFIG,
         )
     )
+    # This single 41-KiB page costs a full page per L1 bank per live layer.
     zeros = tt.from_torch(
         torch.zeros(1, abi.SCRATCH_BYTES, dtype=torch.uint8),
         dtype=tt.uint8,
         layout=tt.ROW_MAJOR_LAYOUT,
         device=device,
-        memory_config=tt.L1_MEMORY_CONFIG,
+        memory_config=tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
     )
     coarse = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]
     fine = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]

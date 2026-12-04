@@ -70,6 +70,11 @@ with `SeoulKV4Index.from_legacy(path, k, v)`.
 
 A CPU-resident index uploads static buffers once on first use, or explicitly with
 `index.to(device)`. Sequential attention instances on that device reuse them.
+For autoregressive generation, use `LayerDecodeCache.build(device, k, v, capacity=...)`
+once per layer, then call `cache.append(k_row, v_row)` followed by `cache.run(q)`.
+The engine reuses the prompt index and attends densely to all appended rows.
+See the [append API](docs/POC_API.md#appending-generated-tokens).
+
 `attention.close()` releases execution workspace; `index.close()` releases
 the static buffers after all attention instances are closed. The caller
 keeps the device open. One index can be materialized on only one MeshDevice;
@@ -91,7 +96,7 @@ instance's buffers; the caller keeps the device and its TTNN program cache.
 
 This profile uses one request, one query token, four KV heads and 16 query
 heads of dimension 256. It selects 100 retrieval tokens per query head and
-includes the index's sink and local zones. Cache append, paged attention,
+includes the index's sink and local zones. Paged attention,
 MTP and concurrent use are outside this PoC.
 
 The validated device configuration is Blackhole with TTNN/TT-Metal 0.77.0

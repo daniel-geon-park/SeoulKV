@@ -104,6 +104,7 @@ def build_stage15(
     static_postings=None,
     device_postings=None,
     posting_bound_fn=None,
+    scratch_in_dram=False,
 ):
     """Build the sole production Stage-1.5 program.
 
@@ -155,6 +156,7 @@ def build_stage15(
         prepacked=static_postings,
         device_blocks=device_postings,
         posting_bound_fn=posting_bound_fn,
+        scratch_in_dram=scratch_in_dram,
     )
     prefix2, candidates, cluster_ids = (
         ingest["prefix"],
@@ -180,6 +182,7 @@ def build_stage15(
         union_m15=union_m15,
         debug_snapshots=debug_snapshots,
         cluster_ingest=ingest,
+        scratch_in_dram=scratch_in_dram,
     )
     from seoulkv4._kernels.stage15.seoulkv4_stage15_ingest import attach
 

@@ -1,6 +1,7 @@
 """Assemble the unchanged SeoulKV4 device programs."""
 
 import os
+import torch
 
 from seoulkv4 import _payload
 from seoulkv4._kernels.query_prepare import abi as query_prepare_abi
@@ -29,6 +30,21 @@ def _ttnn():
 def _chain_mark(message):
     if os.environ.get("SKV4_CHAIN_DEBUG") == "1":
         print(f"[skv4-chain] {message}", flush=True)
+
+
+def _length_page(tt, end):
+    words = torch.zeros((1, 16), dtype=torch.int32)
+    words[0, 0] = end
+    return tt.from_torch(words, dtype=tt.uint32, layout=tt.ROW_MAJOR_LAYOUT)
+
+
+def update_visible_length(state, zones):
+    tt = state["ttnn"]
+    tt.copy_host_to_device_tensor(
+        _length_page(tt, zones.context - zones.padding), state["visible_end"]
+    )
+    state["stage1_state"]["attention_zones"] = zones
+    state["selector"]["attention_overlap"]["zones"] = zones.metadata()
 
 
 def initialize(ttnn, device, q, index, args):
@@ -85,6 +101,7 @@ def initialize(ttnn, device, q, index, args):
         static_postings=[{"stats": dict(p)} for p in index._spec.postings],
         posting_bound_fn=index._posting_bound,
         device_postings=static["postings"],
+        scratch_in_dram=args.append_enabled,
     )
     lookup = selector15["ids"]
     # The common per-head-control ABI still reserves this accessor. Union
@@ -95,6 +112,13 @@ def initialize(ttnn, device, q, index, args):
         "query": prepared_query["matrix"],
         "input_counts": selector15["union_counts"],
     }
+    visible_end = None
+    if args.append_enabled:
+        visible_end = ttnn.to_device(
+            _length_page(ttnn, args.visible_length),
+            device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
     selector = fused_stage16.build_full_stage16(
         ttnn,
         device,
@@ -121,6 +145,7 @@ def initialize(ttnn, device, q, index, args):
         per_head_input=False,
         union_inputs=stage16_inputs["union_inputs"],
         attention_zones=stage1_state["attention_zones"],
+        visible_end=visible_end,
     )
     # Compile and initialize the complete direct-launch chain.
     _chain_mark("prepare A enqueue")
@@ -148,6 +173,7 @@ def initialize(ttnn, device, q, index, args):
         "context": context,
         "topk": args.topk,
         "selector": selector,
+        "visible_end": visible_end,
         "selector15": selector15,
         "stage16_inputs": stage16_inputs,
     }
@@ -171,6 +197,7 @@ def enqueue(state):
 
 
 def metadata(state):
+    scratch_tier = "GDDR" if state.get("visible_end") is not None else "L1"
     device_query = (
         state["stage1_state"]["query_prepare"].get("binding_source") == "device"
     )
@@ -228,9 +255,11 @@ def metadata(state):
             "status": state["selector15"].get("cluster_ingest_status"),
             "dedup": "local spill2 mate ownership with selected-cluster bitmap; first-occurrence order",
             "key_prefix_bytes": 64,
-            "internal_l1_page_bytes": state["selector15"]["cluster_ingest"][
-                "prefix_page_bytes"
-            ],
+            "internal_l1_page_bytes": (
+                state["selector15"]["cluster_ingest"]["prefix_page_bytes"]
+                if scratch_tier == "L1"
+                else 0
+            ),
             "scorer_logical_block_bytes": 256,
             "ingest_kind": state["selector15"]["cluster_ingest"]["kind"],
             "ingest_workers_per_cell": state["selector15"]["cluster_ingest"].get(
@@ -294,7 +323,7 @@ def metadata(state):
         "stage15_worker_cores_per_slot": state["selector15"][
             "spatial_workers_per_slot"
         ],
-        "stage15_handoff": "source-owned GQA union in L1; balanced live Stage-1.6 output",
+        "stage15_handoff": f"source-owned GQA union in {scratch_tier}; balanced live Stage-1.6 output",
         "stage15_selection": (
             "matrix scorers assemble W shard rows per head; local TopK-XL emits "
             "native score/position payloads without a scalar remap program. "
@@ -334,7 +363,7 @@ def metadata(state):
         ],
         "stage15_scorer_shards": state["selector15"]["stage15_scorer_shards"],
         "stage2_input": "GQA union partitioned by original key shard",
-        "stage16_input": "source-owned L1 union IDs + packed upper bits; no inherited scores",
+        "stage16_input": f"source-owned {scratch_tier} union IDs + packed upper bits; no inherited scores",
         "stage16_input_count": "live balanced Stage-1.5 union count",
         "stage16_candidates": state["selector"]["stage16_candidates"],
         "stage16_dynamic_input_count": state.get("selector", {}).get(
@@ -393,7 +422,7 @@ def metadata(state):
         ),
         "inter_program_handoff_l1_bytes": 0,
         "inter_program_metadata_l1_bytes": 0,
-        "intra_program_topk_handoff": "allocated512B/head L1 IDs; one ready notification/head to clean attention workers",
+        "intra_program_topk_handoff": f"allocated512B/head {scratch_tier} IDs; one ready notification/head to clean attention workers",
         "stage16_middle_cache_l1_bytes": state.get("selector", {}).get(
             "middle_cache_l1_bytes", 0
         ),
@@ -418,9 +447,11 @@ def metadata(state):
         "attention_kv_dtype": "FP8_E4M3",
         "candidate_pool_scope": "Stage-1.5 GQA union, then Stage-1.6/Stage-II GQA union",
         "stage16_handoff": state.get("selector", {}).get("stage16_handoff"),
-        "stage2_prefix_handoff_l1_bytes": state["slots"]
-        * state["selector15"]["stage15_candidates"]
-        * 64,
+        "stage2_prefix_handoff_l1_bytes": (
+            state["slots"] * state["selector15"]["stage15_candidates"] * 64
+            if scratch_tier == "L1"
+            else 0
+        ),
         "stage16_partition": "source-ordered deduplicated union balanced by live count across four workers",
         "stage16_local_selection": (
             "matrix score quarters return to one worker per GQA head; local TopK-XL; "
@@ -433,7 +464,7 @@ def metadata(state):
             "union tags return to original shards; Stage II sends local top100 frontiers to head roots"
         ),
         "stage2_intermediate_scores": "L1 only",
-        "topk_handoff": "persistent L1 final-ID mailbox inside fused refinement/attention",
+        "topk_handoff": f"persistent {scratch_tier} final-ID mailbox inside fused refinement/attention",
     }
 
 

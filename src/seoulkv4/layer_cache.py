@@ -1,18 +1,16 @@
 """One frozen prompt index and a growing dense suffix for serialized layer evaluation."""
 
-import torch
 from torch.nn.functional import pad
 
 from .api import SeoulKV4
 from .index import SeoulKV4Index
-from ._build.dm import launch
 
 
-def _place_working_tables(tt, buffers, memory):
-    """Copy only the tables with an L1 consumer; all other native handles are shared."""
+def _park_index(tt, buffers):
+    """Keep per-layer static data in DRAM and bind its native tensor accessors once."""
 
     def move(tensor):
-        return tt.to_memory_config(tensor, memory)
+        return tt.to_memory_config(tensor, tt.DRAM_MEMORY_CONFIG)
 
     return {
         **buffers,
@@ -28,48 +26,29 @@ def _place_working_tables(tt, buffers, memory):
     }
 
 
-def _append_record(tt, device, records, k, v, position):
-    # One BF16 [V|K] page per head; use the index builder's exact E4M3 encoder.
-    source = tt.from_torch(
-        torch.cat((v, k), dim=-1),
-        device=device,
-        dtype=tt.bfloat16,
-        layout=tt.ROW_MAJOR_LAYOUT,
-    )
-    stride = int(records.shape[-2])
-    launch(
-        tt,
-        device,
-        r"""
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t head = get_arg_val<uint32_t>(BUILD_RT_HEAD);
-const uint32_t page = get_arg_val<uint32_t>(BUILD_RT_PAGE);
-noc_async_read(get_noc_addr(head, source), base, 1024);
-noc_async_read_barrier();
-auto row = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(base);
-auto record = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base + 1024);
-for (uint32_t d = 0; d < 512; ++d) record[d] = fp8(row[d]);
-noc_async_write(base + 1024, get_noc_addr(page, records), 512);
-noc_async_write_barrier();
-""",
-        dict(source=source, records=records),
-        pages=dict(source=1024, records=512),
-        scalars={},
-        jobs=[dict(head=h, page=h * stride + position) for h in range(4)],
-        scratch=1536,
-    )
-
-
 class LayerDecodeCache:
-    """Park an inactive layer in device DRAM so all layers can share Blackhole L1."""
+    """Own one frozen prompt index, an append-only dense suffix and one decode engine."""
 
     def __init__(self, tt, device, spec, buffers, length, capacity):
         self.tt = tt
         self.device = device
-        self._spec = spec
-        self._buffers = buffers
-        self.length = length
+        self._index = SeoulKV4Index._from_device(spec, buffers, tt=tt, device=device)
+        self._engine = SeoulKV4(
+            device=device,
+            index=self._index,
+            visible_length=length,
+            append_capacity=capacity,
+        )
         self.capacity = capacity
+
+    @property
+    def length(self):
+        self._require_open()
+        return self._engine.visible_length
+
+    def _require_open(self):
+        if self._engine is None:
+            raise RuntimeError("decode cache is closed")
 
     @classmethod
     def build(cls, device, k, v, *, capacity):
@@ -94,41 +73,34 @@ class LayerDecodeCache:
         with SeoulKV4Index.build(
             upload(k), upload(v), local=256 + storage - length
         ) as index:
-            buffers = _place_working_tables(
-                tt, index._device_payload, tt.DRAM_MEMORY_CONFIG
-            )
+            buffers = _park_index(tt, index._device_payload)
             return cls(tt, device, index._spec, buffers, length, capacity)
 
+    def append(self, k, v, *, position=None):
+        """Append one post-RoPE K and unrotated V (CPU BF16 [4,256]) at length."""
+        self._require_open()
+        self._engine.append(k, v, position=position)
+
+    def run(self, q):
+        """Attend through the last appended row and return CPU BF16 [1,1,16,256]."""
+        self._require_open()
+        return self._engine.run(q).to_torch()
+
     def append_and_run(self, q, k, v, *, position):
-        """Append one CPU BF16 K/V [4,256] and attend through that position."""
-        if self._buffers is None:
-            raise RuntimeError("decode cache is closed")
-        if position != self.length or position >= self.capacity:
-            raise ValueError(
-                f"invalid append position {position} for length {self.length}"
-            )
+        self._require_open()
         SeoulKV4._validate_query(q, device=self.device)
-        for row in (k, v):
-            if (
-                row.shape != (4, 256)
-                or row.device.type != "cpu"
-                or row.dtype != torch.bfloat16
-                or not torch.isfinite(row).all()
-            ):
-                raise ValueError("expected a finite CPU BF16 [4,256] K/V row")
-        # Retrieval never addresses the reserved local range, so only the final
-        # attention record is needed here. A failed call can overwrite the same row.
-        _append_record(self.tt, self.device, self._buffers["kv8"], k, v, position)
-        active = _place_working_tables(self.tt, self._buffers, self.tt.L1_MEMORY_CONFIG)
-        with SeoulKV4Index._from_device(
-            self._spec, active, tt=self.tt, device=self.device
-        ) as index:
-            with SeoulKV4(
-                device=self.device, index=index, visible_length=position + 1
-            ) as engine:
-                output = engine.run(q).to_torch()
-        self.length += 1
-        return output
+        self.append(k, v, position=position)
+        try:
+            return self.run(q)
+        except Exception:
+            # A failed wire call does not acknowledge or consume this position.
+            self._engine._discard_failed_run(position)
+            raise
 
     def close(self):
-        self._buffers = self._spec = self.tt = self.device = None
+        if self._engine is not None:
+            try:
+                self._engine.close()
+            finally:
+                self._index.close()
+                self._engine = self._index = self.tt = self.device = None

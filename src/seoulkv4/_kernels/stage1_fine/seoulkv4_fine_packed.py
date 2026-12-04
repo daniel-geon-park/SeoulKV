@@ -317,6 +317,7 @@ def build(
     shared_upper=None,
     external_query=None,
     static_buffers=None,
+    scratch_in_dram=False,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     native = static_buffers is not None and dynamic_external
@@ -417,7 +418,7 @@ def build(
         tt.bfloat16,
         tt.TILE_LAYOUT,
         device,
-        tt.L1_MEMORY_CONFIG,
+        tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
     )
     points = (
         ([(i, 0) for i in range(4)] if select else [(0, 0)])
@@ -667,6 +668,7 @@ def build_all(
     shared_upper=None,
     external_queries=None,
     static_buffers=None,
+    scratch_in_dram=False,
 ):
     """Single-program, disjoint-cell scorer/decoder correctness checkpoint."""
     if len(cells) != len(groups):
@@ -696,6 +698,7 @@ def build_all(
                 None if external_queries is None else external_queries[index]
             ),
             static_buffers=None if static_buffers is None else static_buffers[index],
+            scratch_in_dram=scratch_in_dram,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

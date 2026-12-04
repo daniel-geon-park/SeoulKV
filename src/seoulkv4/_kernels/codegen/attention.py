@@ -32,9 +32,10 @@ constexpr uint16_t NEG_INF = 0xff80u;
     )
 
 
-def reader(*, profile=False):
+def reader(*, profile=False, growing=False):
     return (
         _header(profile)
+        + f"#define SKV4_GROWING_WINDOW {int(growing)}\n"
         + r"""
 void kernel_main() {
     constexpr uint32_t D = get_compile_time_arg_val(SKV4_ATTN_R_CT_D);
@@ -49,11 +50,7 @@ void kernel_main() {
     const uint32_t head = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_HEAD);
     const uint32_t context = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_CONTEXT);
     const uint32_t sink = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_SINK);
-    const uint32_t local = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_LOCAL);
     const uint32_t local_begin = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_LOCAL_BEGIN);
-    const uint32_t dense = sink + local;
-    const uint32_t total = dense + RETRIEVAL_KEYS;
-    const uint32_t chunks = (total + CHUNK_KEYS - 1) / CHUNK_KEYS;
     Noc noc;
     experimental::CB query(SKV4_CB_ATTENTION_QUERY_ROW), keys(SKV4_CB_SPARSE_KV_RECORDS);
     experimental::CB requests(SKV4_CB_QUERY_COEFFICIENTS), acks(SKV4_CB_TOPK_MERGE_SCRATCH);
@@ -73,6 +70,18 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_SHARED_SCRATCH, 1);
     const uint32_t scratch = get_write_ptr(SKV4_CB_SHARED_SCRATCH);
+#if SKV4_GROWING_WINDOW
+    constexpr auto ea = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
+    const auto end = TensorAccessor(ea, get_arg_val<uint32_t>(SKV4_ATTN_R_RT_VISIBLE_END), 64);
+    noc_async_read(get_noc_addr(0, end), scratch, sizeof(uint32_t));
+    noc_async_read_barrier();
+    const uint32_t local = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch) - local_begin;
+#else
+    const uint32_t local = get_arg_val<uint32_t>(SKV4_ATTN_R_RT_LOCAL);
+#endif
+    const uint32_t dense = sink + local;
+    const uint32_t total = dense + RETRIEVAL_KEYS;
+    const uint32_t chunks = (total + CHUNK_KEYS - 1) / CHUNK_KEYS;
     auto selected = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     auto indices = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + RETRIEVAL_PACKET_BYTES);
     cb_reserve_back(SKV4_CB_LIVE_CONTROL, 1);

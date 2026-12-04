@@ -32,7 +32,18 @@ def attention_workers(device, groups):
     return free[:need]
 
 
-def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=None):
+def combine(
+    tt,
+    device,
+    fused,
+    attention,
+    *,
+    n16,
+    context,
+    debug=False,
+    zones=None,
+    visible_end=None,
+):
     zones = AttentionZones(context, 0, 0) if zones is None else zones
     if zones.context != context:
         raise ValueError("attention zone context mismatch")
@@ -82,19 +93,28 @@ def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=No
         compile_args = list(donor.compile_time_args)
         bindings = attention["attention_bindings"]
         if index in (0, 2):
-            source = (
-                attention_codegen.reader if index == 0 else attention_codegen.writer
-            )(profile=profile)
             if index == 0:
-                compile_args = attention_abi.READER_CT.pack(
+                source = attention_codegen.reader(
+                    profile=profile, growing=visible_end is not None
+                )
+                rt, ct = attention_abi.READER_RT, attention_abi.READER_CT
+                tensors = {name: bindings[name] for name in ct.tensors}
+                length_args = {}
+                if visible_end is not None:
+                    rt, ct = (
+                        attention_abi.GROWING_READER_RT,
+                        attention_abi.GROWING_READER_CT,
+                    )
+                    tensors["visible_end"] = visible_end
+                    length_args["visible_end"] = visible_end.buffer_address()
+                compile_args = ct.pack(
                     tt,
-                    tensors={
-                        name: bindings[name] for name in ("query", "kv", "handoff")
-                    },
+                    tensors=tensors,
                     d=256,
                     handoff_bytes=bindings["handoff_bytes"],
                 )
             else:
+                source = attention_codegen.writer(profile=profile)
                 compile_args = attention_abi.WRITER_CT.pack(
                     tt,
                     tensors=dict(output=attention["outputs"][0], kv=bindings["kv"]),
@@ -103,7 +123,7 @@ def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=No
         for head_index, (old, new) in enumerate(zip(old_roots, points)):
             slot, head = divmod(head_index, 4)
             if index == 0:
-                values = attention_abi.READER_RT.pack(
+                values = rt.pack(
                     query=bindings["query"].buffer_address(),
                     kv=bindings["kv"].buffer_address(),
                     handoff=bindings["handoff"].buffer_address(),
@@ -113,6 +133,7 @@ def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=No
                     sink=zones.sink,
                     local=zones.local,
                     local_begin=zones.local_begin,
+                    **length_args,
                 )
             elif index == 2:
                 values = attention_abi.WRITER_RT.pack(
@@ -157,7 +178,9 @@ def combine(tt, device, fused, attention, *, n16, context, debug=False, zones=No
     ]
     descriptor = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
     io, seen = [], set()
-    for tensor in (*fused["io"], *attention["io"]):
+    for tensor in (*fused["io"], *attention["io"], visible_end):
+        if tensor is None:
+            continue
         if id(tensor) not in seen:
             io.append(tensor)
             seen.add(id(tensor))

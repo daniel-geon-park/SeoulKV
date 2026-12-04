@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from dataclasses import replace
 
 import torch
 
 from seoulkv4 import _runtime
+from seoulkv4._build.suffix import write_record
 from seoulkv4.config import SeoulKV4Config, _KernelOptions
 from seoulkv4.index import SeoulKV4Index
 from seoulkv4.result import DecodeResult
@@ -16,7 +18,7 @@ if TYPE_CHECKING:
 
 
 class SeoulKV4:
-    """Static-cache PoC accepting CPU or same-device TTNN BF16 post-RoPE Q."""
+    """Sparse decode over a frozen retrieval index with an optional growing dense suffix."""
 
     def __init__(
         self,
@@ -25,6 +27,7 @@ class SeoulKV4:
         index: SeoulKV4Index,
         config: SeoulKV4Config | None = None,
         visible_length: int | None = None,
+        append_capacity: int | None = None,
     ):
         self._config = SeoulKV4Config() if config is None else config
         if not isinstance(self._config, SeoulKV4Config) or not isinstance(
@@ -40,11 +43,24 @@ class SeoulKV4:
             )
         if visible_length is not None:
             index._zones.visible(visible_length)
-        index._acquire(device)
+        if append_capacity is not None and (
+            type(append_capacity) is not int
+            or visible_length is None
+            or not visible_length <= append_capacity <= context
+        ):
+            raise ValueError(
+                "append requires visible_length <= append_capacity <= allocated context"
+            )
+        index._acquire(device, append=append_capacity is not None)
+        self._append_capacity = append_capacity
         self._device = device
         self._index = index
         self._args = _KernelOptions(
-            context, self._config.stage15_capacity, self._config.debug, visible_length
+            context,
+            self._config.stage15_capacity,
+            self._config.debug,
+            visible_length=visible_length,
+            append_enabled=append_capacity is not None,
         )
         self._state = None
         self._tt = None
@@ -79,6 +95,57 @@ class SeoulKV4:
     def initialized(self) -> bool:
         return self._state is not None
 
+    @property
+    def visible_length(self) -> int:
+        self._require_open()
+        return (
+            self._args.context_len
+            if self._args.visible_length is None
+            else self._args.visible_length
+        )
+
+    def append(self, k, v, *, position=None) -> None:
+        """Append one CPU BF16 [4,256] post-RoPE K and unrotated V to the dense suffix."""
+        self._require_open()
+        if self._append_capacity is None:
+            raise RuntimeError(
+                "reserve a dense suffix with visible_length and append_capacity"
+            )
+        if position is None:
+            position = self.visible_length
+        if (
+            type(position) is not int
+            or position != self.visible_length
+            or position >= self._append_capacity
+        ):
+            raise ValueError(
+                f"invalid append position {position} for length {self.visible_length} and capacity {self._append_capacity}"
+            )
+        for row in (k, v):
+            if (
+                not isinstance(row, torch.Tensor)
+                or row.shape != (4, 256)
+                or row.device.type != "cpu"
+                or row.dtype != torch.bfloat16
+                or not torch.isfinite(row).all()
+            ):
+                raise ValueError("expected a finite CPU BF16 [4,256] K/V row")
+        tt = self._tt = _runtime._ttnn()
+        records = self._index._materialize(tt, self._device)["kv8"]
+        write_record(tt, self._device, records, k, v, position)
+        self._set_visible_length(position + 1)
+
+    def _discard_failed_run(self, position):
+        # A failed ingest may leave sticky status in the workspace. Retry from
+        # the last acknowledged row with a clean workspace and the same index.
+        try:
+            if self._tt is not None:
+                self._tt.synchronize_device(self._device)
+        finally:
+            self._state = None
+            self._generation += 1
+            self._set_visible_length(position)
+
     def _bind_query(self, q):
         # Private benchmark trace bridge: binding stays outside capture/replay.
         self._validate_query(q, device=self._device)
@@ -100,6 +167,17 @@ class SeoulKV4:
             )
         self._bind_query(q)
         return self._run_bound()
+
+    def _set_visible_length(self, end: int) -> None:
+        """The owning layer cache publishes its written suffix on the decode queue."""
+        self._require_open()
+        if self._args.visible_length is None:
+            raise RuntimeError("engine has no reserved dense window")
+        if end != self._args.visible_length:
+            zones = self._index._zones.visible(end)
+            if self.initialized:
+                _runtime.update_visible_length(self._state, zones)
+            self._args = replace(self._args, visible_length=end)
 
     def synchronize(self) -> None:
         self._require_open()

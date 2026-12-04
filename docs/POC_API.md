@@ -12,25 +12,42 @@ layer-cache helper appends generated tokens to a dense tail.
 | `SeoulKV4Index` | Owns all static summaries, posting blocks, key planes and FP8 K/V. |
 | `DecodeResult` | Exposes the native device outputs and an explicit CPU readback. |
 
-Each `SeoulKV4` instance serves one cache snapshot. Concurrent calls or
-interleaved execution of multiple instances on the same device are not
-supported.
+### Appending generated tokens
 
-### Multi-layer evaluation
+Build one layer cache per full-attention layer and keep it until the sequence ends.
+Supply post-RoPE K and unrotated V as CPU BF16 tensors shaped `[4,T,256]`.
+`capacity` is the maximum **total** length, including the prompt.
 
-`seoulkv4.layer_cache.LayerDecodeCache.build(device, k, v, capacity=...)`
-takes host BF16 `[4,T,256]` K/V, builds a native prompt index on the board
-once, and retains its packed payload in device DRAM. Use
-`cache.append_and_run(q, k_row, v_row, position=t)` with CPU BF16
-`[1,1,16,256]` Q and `[4,256]` K/V, starting at `t=T`. Each call stages
-the active layer’s lookup tables in L1,
-runs native sparse attention and releases its workspace. The FP8 cache, posting
-pages and key planes stay in device DRAM across calls. Call
-`cache.close()` after the example. This correctness-oriented path includes
-the 128 sink tokens, 100 retrieved prompt tokens per query head, the last
-256 prompt tokens and every generated token through the current position.
-Unused capacity and alignment padding are invisible to softmax. The prompt
-must have at least 6,400 tokens and capacity is at most 262,144.
+```python
+from seoulkv4 import LayerDecodeCache
+
+cache = LayerDecodeCache.build(device, k, v, capacity=k.shape[1] + max_new_tokens)
+try:
+    for q, k_row, v_row in decode_steps:
+        cache.append(k_row, v_row)  # each row is CPU BF16 [4,256]
+        output = cache.run(q)       # CPU BF16 [1,1,16,256]
+finally:
+    cache.close()
+```
+
+The first `run` initializes the engine. Later queries reuse it, including multiple
+queries at the same length. Each append writes four FP8 K/V records, advances the
+visible end by one, and leaves the prompt retrieval interval fixed. Final attention
+includes the first 128 prompt tokens, the selected 100 per head, the last 256
+prompt tokens and all appended tokens. Padding never participates in softmax.
+Append and run are serialized on the same device queue. To detect skipped or
+repeated positions, pass the caller's expected absolute token position as `position=t`.
+`append_and_run(q, k_row, v_row, position=t)` combines these operations for the
+receiver. The prompt must have at least 6,400 tokens and capacity is at most 262,144.
+
+When using a preallocated index directly, construct an exclusive appendable
+engine with `SeoulKV4(device=device, index=index, visible_length=T, append_capacity=C)`.
+Reserve the interval `[T,C)` in the index's local region when building it. These
+FP8 record slots are writable and must contain no prompt data you need to preserve.
+`engine.append(k_row, v_row)` and `engine.run(q)` expose the same operations,
+with the latter returning a borrowed `DecodeResult`. The retrieval summaries
+and postings are shared throughout the engine's lifetime. Archive formats do
+not store the session's visible length.
 
 ## Quick start
 
@@ -160,8 +177,13 @@ class SeoulKV4:
     def __init__(
         self, *, device, index: SeoulKV4Index,
         config: SeoulKV4Config | None = None,
+        visible_length: int | None = None,
+        append_capacity: int | None = None,
     ): ...
 
+    @property
+    def visible_length(self) -> int: ...
+    def append(self, k: torch.Tensor, v: torch.Tensor, *, position: int | None = None) -> None: ...
     def run(self, q: torch.Tensor | ttnn.Tensor) -> "DecodeResult": ...
     def synchronize(self) -> None: ...
     def metadata(self) -> dict: ...

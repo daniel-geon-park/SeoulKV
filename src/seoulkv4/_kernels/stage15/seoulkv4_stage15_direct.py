@@ -406,6 +406,7 @@ def build_direct(
     union_m15,
     debug_snapshots=False,
     cluster_ingest,
+    scratch_in_dram=False,
 ):
     from seoulkv4._kernels.stage2.seoulkv4_stage2_fused import _ranges
 
@@ -424,7 +425,7 @@ def build_direct(
             dtype,
             tt.ROW_MAJOR_LAYOUT,
             device,
-            tt.L1_MEMORY_CONFIG,
+            tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
         )
 
     ids = alloc(slots, 4 * union_m15, tt.uint32)
@@ -659,7 +660,9 @@ def build_direct(
         stage15_early_bitmap=True,
         stage15_scoring="compact narrow-tile SFPU BF16 + four-head matmul",
         stage15_gddr_policy="stage-boundary only; original CB input retained",
-        stage15_prefix_delivery="source-owned direct CB to balanced L1 output",
+        stage15_prefix_delivery="source-owned direct CB to balanced "
+        + ("GDDR" if scratch_in_dram else "L1")
+        + " output",
         stage15_route_l1_bytes=0,
         stage15_packed_cache_l1_bytes=0,
         stage15_candidate_cache_l1_bytes=0,

@@ -548,6 +548,7 @@ def build(
     prepacked=None,
     device_blocks=None,
     posting_bound_fn=None,
+    scratch_in_dram=False,
 ):
     from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
 
@@ -619,7 +620,7 @@ def build(
             dtype,
             tt.ROW_MAJOR_LAYOUT,
             device,
-            tt.L1_MEMORY_CONFIG,
+            tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
         )
 
     ids = alloc(slots * capacity // 16, 16, tt.uint32)
@@ -761,7 +762,16 @@ def build(
         input_clusters=cluster_ids,
         program_count=1,
         capacity=capacity,
-        internal_l1_tensor_count=4 + slots,
+        internal_l1_tensor_count=(
+            2
+            + sum(
+                tt.get_memory_config(part["tensors"]["descriptors"]).buffer_type
+                == tt.BufferType.L1
+                for part in parts
+            )
+            if scratch_in_dram
+            else 4 + slots
+        ),
         layouts=[p["stats"] for p in packs],
         host_prefix=host,
         parts=parts,

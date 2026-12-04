@@ -87,6 +87,7 @@ class SeoulKV4Index:
         self._inspection = None
         self._format_version = complete.VERSION
         self._borrowers = 0
+        self._append_owner = False
         self._closed = False
 
     @classmethod
@@ -118,6 +119,7 @@ class SeoulKV4Index:
         obj._inspection = None
         obj._format_version = native.VERSION
         obj._borrowers = 0
+        obj._append_owner = False
         obj._closed = False
         return obj
 
@@ -336,14 +338,18 @@ class SeoulKV4Index:
         if self._closed:
             raise RuntimeError("SeoulKV4Index is closed")
 
-    def _acquire(self, device):
+    def _acquire(self, device, *, append=False):
         self._require_open()
         if self._device is not None and self._device.id() != device.id():
             raise ValueError("index is materialized on another MeshDevice")
+        if self._append_owner or (append and self._borrowers):
+            raise RuntimeError("an appendable engine needs exclusive access to this index")
+        self._append_owner = append
         self._borrowers += 1
 
     def _release(self):
         self._borrowers -= 1
+        self._append_owner = False
 
     def _materialize(self, tt, device):
         self._require_open()
