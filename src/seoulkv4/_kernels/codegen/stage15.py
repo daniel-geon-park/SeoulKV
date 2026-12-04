@@ -106,19 +106,16 @@ inline void slot_barrier(uint32_t expected,uint32_t epoch) {
     }
 }
 namespace distributed_input {
-constexpr uint32_t NC = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_NC), CTX = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CONTEXT);
 constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
 constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
-constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES), PAGES = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGES);
-constexpr uint32_t BLOCK = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_BLOCK_BYTES), NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
+constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
+constexpr uint32_t NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
 constexpr uint32_t LOCAL = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_LOCAL), BATCH = 32;
 constexpr bool DIAGNOSTICS = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIAGNOSTICS);
 constexpr bool DIRECT_CB = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIRECT_CB);
 constexpr uint32_t WORKER_CAP = CAP / NW;
 static_assert(CAP % NW == 0 && WORKER_CAP % 32 == 0);
-constexpr uint32_t IDCAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_POSTING_CAPACITY);
-constexpr uint32_t IDBYTES = ((IDCAP * 4 + 63) / 64) * 64;
-constexpr uint32_t MW = ((NC + 31) / 32 + NW * 16 - 1) / (NW * 16) * 16, COUNT_BYTES = NW * 32;
+constexpr uint32_t COUNT_BYTES = NW * 32;
 constexpr uint32_t OWNER_KEYS = ((CAP / 64 + NW - 1) / NW) * 64;
 constexpr uint32_t ITMP = ((OWNER_KEYS * 4 + 16 + 63) / 64) * 64;
 constexpr uint32_t JOIN = """
@@ -156,6 +153,13 @@ __attribute__((noinline)) void run() {
     uint64_t start = 0;
     if constexpr (DIAGNOSTICS)
         start = c_tensix_core::read_wall_clock();
+    const uint32_t NC = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_NC);
+    const uint32_t CTX = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_CONTEXT);
+    const uint32_t PAGES = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PAGES);
+    const uint32_t BLOCK = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCK_BYTES);
+    const uint32_t IDCAP = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_POSTING_CAPACITY);
+    const uint32_t IDBYTES = ((IDCAP * 4 + 63) / 64) * 64;
+    const uint32_t MW = ((NC + 31) / 32 + NW * 16 - 1) / (NW * 16) * 16;
     const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_FINE), 64);
     const auto descriptors = TensorAccessor(da, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_DESCRIPTORS), 64);
     const auto blocks = TensorAccessor(ba, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCKS), PAGE);
@@ -1607,19 +1611,16 @@ def ingest(*, semaphore=StandaloneIngestSemaphore.INGEST_JOIN):
         + (
             r"""
 #include "api/dataflow/dataflow_api.h"
-constexpr uint32_t NC = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_NC), CTX = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CONTEXT);
 constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
 constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
-constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES), PAGES = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGES);
-constexpr uint32_t BLOCK = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_BLOCK_BYTES), NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
+constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
+constexpr uint32_t NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
 constexpr uint32_t LOCAL = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_LOCAL), BATCH = 32;
 constexpr bool DIAGNOSTICS = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIAGNOSTICS);
 constexpr bool DIRECT_CB = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIRECT_CB);
 constexpr uint32_t WORKER_CAP = CAP / NW;
 static_assert(CAP % NW == 0 && WORKER_CAP % 32 == 0);
-constexpr uint32_t IDCAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_POSTING_CAPACITY);
-constexpr uint32_t IDBYTES = ((IDCAP * 4 + 63) / 64) * 64;
-constexpr uint32_t MW = ((NC + 31) / 32 + NW * 16 - 1) / (NW * 16) * 16, COUNT_BYTES = NW * 32;
+constexpr uint32_t COUNT_BYTES = NW * 32;
 constexpr uint32_t OWNER_KEYS = ((CAP / 64 + NW - 1) / NW) * 64;
 constexpr uint32_t ITMP = ((OWNER_KEYS * 4 + 16 + 63) / 64) * 64;
 constexpr uint32_t JOIN = """
@@ -1657,6 +1658,13 @@ void kernel_main() {
     uint64_t start = 0;
     if constexpr (DIAGNOSTICS)
         start = c_tensix_core::read_wall_clock();
+    const uint32_t NC = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_NC);
+    const uint32_t CTX = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_CONTEXT);
+    const uint32_t PAGES = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PAGES);
+    const uint32_t BLOCK = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCK_BYTES);
+    const uint32_t IDCAP = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_POSTING_CAPACITY);
+    const uint32_t IDBYTES = ((IDCAP * 4 + 63) / 64) * 64;
+    const uint32_t MW = ((NC + 31) / 32 + NW * 16 - 1) / (NW * 16) * 16;
     const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_FINE), 64);
     const auto descriptors = TensorAccessor(da, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_DESCRIPTORS), 64);
     const auto blocks = TensorAccessor(ba, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCKS), PAGE);

@@ -442,7 +442,7 @@ def build_direct(
     debug = [alloc(*s) for s in shapes] if debug_snapshots else []
     io = [query, packed, candidates, clusters, ids, prefix, counts, *debug]
     from seoulkv4._kernels.stage15.abi import (
-        INGEST_IO,
+        INGEST_INPUT,
         STAGE15_COMPUTE_RT,
         stage15_abi,
     )
@@ -563,16 +563,14 @@ def build_direct(
     cb(CB.COMPACT_TOPK_INPUT, tt.bfloat16, 2048)
     cb(CB.TILE_LAYOUT_SCRATCH, tt.uint8, 8192)
     # Keep existing CB addresses symmetric, including the extra scratch.
-    fused_runtime = runtime_abi.then(INGEST_IO.prefixed("ingest"))
+    fused_runtime = runtime_abi.then(INGEST_INPUT.prefixed("ingest"))
     rt_offset = fused_runtime.offset("ingest_fine")
     for slot, (group, part) in enumerate(zip(groups, cluster_ingest["parts"])):
         ict = list(ct) + part["compile"]
         irt = tt.RuntimeArgs()
         for x, y in group:
             # Both fragments have already been checked by their named packers.
-            irt[x][y] = list(rt[x][y]) + INGEST_IO.pack(
-                **{name: t.buffer_address() for name, t in part["tensors"].items()}
-            )
+            irt[x][y] = list(rt[x][y]) + part["input_args"]
             assert len(irt[x][y]) == fused_runtime.words
         source = source_codegen.reader(
             profile=profile,

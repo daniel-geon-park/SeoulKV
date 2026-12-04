@@ -79,22 +79,21 @@ STAGE15_PHASE_RT = layout("chunks", "tail", "shard", "live")
 STAGE15_COMPUTE_RT = layout("worker").then(STAGE15_PHASE_RT)
 STAGE15_COMPUTE_CT = CompileABI(layout("n", "phase", "k", "workers"))
 INGEST_IO = layout("fine", "descriptors", "blocks", "ids_out", "prefix", "status")
+# Keep per-index bounds in runtime words so readers share binaries across prompts.
+INGEST_INPUT = INGEST_IO.then(
+    layout("nc", "context", "pages", "block_bytes", "posting_capacity")
+)
 INGEST_CT = CompileABI(
     layout(
-        "nc",
-        "context",
         "capacity",
         "fine_width",
         "slot",
         "minimum",
         "page_bytes",
-        "pages",
-        "block_bytes",
         "workers",
         "local",
         "diagnostics",
         "direct_cb",
-        "posting_capacity",
     ),
     tuple(field.name for field in INGEST_IO.fields),
 )
@@ -107,7 +106,7 @@ def stage15_abi(workers, *, debug=True):
 
 
 def ingest_runtime(workers):
-    return INGEST_IO.then(layout("worker", Field("peers", workers * 2)))
+    return INGEST_INPUT.then(layout("worker", Field("peers", workers * 2)))
 
 
 def stage15_defines(role, *, ct_offset=0, rt_offset=0):
@@ -124,7 +123,7 @@ def stage15_defines(role, *, ct_offset=0, rt_offset=0):
     )
     if role == "reader":
         result += INGEST_CT.scalars.cpp_defines("SKV4_ARG_INGEST_CT", base=ct_offset)
-        result += INGEST_IO.cpp_defines("SKV4_ARG_INGEST_RT", base=rt_offset)
+        result += INGEST_INPUT.cpp_defines("SKV4_ARG_INGEST_RT", base=rt_offset)
         result += f"#define SKV4_ARG_INGEST_CT_ACCESSORS {ct_offset + INGEST_CT.scalars.words}\n"
     return result
 
