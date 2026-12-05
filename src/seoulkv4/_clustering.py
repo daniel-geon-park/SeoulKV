@@ -81,6 +81,7 @@ def _refined_hierarchical_ivf(
     batch_coarse=16,
     coarse_centroids=None,
     coarse_labels=None,
+    return_routing=False,
 ):
     """Coarse k-means followed by batched exact local Lloyd solves.
 
@@ -233,4 +234,12 @@ def _refined_hierarchical_ivf(
     }
     if chunked_buckets:
         stats["chunked_buckets"] = chunked_buckets
-    return C, keys[list_order].int(), off, counts, labs, stats
+    result = (C, keys[list_order].int(), off, counts, labs, stats)
+    if not return_routing:
+        return result
+    routing = dict(
+        coarse_centroids=C0.clone(),
+        fine_centroids=C.clone(),
+        coarse_offsets=torch.cat((leaf_start, leaf_start.new_tensor([n_c]))),
+    )
+    return (*result, routing)

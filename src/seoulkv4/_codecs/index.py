@@ -114,6 +114,25 @@ def validate_static_cell(c):
     rows = torch.repeat_interleave(torch.arange(nc), off.diff())
     entries = (rows * c["context"] + vals).sort().values
     assert (entries[1:] != entries[:-1]).all()
+    if "routing_codec" in c:
+        if c["routing_codec"] != "frozen-hierarchical-v1":
+            raise ValueError("unsupported frozen routing metadata")
+        coarse = c["routing_coarse_centroids"]
+        fine = c["routing_fine_centroids"]
+        offsets = c["routing_coarse_offsets"].long()
+        ids = c["routing_fine_ids"].long()
+        if (
+            coarse.ndim != 2 or coarse.shape[1] != d
+            or fine.shape != (nc, d)
+            or offsets.shape != (len(coarse) + 1,)
+            or len(ids) != nc or int(offsets[0]) != 0
+            or int(offsets[-1]) != nc
+            or bool((offsets[1:] < offsets[:-1]).any())
+            or not torch.equal(ids.sort().values, torch.arange(nc))
+            or not torch.isfinite(coarse).all()
+            or not torch.isfinite(fine).all()
+        ):
+            raise ValueError("invalid frozen routing metadata")
 
 
 def validate_cell(c):
@@ -310,4 +329,9 @@ def encode_group_scale_cell(cell, group=GROUP_SCALE_SIZE):
         summary_codec=codec,
         **_coarse_metadata(centroids, upper, scale),
     )
+    if source.get("routing_codec") == "frozen-hierarchical-v1":
+        grouped.update(
+            routing_fine_centroids=source["routing_fine_centroids"][permutation],
+            routing_fine_ids=inverse.int(),
+        )
     return grouped, inverse
