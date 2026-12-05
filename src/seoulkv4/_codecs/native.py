@@ -18,6 +18,48 @@ RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
 LAYOUT = "blackhole-native-group32-v1"
 
 
+def validate_routing(spec, routes):
+    """Check optional frozen hierarchy against physical centroid IDs."""
+    if not isinstance(routes, list) or len(routes) != 4:
+        raise ValueError("four frozen routing descriptors required")
+    for info, row in zip(spec.cells, routes, strict=True):
+        if not isinstance(row, dict) or set(row) != {
+            "codec", "coarse_centroids", "fine_centroids",
+            "coarse_offsets", "fine_inverse",
+        } or row["codec"] != "frozen-hierarchical-v1":
+            raise ValueError("invalid frozen routing descriptor")
+        coarse = row["coarse_centroids"]
+        fine = row["fine_centroids"]
+        inverse = row["fine_inverse"]
+        offsets = row["coarse_offsets"]
+        nc = info.ncentroids
+        if (
+            not isinstance(coarse, torch.Tensor)
+            or coarse.ndim != 2 or coarse.shape[1] != 256
+            or coarse.dtype != torch.float32
+            or not isinstance(fine, torch.Tensor)
+            or fine.shape != (nc, 256) or fine.dtype != torch.float32
+            or not isinstance(inverse, torch.Tensor)
+            or inverse.shape != (nc // 16, 16)
+            or inverse.dtype != torch.int32
+            or not isinstance(offsets, (list, tuple))
+            or len(offsets) != len(coarse) + 1
+            or any(type(x) is not int for x in offsets)
+            or offsets[0] != 0 or offsets[-1] != nc
+            or any(b - a == 1 or b < a for a, b in zip(offsets, offsets[1:]))
+        ):
+            raise ValueError("invalid frozen routing shapes")
+        for value in (coarse, fine, inverse):
+            if value.device.type != "cpu" or not value.is_contiguous():
+                raise ValueError("frozen routing tensors must be contiguous CPU data")
+        if (
+            not torch.isfinite(coarse).all()
+            or not torch.isfinite(fine).all()
+            or not torch.equal(inverse.flatten().long().sort().values, torch.arange(nc))
+        ):
+            raise ValueError("invalid frozen routing values")
+
+
 def validate(spec, payload):
     if (
         len(spec.cells) != 4
@@ -42,7 +84,7 @@ def validate(spec, payload):
         "residual4",
         "kv8",
     }
-    if set(payload) != required:
+    if not required <= set(payload) or set(payload) - required - {"routing"}:
         raise ValueError("incomplete native payload")
 
     def tensor(x, shape, dtype):
@@ -77,6 +119,8 @@ def validate(spec, payload):
     for name in ("coarse", "fine", "postings", "posting_bounds"):
         if not isinstance(payload[name], list) or len(payload[name]) != 4:
             raise ValueError(f"four native {name} cells required")
+    if "routing" in payload:
+        validate_routing(spec, payload["routing"])
     for info, stats, co, fi, pack, bounds in zip(
         spec.cells,
         spec.postings,

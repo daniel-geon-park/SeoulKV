@@ -63,16 +63,22 @@ def snapshot(tt, device, buffers, spec):
     tt.synchronize_device(device)
 
     def read(value):
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [read(v) for v in value]
         if isinstance(value, dict):
             return {k: read(v) for k, v in value.items()}
+        if isinstance(value, (int, str)):
+            return value
         if value.dtype == tt.fp8_e4m3:
             return fp8_storage_bytes(tt, device, value)
         result = tt.to_torch(value).contiguous()
         return result.view(torch.int32) if result.dtype == torch.uint32 else result
 
     out = read(buffers)
+    if "routing" in out:
+        for row in out["routing"]:
+            row["coarse_centroids"] = row["coarse_centroids"].float()
+            row["fine_centroids"] = row["fine_centroids"].float()
     out["residual2"] = out["residual2"].reshape(-1, 64)
     out["residual4"] = out["residual4"].reshape(-1, 128)
     for row, stats in zip(out["postings"], spec.postings, strict=True):
@@ -157,6 +163,19 @@ def inspect(spec, payload):
                 values=values.int(),
             )
         )
+    if "routing" in payload:
+        for cell, row in zip(cells, payload["routing"], strict=True):
+            physical_fine = torch.empty_like(row["fine_centroids"])
+            physical_fine[row["fine_inverse"].flatten().long()] = row["fine_centroids"]
+            cell.update(
+                routing_codec=row["codec"],
+                routing_coarse_centroids=row["coarse_centroids"],
+                routing_fine_centroids=physical_fine,
+                routing_coarse_offsets=torch.tensor(
+                    row["coarse_offsets"], dtype=torch.int32
+                ),
+                routing_fine_ids=row["fine_inverse"].flatten(),
+            )
     # Inverse of query_prepare.prepack_scale_tiles, not a new quantization.
     payload = dict(
         payload,

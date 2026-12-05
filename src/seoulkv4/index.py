@@ -102,8 +102,25 @@ class SeoulKV4Index:
             "postings",
             "kv8",
         }
-        if not required <= set(buffers) or set(buffers) - required - {"posting_bounds"}:
+        if not required <= set(buffers) or set(buffers) - required - {
+            "posting_bounds", "routing"
+        }:
             raise ValueError("incomplete native static buffers")
+        if "routing" in buffers:
+            if len(buffers["routing"]) != len(spec.cells):
+                raise ValueError("one frozen routing descriptor is required per KV head")
+            for descriptor, cell in zip(buffers["routing"], spec.cells):
+                offsets = descriptor["coarse_offsets"]
+                if (
+                    descriptor.get("codec") != "frozen-hierarchical-v1"
+                    or tuple(descriptor["fine_centroids"].shape) != (cell.ncentroids, 256)
+                    or descriptor["coarse_centroids"].shape[-1] != 256
+                    or math.prod(tuple(descriptor["fine_inverse"].shape)) != cell.ncentroids
+                    or len(offsets) != int(descriptor["coarse_centroids"].shape[0]) + 1
+                    or offsets[0] != 0 or offsets[-1] != cell.ncentroids
+                    or any(b - a == 1 or b < a for a, b in zip(offsets, offsets[1:]))
+                ):
+                    raise ValueError("invalid device frozen routing descriptor")
         obj = cls.__new__(cls)
         obj._spec = spec
         obj._zones = AttentionZones.from_fixture(

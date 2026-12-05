@@ -1,5 +1,7 @@
 """Device hierarchical spherical k-means with bounded bucket workspaces."""
 
+from itertools import accumulate
+
 from . import leaf_batches
 
 from .planner import plan_buckets
@@ -26,9 +28,11 @@ def build_cell(
     n = int(x.shape[-2])
     k0 = min(max(2, coarse_clusters), nc, n)
     if coarse_labels is None:
-        _, coarse_labels = kmeans.spherical(
+        coarse_centroids, coarse_labels = kmeans.spherical(
             tt, device, x, k0, iterations=coarse_iters, seed=seed
         )
+    else:
+        coarse_centroids = None
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
     plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)
     previous = ((0, 0),) + plan.ends[:-1]
@@ -72,6 +76,8 @@ def build_cell(
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
     return dict(
         centroids=centroids,
+        coarse_centroids=coarse_centroids,
+        coarse_offsets=(0, *accumulate(nleaf for _, nleaf in sizes)),
         memberships=memberships,
         stats=dict(
             algorithm="hierarchical-tt",

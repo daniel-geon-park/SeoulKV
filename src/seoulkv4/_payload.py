@@ -122,6 +122,19 @@ def upload(tt, device, payload):
         buffers["posting_bounds"] = [
             tensor(v, tt.uint32, dram=True) for v in payload["posting_bounds"]
         ]
+    if "routing" in payload:
+        buffers["routing"] = [
+            dict(
+                codec=row["codec"],
+                coarse_centroids=tensor(row["coarse_centroids"], tt.bfloat16, dram=True),
+                fine_centroids=tensor(row["fine_centroids"], tt.bfloat16, dram=True),
+                coarse_offsets=row["coarse_offsets"],
+                fine_inverse=tensor(
+                    row["fine_inverse"].to(torch.int32), tt.uint32, dram=True
+                ),
+            )
+            for row in payload["routing"]
+        ]
     return buffers
 
 
