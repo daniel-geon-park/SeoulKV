@@ -21,6 +21,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     bounds = []
     specs = []
     stats = []
+    routing = []
     clear_build_accumulators(tt, device, encoded["normalized"])
     maps = centroids.build_maps(tt, device)
     for head in range(4):
@@ -32,6 +33,17 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         at = perf_counter()
         logger.info("head %s: centroid packing", head)
         co, fi, inverse, _ = centroids.build(tt, device, clustered["centroids"], maps)
+        if clustered["coarse_centroids"] is None:
+            raise RuntimeError("device build omitted frozen coarse centroids")
+        routing.append(
+            dict(
+                codec="frozen-hierarchical-v1",
+                coarse_centroids=clustered["coarse_centroids"],
+                fine_centroids=clustered["centroids"],
+                coarse_offsets=clustered["coarse_offsets"],
+                fine_inverse=inverse,
+            )
+        )
         logger.info("head %s: spill-2 posting packing", head)
         packed, bound, st = postings.build(
             tt,
@@ -63,6 +75,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         residual2=encoded["residual2"],
         residual4=encoded["residual4"],
         kv8=encoded["kv8"],
+        routing=routing,
     )
     tt.synchronize_device(device)
     times["total"] = perf_counter() - start
