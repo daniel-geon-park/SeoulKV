@@ -31,13 +31,14 @@ def build_stage1_cell(
     if not torch.isfinite(x).all():
         raise ValueError("retrieval keys must be finite")
     x = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-9)
-    centroids, vals, off, _, _, stats = _refined_hierarchical_ivf(
+    centroids, vals, off, _, _, stats, routing = _refined_hierarchical_ivf(
         x,
         nc,
         2,
         seed,
         coarse_clusters=min(coarse_clusters, max(2, nc // 2)),
         local_iters=iters,
+        return_routing=True,
     )
     cell, _ = encode_group_scale_cell(
         dict(
@@ -53,6 +54,10 @@ def build_stage1_cell(
             seed=seed,
             key_hash=fingerprint(k.cpu().bfloat16()),
             builder=stats,
+            routing_coarse_centroids=routing["coarse_centroids"].float().cpu(),
+            routing_fine_centroids=routing["fine_centroids"].float().cpu(),
+            routing_coarse_offsets=routing["coarse_offsets"].int().cpu(),
+            routing_codec="frozen-hierarchical-v1",
         )
     )
     validate_static_cell(cell)
