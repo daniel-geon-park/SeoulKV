@@ -144,8 +144,8 @@ const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto out = reinterpret_cast<uint32_t*>(base);
 // A packed physical field index is a bit permutation of the source
 // [row, coordinate] index. Fine uses the same word order for one row.
-constexpr uint8_t upper_bits[] = {4,5,6,1,7,8,9,10,11,0,12,2,3};
-constexpr uint8_t lower_bits[] = {4,5,6,1,7,0,2,3};
+constexpr uint8_t upper_bits[] = {1,4,5,6,7,8,9,10,11,0,12,2,3};
+constexpr uint8_t lower_bits[] = {1,4,5,6,7,0,2,3};
 auto permute = [](uint32_t i, const uint8_t* bits, uint32_t length) {
     uint32_t source = 0;
     for (uint32_t bit = 0; bit < length; ++bit)

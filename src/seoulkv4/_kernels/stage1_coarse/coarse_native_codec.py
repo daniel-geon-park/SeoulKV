@@ -48,7 +48,7 @@ def layout():
             for page_half in range(2):
                 page = 2 * pair + page_half
                 for v in range(8):
-                    fields[pair * 4 + row, :, 8 * page_half + v] = source[
+                    fields[pair * 4 + row, :, 2 * v + page_half] = source[
                         face_row * 8 + v, :, 2 * page + half
                     ]
 

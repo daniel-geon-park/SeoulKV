@@ -61,11 +61,11 @@ multiples of 16 between 16 and 512, bounded by the centroid count. The default
 is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;
 a small or concentrated cache can need a larger probe budget.
 
-`dump(path)` saves a complete NPZ without original K/V. Torch artifacts retain
-the version-5 format; device-built artifacts use version 6 for native packed
-buffers and specifications. For device indexes, export explicitly synchronizes
-and reads the static buffers back. `load()` accepts both versions without
-clustering or re-encoding. Older Stage-I-only files require explicit conversion
+`dump(path)` saves a complete NPZ without the original K/V. Torch-built indexes
+use version 7. Device-built indexes use version 6 and record the centroid packing
+layout alongside the native buffers. Exporting a device index synchronizes and
+reads back its static buffers. `load()` also accepts older complete indexes and
+reorders their two-bit centroid data once, without reclustering. Older Stage-I-only files require explicit conversion
 with `SeoulKV4Index.from_legacy(path, k, v)`.
 
 A CPU-resident index uploads static buffers once on first use, or explicitly with

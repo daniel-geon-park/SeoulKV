@@ -121,7 +121,7 @@ class SeoulKV4Index:
   count. Each execution checks that the key pool fits Stage 1.5 capacity and
   contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
   does not supply enough candidates; budgets are never silently reduced.
-- `dump(path)` saves a complete NPZ (Torch version 5, native version 6): context, head order, zones,
+- `dump(path)` saves a complete NPZ (Torch version 7, native version 6): context, head order, zones,
   centroid/posting summaries, key planes, scale tiles and quantized FP8 K/V.
   Payload arrays carry SHA-256 checksums. Queries, execution workspace and
   device addresses are excluded. Native export explicitly reads device buffers
@@ -129,7 +129,10 @@ class SeoulKV4Index:
   absent in TT-built files; payload checksums are still mandatory. FP8 uses the pinned TT-Metal E4M3 codec:
   saturation at 448, input-subnormal flush to signed zero and nearest-even
   rounding. The stored FP8 bytes are not re-quantized from original K/V at run.
-- `load(path)` accepts versions 5 and 6 and restores a complete artifact without clustering or original K/V.
+- `load(path)` accepts versions 5–7 and restores a complete artifact without clustering or original K/V.
+  The current layout interleaves two Coarse pages in each word and orders the Fine
+  residual plane to match. The Coarse plane still takes 64 bytes per centroid.
+  Older complete files are repacked once on load after checksum verification.
   Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
   convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
   and builds the missing payloads without rerunning clustering.

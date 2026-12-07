@@ -379,25 +379,20 @@ inline void clear_score() {
     for(uint32_t i=0;i<32;++i)
         sfpi::dst_reg[i].mode<sfpi::DataLayout::F32>()=sfpi::vFloat(0.0f);
 }
-inline sfpi::vUInt expand_native_eight(sfpi::vUInt x) {
-    x = x & 0xffffu;
-    x = (x | sfpi::shft(x, 8)) & 0x00ff00ffu;
-    x = (x | sfpi::shft(x, 4)) & 0x0f0f0f0fu;
-    x = (x | sfpi::shft(x, 2)) & 0x33333333u;
-    return sfpi::shft(x, 1);
-}
-template <uint32_t PAGE, uint32_t OUTPUT>
-inline void expand_native_page() {
+template <uint32_t PAIR, uint32_t OUTPUT0, uint32_t OUTPUT1>
+inline void expand_native_pair() {
+    const sfpi::vUInt mask = 0x66666666u;
     #pragma GCC unroll 4
     for (uint32_t row = 0; row < 4; ++row) {
-        sfpi::vUInt packed = sfpi::dst_reg[(PAGE / 2) * 4 + row]
+        sfpi::vUInt packed = sfpi::dst_reg[PAIR * 4 + row]
             .mode<sfpi::DataLayout::U32>();
-        sfpi::vUInt word = expand_native_eight(
-            sfpi::shft(packed, -int(16 * (PAGE % 2))));
-        sfpi::dst_reg[OUTPUT * 32 + row]
-            .mode<sfpi::DataLayout::U32>() = word;
+        sfpi::vUInt lo = sfpi::shft(packed, 1) & mask;
+        sfpi::vUInt hi = sfpi::shft(packed, -1) & mask;
+        sfpi::dst_reg[OUTPUT0 * 32 + row].mode<sfpi::DataLayout::U32>() = lo;
+        sfpi::dst_reg[OUTPUT1 * 32 + row].mode<sfpi::DataLayout::U32>() = hi;
     }
 }
+
 inline void coarse_scale_interval(
     uint32_t scale_address, uint32_t norm_address, uint32_t qnorm_address) {
     const auto scale_words = reinterpret_cast<const uint32_t*>(scale_address);
@@ -464,23 +459,13 @@ inline void expand_eight() {
     tile_regs_acquire();
     copy_tile(SKV4_CB_PACKED_UPPER, 0, 0);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (0, 1), 0, VectorMode::None));
+        expand_native_pair, (0, 1, 2), 0, VectorMode::None));
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (1, 2), 0, VectorMode::None));
+        expand_native_pair, (1, 3, 4), 0, VectorMode::None));
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (2, 3), 0, VectorMode::None));
+        expand_native_pair, (2, 5, 6), 0, VectorMode::None));
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (3, 4), 0, VectorMode::None));
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (4, 5), 0, VectorMode::None));
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (5, 6), 0, VectorMode::None));
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (6, 7), 0, VectorMode::None));
-    // Last page reads input vectors12..15 and overwrites only0..3. All
-    // earlier input consumers have finished; eight outputs fit Dst0..7.
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_page, (7, 0), 0, VectorMode::None));
+        expand_native_pair, (3, 7, 0), 0, VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
     #pragma GCC unroll 1

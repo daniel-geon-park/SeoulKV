@@ -9,13 +9,18 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
-from seoulkv4._codecs.complete import _flatten, _restore
+from seoulkv4._codecs.complete import (
+    CENTROID_LAYOUT as LAYOUT,
+    LEGACY_CENTROID_LAYOUT,
+    _flatten,
+    _restore,
+    interleave_legacy_centroids,
+)
 from seoulkv4._spec import CellSpec, IndexSpec
 from seoulkv4._native import posting_bounds, posting_entries
 
 VERSION = 6
 RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
-LAYOUT = "blackhole-native-group32-v1"
 
 
 def validate(spec, payload):
@@ -199,10 +204,10 @@ def load(path):
     try:
         with np.load(path, allow_pickle=False) as archive:
             meta = json.loads(str(archive["metadata"]))
-            if (meta.get("version"), meta.get("layout"), meta.get("record_codec")) != (
-                VERSION,
-                LAYOUT,
-                RECORD_CODEC,
+            if (
+                meta.get("version") != VERSION
+                or meta.get("record_codec") != RECORD_CODEC
+                or meta.get("layout") not in (LAYOUT, LEGACY_CENTROID_LAYOUT)
             ):
                 raise ValueError("unsupported native index format")
             raw = meta["spec"]
@@ -214,6 +219,8 @@ def load(path):
             )
             payload = _restore(meta["payload"], archive)
         validate(spec, payload)
+        if meta["layout"] == LEGACY_CENTROID_LAYOUT:
+            interleave_legacy_centroids(payload)
         return spec, payload
     except (KeyError, TypeError, IndexError, RuntimeError) as exc:
         raise ValueError("malformed native index archive") from exc

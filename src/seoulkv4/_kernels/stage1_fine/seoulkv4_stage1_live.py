@@ -231,7 +231,7 @@ def metadata(state):
         summary_precomputed=True,
         summary_codec="group-scale-32-v1",
         coarse="live int2-prepacked unsigned-native-BFP4 dot, FP32 recenter/intervals and runtime compact survivor tags",
-        coarse_upper_layout="native-swar-32-v1 (64B/centroid, one shared T1 tensor)",
+        coarse_upper_layout="interleaved page pairs (64B/centroid, one shared T1 tensor)",
         fine="runtime-dynamic merged 2->4-bit Fine, block-cached shared upper words",
         selection=(
             "Coarse K512 lower-bound thresholds -> upper-bound survivor masks; "

@@ -9,9 +9,29 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
+from seoulkv4._codecs.index import COMPLETE_VERSION as VERSION
 from seoulkv4._codecs.index import _archive_arrays, load_index
 
-VERSION = 5
+CENTROID_LAYOUT = "blackhole-native-group32-interleaved-v2"
+LEGACY_CENTROID_LAYOUT = "blackhole-native-group32-v1"
+
+
+def interleave_legacy_centroids(payload):
+    """Migrate verified host bytes, preserving each word's 16 two-bit fields."""
+    fields = np.arange(256, dtype=np.uint16)
+    spread = (fields | fields << 4) & 0x0F0F
+    spread = (spread | spread << 2) & 0x3333
+    for stage, plane in (("coarse", "upper"), ("fine", "lower")):
+        for cell in payload[stage]:
+            data = cell[plane]
+            if data.dtype != torch.uint8 or data.ndim != 2 or data.shape[1] % 4:
+                raise ValueError(f"invalid legacy {stage} centroid plane")
+            words = data.numpy().reshape(-1, 4)
+            # Old word = eight codes from A followed by eight from B.
+            # Each new nibble holds A in bits 0:1 and B in bits 2:3.
+            pairs = spread[words[:, :2]] | (spread[words[:, 2:]] << 2)
+            packed = pairs.astype("<u2", copy=False).view(np.uint8).reshape(data.shape)
+            cell[plane] = torch.from_numpy(packed)
 
 
 class LegacyIndexError(ValueError):
@@ -50,6 +70,7 @@ def dump(path, cells, metadata, payload):
     meta = json.loads(str(arrays["metadata"]))
     meta["payload"] = _flatten(payload, arrays)
     meta["record_codec"] = "fp8-e4m3fn-ftz-saturate-v1"
+    meta["layout"] = CENTROID_LAYOUT
     arrays["metadata"] = np.array(json.dumps(meta))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,10 +95,13 @@ def load(path):
                 "Stage-I-only archive: use SeoulKV4Index.from_legacy(path, k, v)"
             )
         if (
-            meta.get("version") != VERSION
+            (meta.get("version"), meta.get("layout"))
+            not in ((5, None), (VERSION, CENTROID_LAYOUT))
             or meta.get("record_codec") != "fp8-e4m3fn-ftz-saturate-v1"
         ):
             raise ValueError("unsupported complete index format")
         payload = _restore(meta["payload"], archive)
+        if meta["version"] == 5:
+            interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
     return cells, meta, payload
