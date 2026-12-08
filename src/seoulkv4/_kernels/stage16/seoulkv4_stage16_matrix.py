@@ -37,18 +37,20 @@ inline void s16_expand_four_planes() {
                 .mode<sfpi::DataLayout::U32>();
             sfpi::vUInt packed_upper=sfpi::dst_reg[face_row*16+8+v]
                 .mode<sfpi::DataLayout::U32>();
-            // Keep the packed vector live across all four output tiles.
+            // Combine retained upper and fetched middle planes into two nibble streams.
+            const sfpi::vUInt fields = 0x33333333u;
+            const sfpi::vUInt even = sfpi::shft(packed_upper & fields, 2) | (packed & fields);
+            const sfpi::vUInt odd = (packed_upper & ~fields) | (sfpi::shft(packed, -2) & fields);
             #pragma GCC unroll 4
             for(uint32_t plane=0;plane<4;++plane) {
             #pragma GCC unroll 2
             for(uint32_t half=0;half<2;++half) {
-                sfpi::vUInt code=sfpi::shft(packed,-int(4*(FIRST+plane)+2*half)) & 3u;
-                sfpi::vUInt upper=sfpi::shft(packed_upper,-int(4*(FIRST+plane)+2*half)) & 3u;
-                sfpi::vUInt full=sfpi::shft(upper,2)+code;
-                sfpi::vInt centered=sfpi::vInt(full+full)-15;
-                sfpi::vFloat val=sfpi::convert<sfpi::vFloat>(
-                    sfpi::convert<sfpi::vSMag>(centered),
-                    sfpi::RoundMode::Nearest);
+                // 0x42000000 encodes 32. Each of the four nibble bits
+                // contributes to a mantissa with unit 2: (32 + 2*c) - 47.
+                const sfpi::vUInt word = half ? odd : even;
+                const sfpi::vUInt mantissa =
+                    sfpi::shft(word, 19 - int(4 * (FIRST + plane))) & 0x00780000u;
+                sfpi::vFloat val = sfpi::as<sfpi::vFloat>(mantissa | 0x42000000u) - 47.0f;
                 sfpi::dst_reg[(plane+1)*32+face_row*16+half*8+v]
                     .mode<sfpi::DataLayout::F32>()=val;
             }

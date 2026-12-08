@@ -78,31 +78,32 @@ __attribute__((noinline,noclone)) void union_expand(uint32_t plane) {
                 sfpi::vUInt mid=sfpi::dst_reg[32+fr*16+v].mode<sfpi::DataLayout::U32>();
                 hi=sfpi::shft(hi,shift);
                 mid=sfpi::shft(mid,shift);
+                // Each stream holds eight full nibbles for one output face.
+                // Depositing a nibble in mantissa bits 22:19 gives 32 + 2*c.
+                const sfpi::vUInt fields = 0x33333333u;
+                const sfpi::vUInt even = sfpi::shft(hi & fields, 2) | (mid & fields);
+                const sfpi::vUInt odd = (hi & ~fields) | (sfpi::shft(mid,-2) & fields);
                 #pragma GCC unroll 4
                 for(uint32_t pair=0;pair<4;++pair)
                     #pragma GCC unroll 2
                     for(uint32_t fc=0;fc<2;++fc) {
-                        sfpi::vUInt code=sfpi::shft(sfpi::shft(hi,-int(4*pair+2*fc))&3u,2)
-                            +(sfpi::shft(mid,-int(4*pair+2*fc))&3u);
-                        sfpi::vInt level=sfpi::vInt(code+code)-15;
-                        sfpi::dst_reg[64+pair*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>()=
-                            sfpi::convert<sfpi::vFloat>(
-                                sfpi::convert<sfpi::vSMag>(level),
-                                sfpi::RoundMode::Nearest);
+                        const sfpi::vUInt mantissa =
+                            sfpi::shft(fc ? odd : even, 19 - int(4 * pair)) & 0x00780000u;
+                        sfpi::dst_reg[64+pair*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
+                            sfpi::as<sfpi::vFloat>(mantissa | 0x42000000u) - 47.0f;
                     }
             } else {
                 #pragma GCC unroll 2
                 for(uint32_t fc=0;fc<2;++fc) {
                     sfpi::vUInt low=sfpi::dst_reg[fr*16+fc*8+v].mode<sfpi::DataLayout::U32>();
+                    // The final residual already contains complete nibbles.
                     low=sfpi::shft(low,shift);
                     #pragma GCC unroll 4
                     for(uint32_t pair=0;pair<4;++pair) {
-                        sfpi::vUInt code=sfpi::shft(low,-int(4*pair))&15u;
-                        sfpi::vInt level=sfpi::vInt(code+code)-15;
-                        sfpi::dst_reg[64+pair*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>()=
-                            sfpi::convert<sfpi::vFloat>(
-                                sfpi::convert<sfpi::vSMag>(level),
-                                sfpi::RoundMode::Nearest);
+                        const sfpi::vUInt mantissa =
+                            sfpi::shft(low, 19 - int(4 * pair)) & 0x00780000u;
+                        sfpi::dst_reg[64+pair*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
+                            sfpi::as<sfpi::vFloat>(mantissa | 0x42000000u) - 47.0f;
                     }
                 }
             }
