@@ -12,6 +12,26 @@ from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage15.abi import stage15_defines, ingest_defines
 
 
+# Both data-movement RISCs compact disjoint halves of the same sorted list.
+COPY_PREFIX_RUNS = r"""
+inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
+                             uint32_t begin, uint32_t end,
+                             uint32_t keys, uint32_t output) {
+    constexpr uint32_t bytes_per_key = 64;
+    for (uint32_t next = begin; next < end;) {
+        const uint32_t start = next++;
+        const uint32_t first_key = selected[start];
+        while (next < end && selected[next] == first_key + (next - start)) {
+            ++next;
+        }
+        noc_async_read(get_noc_addr(keys + first_key * bytes_per_key),
+                       output + start * bytes_per_key, (next - start) * bytes_per_key);
+    }
+    noc_async_read_barrier();
+}
+"""
+
+
 def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
@@ -24,7 +44,9 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True):
 #include "tools/profiler/kernel_profiler.hpp"
 #endif
 #include "api/dataflow/dataflow_api.h"
-constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
+"""
+            + COPY_PREFIX_RUNS
+            + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
 constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K=2048,SW=W*G;
@@ -797,13 +819,7 @@ void kernel_main() {
     auto token_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ip);
     // Original gather tiles and IDs, not an exported/re-read compact cache.
     const uint32_t compact_split=count/2;
-    for(uint32_t j=compact_split;j<count;++j) {
-        const uint32_t p=selected[j];
-        auto src=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kp+(p/32)*2048+(p%32)*64);
-        auto dst=reinterpret_cast<tt_l1_ptr uint32_t*>(out+j*64);
-        #pragma GCC unroll 16
-        for(uint32_t word=0;word<16;++word) dst[word]=src[word];
-    }
+    copy_prefix_runs(selected, compact_split, count, kp, out);
     noc_semaphore_wait_min(compact_sync,2);
     noc_semaphore_set(compact_sync,0);
 #if SKV4_PROFILE
@@ -1220,7 +1236,9 @@ def writer(*, profile, debug=True):
 #include "tools/profiler/kernel_profiler.hpp"
 #endif
 #include "api/dataflow/dataflow_api.h"
-constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
+"""
+            + COPY_PREFIX_RUNS
+            + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
 constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K=2048,SW=W*G;
@@ -1582,14 +1600,7 @@ void kernel_main() {
     auto compact_selected=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_write_ptr(SKV4_CB_UNION_LAYOUT)+POS_OFF);
     const uint32_t compact_keys=get_write_ptr(SKV4_CB_PACKED_PREFIX),compact_out=get_write_ptr(SKV4_CB_UNION_RECORDS);
-    for(uint32_t j=0;j<compact_split;++j) {
-        const uint32_t p=compact_selected[j];
-        auto src=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-            compact_keys+(p/32)*2048+(p%32)*64);
-        auto dst=reinterpret_cast<tt_l1_ptr uint32_t*>(compact_out+j*64);
-        #pragma GCC unroll 16
-        for(uint32_t word=0;word<16;++word) dst[word]=src[word];
-    }
+    copy_prefix_runs(compact_selected, 0, compact_split, compact_keys, compact_out);
     __sync_synchronize();
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_COMPACT_HELP_E", 0);
