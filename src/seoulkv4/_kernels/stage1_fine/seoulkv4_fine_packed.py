@@ -14,7 +14,7 @@ import os
 import torch
 
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
-from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
+from seoulkv4._kernels.common.core_ranges import core_ranges
 
 
 def sources(
@@ -449,7 +449,7 @@ def build(
         raise ValueError(
             "packed Fine worker scratch exceeds conservative750k budget; use more workers"
         )
-    cores = _ranges(tt, points)
+    cores = core_ranges(tt, points)
 
     kernel_groups = {}
 
@@ -471,7 +471,7 @@ def build(
             tt.KernelDescriptor(
                 kernel_source=group["source"],
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=_ranges(tt, group["points"]),
+                core_ranges=core_ranges(tt, group["points"]),
                 compile_time_args=group["ct"],
                 runtime_args=group["rt"],
                 config=group["config"],

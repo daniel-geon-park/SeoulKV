@@ -16,7 +16,7 @@ import os
 
 import torch
 
-from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
+from seoulkv4._kernels.common.core_ranges import core_ranges
 
 
 def topology(n, shards):
@@ -715,7 +715,7 @@ def prepare(
     )
     if total_bytes > 1000000:
         raise ValueError(f"native Fine worker CB budget exceeded: {total_bytes} bytes")
-    cores = _ranges(tt, points)
+    cores = core_ranges(tt, points)
     cbs = [
         tt.CBDescriptor(
             total_size=page * count,
