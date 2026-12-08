@@ -22,6 +22,7 @@ class FineCB(IntEnum):
     UPPER_JOB = 10
     UPPER_DONE = 11
     SCORE_TILES = 16
+    HEAD_ROWS = 18
     LOCAL_SCORE_TILES = 19
     FRONTIER_VALUES = 20
     FRONTIER_INDICES = 21
@@ -60,7 +61,7 @@ FINE_WRITER_TAIL = layout(
 WORKER_TAIL = layout("worker", "workers")
 
 
-def fine_abi(role, *, select=True, dynamic=False, dual_risc=False):
+def fine_abi(role, *, select=True, dynamic=False, dual_risc=False, direct_rows=False):
     if role == "reader":
         rt = FINE_READER_BASE
         if select:
@@ -82,22 +83,31 @@ def fine_abi(role, *, select=True, dynamic=False, dual_risc=False):
             return layout("output", "first"), CompileABI(
                 layout("n", "score"), ("output",)
             )
-        rt = layout("scores", "tags", "output", "heads").then(FINE_WRITER_TAIL)
+        outputs = ("tags", "output", "heads")
+        if not direct_rows:
+            outputs = ("scores", *outputs)
+        rt = layout(*outputs).then(FINE_WRITER_TAIL)
         if dynamic:
             rt = rt.then(WORKER_TAIL)
         if dual_risc:
             rt = rt.then(layout("upper"))
         ct = CompileABI(
             layout("n", "score", "total", "live", "p", "out", "max_local"),
-            ("scores", "tags", "output", "heads") + (("upper",) if dual_risc else ()),
+            outputs + (("upper",) if dual_risc else ()),
         )
     else:
         raise ValueError(role)
     return rt, ct
 
 
-def fine_defines(role, *, select, dynamic, dual_risc):
-    rt, ct = fine_abi(role, select=select, dynamic=dynamic, dual_risc=dual_risc)
+def fine_defines(role, *, select, dynamic, dual_risc, direct_rows=False):
+    rt, ct = fine_abi(
+        role,
+        select=select,
+        dynamic=dynamic,
+        dual_risc=dual_risc,
+        direct_rows=direct_rows,
+    )
     result = rt.cpp_defines("SKV4_ARG_RT") + ct.cpp_defines("SKV4_ARG_CT")
     if role == "writer" and select:
         result += (

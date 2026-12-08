@@ -28,6 +28,7 @@ def sources(
     wait_profile=None,
     fetch_profile=False,
     cleanup_profile=None,
+    direct_rows=False,
 ):
     """Generate all roles from their explicit input and selection contract."""
     from seoulkv4._kernels.codegen import fine
@@ -58,6 +59,7 @@ def sources(
         dynamic=dynamic,
         dual_risc=dual_risc,
         profile=mode,
+        direct_rows=direct_rows,
     )
     return tuple(emit(**options) for emit in (fine.reader, fine.compute, fine.writer))
 
@@ -318,8 +320,14 @@ def build(
     external_query=None,
     static_buffers=None,
     scratch_in_dram=False,
+    capture_scores=True,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
+    direct_rows = not capture_scores
+    if direct_rows and not (
+        select and score and dynamic_external and shared_upper is not None
+    ):
+        raise ValueError("direct head rows require live dual-reader Fine selection")
     native = static_buffers is not None and dynamic_external
     if native:
         if (
@@ -413,12 +421,16 @@ def build(
         value = torch.zeros(1, 1, 32, 256, dtype=torch.bfloat16)
         value[0, 0, :4] = cell["q"][:, query_order]
         query = upload(value, tt.bfloat16, tiled=True)
-    output = tt.allocate_tensor_on_device(
-        tt.Shape((n // 32, 1 if score else 8, 32, 32)),
-        tt.bfloat16,
-        tt.TILE_LAYOUT,
-        device,
-        tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
+    output = (
+        None
+        if direct_rows
+        else tt.allocate_tensor_on_device(
+            tt.Shape((n // 32, 1 if score else 8, 32, 32)),
+            tt.bfloat16,
+            tt.TILE_LAYOUT,
+            device,
+            tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
+        )
     )
     points = (
         ([(i, 0) for i in range(4)] if select else [(0, 0)])
@@ -482,11 +494,14 @@ def build(
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 2048, 8),
         (CB.DECODED_KEYS, tt.bfloat16, 2048, 8),
-        (CB.SELECTED_TAGS, tt.uint32, max_local * 4, 1),
+        (CB.SELECTED_TAGS, tt.uint32, 128, max_local // 32)
+        if direct_rows
+        else (CB.SELECTED_TAGS, tt.uint32, max_local * 4, 1),
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
         (CB.SCALES, tt.uint8, max_local * 68, 1),
-        (CB.SCORE_TILES, tt.bfloat16, 2048, 2),
     ]
+    if not direct_rows:
+        cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
     if shared_upper is not None:
@@ -501,7 +516,16 @@ def build(
             total_size=page * count,
             core_ranges=cores,
             format_descriptors=[
-                tt.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=page)
+                tt.CBFormatDescriptor(
+                    buffer_index=i,
+                    data_format=dtype,
+                    page_size=page,
+                    **(
+                        {"tile": tt.TileDescriptor(height=2, width=16)}
+                        if i == CB.SELECTED_TAGS and direct_rows
+                        else {}
+                    ),
+                )
             ],
         )
         for i, dtype, page, count in cb_specs
@@ -522,7 +546,8 @@ def build(
             points,
             shards,
             external_tags=external_tags,
-            extra_worker_bytes=128 if dual_reader else 0,
+            worker_cb_bytes=sum(page * count for _, _, page, count in cb_specs),
+            direct_rows=direct_rows,
         )
         cbs.extend(selection["cbs"])
         semaphores = selection["semaphores"]
@@ -536,13 +561,18 @@ def build(
         external_tags=external_tags is not None,
         dynamic=dynamic_external,
         dual_risc=dual_reader,
+        direct_rows=direct_rows,
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
 
     reader_rt, reader_ct = fine_abi("reader", select=select, dynamic=dynamic_external)
     compute_rt, compute_ct = fine_abi("compute", select=select)
     writer_rt, writer_ct = fine_abi(
-        "writer", select=select, dynamic=dynamic_external, dual_risc=dual_reader
+        "writer",
+        select=select,
+        dynamic=dynamic_external,
+        dual_risc=dual_reader,
+        direct_rows=direct_rows,
     )
     reader_tensors = dict(upper=upper, lower=lower, tables=tables, ids=ids, query=query)
     writer_tensors = (
@@ -550,6 +580,8 @@ def build(
         if select
         else dict(output=output)
     )
+    if direct_rows:
+        del writer_tensors["scores"]
     if dual_reader:
         writer_tensors["upper"] = upper
     for index, (point, first, local_n, live) in enumerate(shards):
@@ -624,7 +656,9 @@ def build(
     descriptor = tt.ProgramDescriptor(
         kernels=descriptors(), cbs=cbs, semaphores=semaphores
     )
-    io = [upper, lower, tables, ids, query, output]
+    io = [upper, lower, tables, ids, query]
+    if output is not None:
+        io.append(output)
     if selection is not None:
         io.extend(selection["io"][1:])
 
@@ -669,6 +703,7 @@ def build_all(
     external_queries=None,
     static_buffers=None,
     scratch_in_dram=False,
+    capture_scores=True,
 ):
     """Single-program, disjoint-cell scorer/decoder correctness checkpoint."""
     if len(cells) != len(groups):
@@ -699,6 +734,7 @@ def build_all(
             ),
             static_buffers=None if static_buffers is None else static_buffers[index],
             scratch_in_dram=scratch_in_dram,
+            capture_scores=capture_scores,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

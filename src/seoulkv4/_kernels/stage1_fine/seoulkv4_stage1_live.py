@@ -146,6 +146,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         dynamic_external=True,
         shared_upper=upper_tensors,
         external_queries=prepared_query["fine"],
+        capture_scores=False,
         static_buffers=static_buffers["fine"],
         scratch_in_dram=getattr(args, "append_enabled", False),
     )

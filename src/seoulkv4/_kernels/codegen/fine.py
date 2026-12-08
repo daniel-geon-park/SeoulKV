@@ -10,7 +10,7 @@ from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage1_fine.abi import fine_defines
 
 
-def reader(*, select, shared_upper, external_tags, dynamic, dual_risc, profile):
+def reader(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -34,7 +34,8 @@ def reader(*, select, shared_upper, external_tags, dynamic, dual_risc, profile):
     if profile == "cleanup" and (not select):
         raise ValueError("cleanup clocks require the selector")
     return (
-        cpp_defines(CB)
+        f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + cpp_defines(CB)
         + semaphore_defines(SEM)
         + fine_defines("reader", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
@@ -204,6 +205,9 @@ void kernel_main() {
 #endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
+#if SKV4_CODEGEN_DIRECT_ROWS
+    if (CHUNKS) cb_reserve_back(SKV4_CB_SELECTED_TAGS, CHUNKS);
+#endif
     uint32_t copied_ids = 0;
 #if SKV4_CODEGEN_DYNAMIC
     const uint32_t ID_BYTES = CHUNKS * 32 * 4;
@@ -591,6 +595,9 @@ void kernel_main() {
     cb_push_back(SKV4_CB_LIVE_CONTROL, 1);
 #endif
 #endif
+#endif
+#if SKV4_CODEGEN_DIRECT_ROWS
+    if (CHUNKS) cb_push_back(SKV4_CB_SELECTED_TAGS, CHUNKS);
 #endif
     cb_push_back(SKV4_CB_SCALES, 1);
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -1019,7 +1026,7 @@ void kernel_main() {
     )
 
 
-def compute(*, select, shared_upper, external_tags, dynamic, dual_risc, profile):
+def compute(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -1043,7 +1050,8 @@ def compute(*, select, shared_upper, external_tags, dynamic, dual_risc, profile)
     if profile == "cleanup" and (not select):
         raise ValueError("cleanup clocks require the selector")
     return (
-        cpp_defines(CB)
+        f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + cpp_defines(CB)
         + semaphore_defines(SEM)
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
@@ -1191,6 +1199,35 @@ inline void fine_post_scale(uint32_t address) {
         }
     }
 }
+#if SKV4_CODEGEN_DIRECT_ROWS
+// The UInt32 tag tile holds two rows of 16 in one face. Transposing
+// replicated subvectors broadcasts each half to all four query heads.
+inline void fine_mask_scores(uint32_t active) {
+    #pragma GCC unroll 1
+    for (uint32_t face = 0; face < 2; ++face) {
+        #pragma GCC unroll 2
+        for (uint32_t parity = 0; parity < 2; ++parity) {
+            const uint32_t offs = face * 8 + parity;
+            sfpi::vUInt a = sfpi::dst_reg[32 + parity].mode<sfpi::DataLayout::U32>();
+            sfpi::vUInt b = a, c = a, d = a;
+            sfpi::subvec_transp(a, b, c, d);
+            sfpi::vUInt nibble = sfpi::shft(face ? b : a, -28);
+            sfpi::vFloat score = sfpi::dst_reg[offs];
+            sfpi::vInt shift = -sfpi::shft(sfpi::as<sfpi::vInt>(sfpi::vConstTileId), -4);
+            sfpi::vUInt keep = sfpi::shft(nibble, shift) & 1u;
+            v_if (keep == 0) {
+                score = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0xff800000u));
+            } v_endif;
+            if (active < 32) {
+                v_if ((sfpi::vConstTileId & 15) + int32_t(face * 16 + parity) >= int32_t(active)) {
+                    score = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0xff800000u));
+                } v_endif;
+            }
+            sfpi::dst_reg[offs] = score;
+        }
+    }
+}
+#endif
 }
 #endif
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -1210,6 +1247,22 @@ inline __attribute__((always_inline)) void fw_drain() {
 }
 #endif
 #endif
+#endif
+#if SKV4_CODEGEN_DIRECT_ROWS
+#include "api/compute/pack_untilize.h"
+inline void init_head_row_pack(uint32_t row_elements) {
+    pack_untilize_dest_init<1, 1>(SKV4_CB_HEAD_ROWS);
+    PACK({
+        // One block row per call. The four PACK rows advance by
+        // N BF16 values in this worker's four-head BF16 send buffer.
+        const uint32_t stride = row_elements / 8;  // units of 16 bytes
+        TT_SETDMAREG(0, LOWER_HALFWORD(stride), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TT_SETDMAREG(0, UPPER_HALFWORD(stride), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR_OFFSET, 0, SCRATCH_SEC2_val_ADDR32);
+        TTI_NOP;
+    });
+}
 #endif
 inline void expand_eight() {
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -1350,6 +1403,11 @@ void kernel_main() {
     auto dynamic = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         dynamic_base);
     const uint32_t local_chunks = dynamic[0];
+#if SKV4_CODEGEN_DIRECT_ROWS
+    const uint32_t local_live = dynamic[7];
+    if (local_chunks) cb_wait_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+    cb_reserve_back(SKV4_CB_HEAD_ROWS, 1);
+#endif
     const uint32_t cohort_chunks = dynamic[1];
     const uint32_t cohort_tail = dynamic[2];
     const uint32_t cohort_base = dynamic[3];
@@ -1400,14 +1458,18 @@ void kernel_main() {
                     // Matrix maps Q -> SrcB, K -> SrcA, unlike tile-copy.
                     reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
+#if !SKV4_CODEGEN_DIRECT_ROWS
                     pack_reconfig_data_format(SKV4_CB_SCORE_TILES);
+#endif
                 }
 #if SKV4_PROFILE_PACKED_CLOCKS
                 uint32_t tp_FP_C_SCORE_ACQUIRE_CLEAR=skv_tick();
 #endif
                 cb_wait_front(SKV4_CB_DECODED_KEYS,8);
                 if constexpr(PHASE==2) {
+#if !SKV4_CODEGEN_DIRECT_ROWS
                     cb_reserve_back(SKV4_CB_SCORE_TILES,1);
+#endif
                     tile_regs_acquire();
                     if(chunk==0) {
                         // A prior unfused TopK-XL leaves the first FPU output
@@ -1427,6 +1489,13 @@ void kernel_main() {
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                         DST_ACCUM_MODE,fine_post_scale,0,VectorMode::None,
                         table_base + chunk * 128));
+#if SKV4_CODEGEN_DIRECT_ROWS
+                    copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODED_KEYS, SKV4_CB_SELECTED_TAGS);
+                    copy_tile(SKV4_CB_SELECTED_TAGS, chunk, 1);
+                    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+                        fine_mask_scores, 0, VectorMode::None, local_live - chunk * 32));
+                    reconfig_data_format_srca(SKV4_CB_SELECTED_TAGS, SKV4_CB_DECODED_KEYS);
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
                     skv_sum_FP_C_MATMUL_ISSUE+=skv_tick()-tp_FP_C_MATMUL_ISSUE;
                     uint32_t tp_FP_C_SCORE_DRAIN=skv_tick();
@@ -1436,8 +1505,16 @@ void kernel_main() {
                     skv_sum_FP_C_SCORE_DRAIN+=skv_tick()-tp_FP_C_SCORE_DRAIN;
                     uint32_t tp_FP_C_SCORE_PACK=skv_tick();
 #endif
+#if SKV4_CODEGEN_DIRECT_ROWS
+                    init_head_row_pack(local_chunks * 32);
+                    pack_untilize_dest<1, 1>(SKV4_CB_HEAD_ROWS, 1, chunk, 0);
+                    pack_untilize_uninit(SKV4_CB_HEAD_ROWS);
+                    pack_init(SKV4_CB_DECODED_KEYS);
+                    tile_regs_release();
+#else
                     pack_tile(0,SKV4_CB_SCORE_TILES);
                     tile_regs_release(); cb_push_back(SKV4_CB_SCORE_TILES,1);
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
                     skv_sum_FP_C_SCORE_PACK+=skv_tick()-tp_FP_C_SCORE_PACK;
 #endif
@@ -1446,6 +1523,10 @@ void kernel_main() {
             }
         }
     }
+#if SKV4_CODEGEN_DIRECT_ROWS
+    if (local_chunks) cb_pop_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+    cb_push_back(SKV4_CB_HEAD_ROWS, 1);
+#endif
     cb_pop_front(SKV4_CB_QUERY,8); cb_pop_front(SKV4_CB_SCALES,1);
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKVA_FP_C_STARTUP",skv_sum_FP_C_STARTUP);
@@ -1502,6 +1583,9 @@ void kernel_main() {
     { DeviceZoneScopedN("FINE_NATIVE_LOCAL");
 #endif
     pack_reconfig_data_format(SKV4_CB_FRONTIER_VALUES);
+#if SKV4_CODEGEN_DIRECT_ROWS
+    pack_init(SKV4_CB_FRONTIER_VALUES);
+#endif
     tile_regs_acquire();
     topk_xl_separate_indices_row_major_init_static<0, 0>();
     fine_sort_chunk(0, chunks == 1 ? tail : 512, false);
@@ -1556,7 +1640,7 @@ void kernel_main() {
     )
 
 
-def writer(*, select, shared_upper, external_tags, dynamic, dual_risc, profile):
+def writer(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -1580,9 +1664,10 @@ def writer(*, select, shared_upper, external_tags, dynamic, dual_risc, profile):
     if profile == "cleanup" and (not select):
         raise ValueError("cleanup clocks require the selector")
     return (
-        cpp_defines(CB)
+        f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + cpp_defines(CB)
         + semaphore_defines(SEM)
-        + fine_defines("writer", select=select, dynamic=dynamic, dual_risc=dual_risc)
+        + fine_defines("writer", select=select, dynamic=dynamic, dual_risc=dual_risc, direct_rows=direct_rows)
         + profile_defines(
             profile=profile,
             select=select,
@@ -1671,8 +1756,12 @@ void kernel_main() {
 #else
     constexpr uint32_t MAX_LOCAL = get_compile_time_arg_val(SKV4_ARG_CT_MAX_LOCAL);
 #endif
+#if SKV4_CODEGEN_DIRECT_ROWS
+    constexpr auto ta = TensorAccessorArgs<SKV4_ARG_CT_ACCESSORS>();
+#else
     constexpr auto sa = TensorAccessorArgs<SKV4_ARG_CT_ACCESSORS>();
     constexpr auto ta = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
+#endif
     constexpr auto oa = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
     constexpr auto ha = TensorAccessorArgs<oa.next_compile_time_args_offset()>();
 #if SKV4_CODEGEN_SHARED_UPPER
@@ -1689,7 +1778,9 @@ void kernel_main() {
 #endif
 #endif
 #endif
+#if !SKV4_CODEGEN_DIRECT_ROWS
     const auto scores = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_RT_SCORES), 2048);
+#endif
     //4KiB pages spread the lookup across L1 banks. One giant row placed all
     //four cells on bank0 and collided with Stage1.6's static CBs at large pools.
     const auto tags = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_TAGS), 4096);
@@ -1732,8 +1823,12 @@ void kernel_main() {
 #endif
 #endif
     auto masks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+#if SKV4_CODEGEN_DIRECT_ROWS
+    const uint32_t rows_addr = get_read_ptr(SKV4_CB_HEAD_ROWS);
+#else
     const uint32_t rows_addr = scratch + MAX_LOCAL * 4;
     auto row_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_addr);
+#endif
     for (uint32_t copied = 0; copied < N * 4;) {
 #if SKV4_CODEGEN_EXTERNAL_TAGS
         const uint32_t offset = (get_arg_val<uint32_t>(SKV4_ARG_RT_TAG_HEADER) + first * 32) * 4 + copied;
@@ -1794,6 +1889,18 @@ void kernel_main() {
     constexpr uint32_t CB = SCORE ? 16 : 1, TILES = SCORE ? 1 : 8;
     const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(SKV4_ARG_RT_OUTPUT), 2048);
 #endif
+#if SKV4_CODEGEN_DIRECT_ROWS
+#if SKV4_PROFILE_PACKED_CLOCKS
+    const uint32_t service_start = skv_tick();
+#endif
+    // Upper-plane jobs must progress until the last score reaches PACK.
+    while (!cb_pages_available_at_front(SKV4_CB_HEAD_ROWS, 1)) {
+        if (cb_pages_available_at_front(SKV4_CB_UPPER_JOB, 1)) service_upper();
+    }
+#if SKV4_PROFILE_PACKED_CLOCKS
+    skv_sum_FN_SERVICE_WAIT += skv_tick() - service_start;
+#endif
+#else
     for (uint32_t chunk = 0; chunk < N / 32; ++chunk) {
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_CODEGEN_SELECT
@@ -1877,6 +1984,9 @@ void kernel_main() {
 #if SKV4_CODEGEN_SELECT
         cb_pop_front(SKV4_CB_SCORE_TILES, 1);
     }
+#endif
+#endif
+#if SKV4_CODEGEN_SELECT
     for (uint32_t h = 0; h < 4; ++h) {
         const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS + h * 2);
         const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS_Y + h * 2);
@@ -1898,6 +2008,9 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+#if SKV4_CODEGEN_DIRECT_ROWS
+    cb_pop_front(SKV4_CB_HEAD_ROWS, 1);
+#endif
     for (uint32_t h = 0; h < 4; ++h) {
         noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS + h * 2),
             get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS_Y + h * 2), get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 1);

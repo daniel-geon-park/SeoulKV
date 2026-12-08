@@ -642,7 +642,8 @@ def prepare(
     shards,
     *,
     external_tags=None,
-    extra_worker_bytes=0,
+    worker_cb_bytes,
+    direct_rows=False,
 ):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
@@ -700,19 +701,17 @@ def prepare(
         (
             CB.SELECTOR_SCRATCH,
             tt.uint8,
-            math.ceil(max(max_local * 12, 2048, p * 4) / 64) * 64,
+            math.ceil(max(max_local * (4 if direct_rows else 12), 2048, p * 4) / 64)
+            * 64,
             1,
         ),
         (CB.PEER_FRONTIERS, tt.uint8, 2048, 3),
         (CB.MERGE_VALUES, tt.uint32, 4096, 1),
         (CB.UNION_SCRATCH, tt.uint8, math.ceil(union_bytes / 64) * 64, 1),
     ]
-    total_bytes = (
-        max_local * 72
-        + 45056
-        + extra_worker_bytes
-        + sum(page * count for _, _, page, count in specs)
-    )
+    if direct_rows:
+        specs.append((CB.HEAD_ROWS, tt.bfloat16, max_local * 8, 1))
+    total_bytes = worker_cb_bytes + sum(page * count for _, _, page, count in specs)
     if total_bytes > 1000000:
         raise ValueError(f"native Fine worker CB budget exceeded: {total_bytes} bytes")
     cores = core_ranges(tt, points)
@@ -721,7 +720,16 @@ def prepare(
             total_size=page * count,
             core_ranges=cores,
             format_descriptors=[
-                tt.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=page)
+                tt.CBFormatDescriptor(
+                    buffer_index=i,
+                    data_format=dtype,
+                    page_size=page,
+                    **(
+                        {"tile": tt.TileDescriptor(height=4, width=32)}
+                        if i == CB.HEAD_ROWS
+                        else {}
+                    ),
+                )
             ],
         )
         for i, dtype, page, count in specs
