@@ -4,6 +4,7 @@ The lower-level builders supply tensor lifetimes/runtime accessors, not
 dispatched split programs. No rendered C++ is inspected or transformed.
 """
 
+from seoulkv4.config import STAGE16_PER_SHARD
 from seoulkv4._kernels.codegen import refinement_fusion as codegen
 from seoulkv4._kernels.stage16.fusion_abi import (
     FRONTIER_PACKET_BYTES,
@@ -51,7 +52,7 @@ def combine(tt, a, b, *, n16, context):
         cb(CB.STAGE2_FRONTIER, tt.uint32, 4096, 2),
         cb(CB.STAGE16_FRONTIER, tt.float32, 4096, 2),
         cb(CB.LIVE_CONTROL, tt.bfloat16, 16, 2),
-        cb(CB.STAGE16_MERGE, tt.uint32, 4096, 4),
+        cb(CB.STAGE16_MERGE, tt.uint32, STAGE16_PER_SHARD * 4, 4),
         cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, 8),
         cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, 8),
         cb(CB.PACKED_CANDIDATES, tt.uint32, 4096, 6),

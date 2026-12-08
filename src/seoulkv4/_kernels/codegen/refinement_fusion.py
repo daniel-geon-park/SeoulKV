@@ -399,9 +399,9 @@ void kernel_main() {
     auto ranked=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_STAGE16_FRONTIER));
     auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     uint32_t i0=0,i1=0;
-    for(uint32_t rank=0;rank<512;++rank) {
+    for(uint32_t rank=0;rank<SKV4_FUSED_LOCAL_M;++rank) {
         uint32_t word=0xff80ffffu;
-        if(rank<SKV4_FUSED_LOCAL_M && rank<live) {
+        if(rank<live) {
             const uint32_t w0=i0<1024?ranked[(i0>>6)+((i0&63u)<<4)]:0xff800000u;
             const uint32_t w1=halves==2&&i1<live-1024?
                 ranked[1024+(i1>>6)+((i1&63u)<<4)]:0xff800000u;
@@ -410,13 +410,12 @@ void kernel_main() {
             if(take) ++i1; else ++i0;
             word=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
         }
-        const uint32_t at=shard?511-rank:rank;
-        packet[((at&31u)<<4)|(at>>5)]=word;
+        packet[rank]=word;
     }
     cb_pop_front(SKV4_CB_STAGE16_FRONTIER,halves);
     __sync_synchronize();
     const uint32_t merge=get_write_ptr(SKV4_CB_STAGE16_MERGE);
-    noc_async_write(scratch,get_noc_addr(hx[part],hy[part],merge+shard*4096),2048);
+    noc_async_write(scratch,get_noc_addr(hx[part],hy[part],merge+shard*SKV4_FUSED_LOCAL_M*4),SKV4_FUSED_LOCAL_M*4);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(hx[part],hy[part],sem(SKV4_SEM_STAGE16_FRONTIERS_READY)),1);
     noc_async_atomic_barrier();
@@ -425,8 +424,7 @@ void kernel_main() {
         auto pages=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(merge);
         const auto fetch=[&](uint32_t s,uint32_t rank)->uint32_t {
             if(rank>=SKV4_FUSED_LOCAL_M) return 0xff80ffffu;
-            const uint32_t at=s?511-rank:rank;
-            return pages[s*1024+((at&31u)<<4)+(at>>5)];
+            return pages[s*SKV4_FUSED_LOCAL_M+rank];
         };
         uint32_t i0=0,i1=0,i2=0,i3=0;
         uint32_t w0=fetch(0,0),w1=fetch(1,0),w2=fetch(2,0),w3=fetch(3,0);
