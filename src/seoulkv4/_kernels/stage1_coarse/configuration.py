@@ -1,6 +1,16 @@
 """Multicast identical cell configuration without moving per-core CB storage."""
 
 from seoulkv4._kernels.common.core_ranges import core_ranges
+from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
+
+
+def format_descriptor(tt, index, dtype, page):
+    geometry = {}
+    if index in (CB.LOWER_INTERVALS, CB.UPPER_INTERVALS):
+        geometry["tile"] = tt.TileDescriptor(height=4, width=32)
+    return tt.CBFormatDescriptor(
+        buffer_index=index, data_format=dtype, page_size=page, **geometry
+    )
 
 
 def consolidate(tt, states, groups):
@@ -27,11 +37,7 @@ def consolidate(tt, states, groups):
                 tt.CBDescriptor(
                     total_size=page * count,
                     core_ranges=core_ranges(tt, points),
-                    format_descriptors=[
-                        tt.CBFormatDescriptor(
-                            buffer_index=index, data_format=dtype, page_size=page
-                        )
-                    ],
+                    format_descriptors=[format_descriptor(tt, index, dtype, page)],
                 )
             )
     merged_sems = {}

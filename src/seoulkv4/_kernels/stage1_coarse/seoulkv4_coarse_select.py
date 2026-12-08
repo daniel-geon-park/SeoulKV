@@ -9,6 +9,7 @@ from __future__ import annotations
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
+from seoulkv4._kernels.stage1_coarse.configuration import format_descriptor
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 
 import math
@@ -578,11 +579,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         tt.CBDescriptor(
             total_size=page * count,
             core_ranges=cores,
-            format_descriptors=[
-                tt.CBFormatDescriptor(
-                    buffer_index=index, data_format=dtype, page_size=page
-                )
-            ],
+            format_descriptors=[format_descriptor(tt, index, dtype, page)],
         )
         for index, dtype, page, count in specs
     ]

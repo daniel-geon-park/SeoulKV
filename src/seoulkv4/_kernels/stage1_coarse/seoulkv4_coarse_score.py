@@ -217,7 +217,7 @@ def build_cell(
         query = _upload(tt, device, value, tt.bfloat16, tiled=True)
 
     # The interval tensor belongs only to the isolated scoring checkpoint.
-    # Production selection consumes CB16/17 in the selector writer and must not
+    # Production selection packs into retained L1 rows and must not
     # allocate or retain an unused GDDR score tensor.
     output = None
     if not select:
@@ -241,9 +241,14 @@ def build_cell(
         (CB.DECODED_KEYS, tt.bfloat4_b, 576, 8 * OPERAND_BATCH),
         (CB.PACKED_UPPER, tt.uint32, 2048, 2),
         (CB.METADATA, tt.uint8, max_chunks * 128 + 64, 1),
-        (CB.LOWER_SCORE_TILES, tt.bfloat16, 2048, 2),
-        (CB.UPPER_SCORE_TILES, tt.bfloat16, 2048, 2),
     ]
+    if not select:
+        cb_specs.extend(
+            [
+                (CB.LOWER_SCORE_TILES, tt.bfloat16, 2048, 2),
+                (CB.UPPER_SCORE_TILES, tt.bfloat16, 2048, 2),
+            ]
+        )
     cbs = [
         tt.CBDescriptor(
             total_size=page * count,

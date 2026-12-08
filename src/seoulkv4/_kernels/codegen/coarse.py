@@ -202,11 +202,12 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(SKV4_CB_SELECTOR_SCRATCH);
     auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     auto upper_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        get_write_ptr(SKV4_CB_UPPER_INTERVALS));
+        get_read_ptr(SKV4_CB_UPPER_INTERVALS));
+    const uint32_t row_words = N / 2;
     const auto upper0 = upper_pairs;
-    const auto upper1 = upper_pairs + N / 2;
-    const auto upper2 = upper_pairs + N;
-    const auto upper3 = upper_pairs + 3 * N / 2;
+    const auto upper1 = upper_pairs + row_words;
+    const auto upper2 = upper_pairs + 2 * row_words;
+    const auto upper3 = upper_pairs + 3 * row_words;
     const uint16_t t0 = coarse_ordered_bf16(threshold[0]);
     const uint16_t t1 = coarse_ordered_bf16(threshold[8]);
     const uint16_t t2 = coarse_ordered_bf16(threshold[16]);
@@ -220,10 +221,10 @@ void kernel_main() {
     uint32_t pos = split;
     for (; pos + 1 < limit; pos += 2) {
         const uint32_t pair = pos >> 1;
-        const uint32_t v0 = upper0[pair];
-        const uint32_t v1 = upper1[pair];
-        const uint32_t v2 = upper2[pair];
-        const uint32_t v3 = upper3[pair];
+        const uint32_t v0 = coarse_ordered_bf16_pair(upper0[pair]);
+        const uint32_t v1 = coarse_ordered_bf16_pair(upper1[pair]);
+        const uint32_t v2 = coarse_ordered_bf16_pair(upper2[pair]);
+        const uint32_t v3 = coarse_ordered_bf16_pair(upper3[pair]);
         const uint32_t mask0 =
             (static_cast<uint32_t>((v0 & 0xffffu) >= t0) << 0) |
             (static_cast<uint32_t>((v1 & 0xffffu) >= t1) << 1) |
@@ -240,10 +241,10 @@ void kernel_main() {
     if (pos < limit) {
         const uint32_t pair = pos >> 1;
         const uint32_t mask =
-            (static_cast<uint32_t>((upper0[pair] & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((upper1[pair] & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((upper2[pair] & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((upper3[pair] & 0xffffu) >= t3) << 3);
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper0[pair]) & 0xffffu) >= t0) << 0) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper1[pair]) & 0xffffu) >= t1) << 1) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper2[pair]) & 0xffffu) >= t2) << 2) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper3[pair]) & 0xffffu) >= t3) << 3);
         if (mask) out[rear_base + count++] = (first + pos) | (mask << 28);
     }
     out[2] = count;
@@ -294,6 +295,7 @@ def compute(*, select, debug_heads, profile):
 #include "api/compute/compute_kernel_hw_startup.h"
 #if SKV4_CODEGEN_SELECT
 #include "api/compute/experimental/topk_xl.h"
+#include "api/compute/pack_untilize.h"
 #else
 #include "api/compute/reg_api.h"
 #endif
@@ -454,6 +456,26 @@ inline void coarse_scale_interval(
 }
 }
 #endif
+#if SKV4_CODEGEN_SELECT
+// Blackhole v0.77 untilize reads its row stride from SCRATCH_SEC2.
+// Only one tile row is emitted per call, so the chunk offset is independent
+// of pitch. Match the BF16 row stride to this worker without specializing
+// and redistributing a different kernel binary for each shard length.
+inline void init_interval_pack(uint32_t row_elements) {
+    pack_untilize_dest_init<1, 1>(SKV4_CB_LOWER_INTERVALS);
+    PACK({
+        // One block row per call. The four PACK rows advance by
+        // N BF16 values in this worker's local interval plane.
+        const uint32_t stride = row_elements / 8;  // units of 16 bytes
+        TT_SETDMAREG(0, LOWER_HALFWORD(stride), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TT_SETDMAREG(0, UPPER_HALFWORD(stride), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR_OFFSET, 0, SCRATCH_SEC2_val_ADDR32);
+        TTI_NOP;
+    });
+}
+#endif
+
 inline void expand_eight() {
     cb_reserve_back(SKV4_CB_DECODED_KEYS, 8);
     tile_regs_acquire();
@@ -486,6 +508,8 @@ void kernel_main() {
 #endif
 #if SKV4_CODEGEN_SELECT
     const uint32_t N = get_arg_val<uint32_t>(SKV4_ARG_RT_N);
+    cb_reserve_back(SKV4_CB_LOWER_INTERVALS, 1);
+    cb_reserve_back(SKV4_CB_UPPER_INTERVALS, 1);
 #else
     constexpr uint32_t N = get_compile_time_arg_val(SKV4_ARG_CT_N);
 #endif
@@ -537,8 +561,12 @@ void kernel_main() {
                     // Matrix maps Q -> SrcB, K -> SrcA, unlike tile-copy.
                     reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
+#if SKV4_CODEGEN_SELECT
+                    init_interval_pack(N);
+#else
                     pack_reconfig_data_format(SKV4_CB_LOWER_SCORE_TILES);
                     pack_init(SKV4_CB_LOWER_SCORE_TILES);
+#endif
                 }
                 for(uint32_t local=0;local<count;++local) {
                     const uint32_t chunk=first+local;
@@ -554,8 +582,10 @@ void kernel_main() {
                         skv_sum_CO_C_OPERAND_WAIT+=skv_tick()-tp_CO_C_OPERAND_WAIT;
 #endif
 #endif
+#if !SKV4_CODEGEN_SELECT
                         cb_reserve_back(SKV4_CB_LOWER_SCORE_TILES,1);
                         cb_reserve_back(SKV4_CB_UPPER_SCORE_TILES,1);
+#endif
                         tile_regs_acquire();
                         if(chunk==0) {
                             // TopK-XL's first FPU output needs explicit clearing.
@@ -587,9 +617,15 @@ void kernel_main() {
 #endif
 #endif
                         tile_regs_commit(); tile_regs_wait();
+#if SKV4_CODEGEN_SELECT
+                        pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk, 0);
+                        pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk, 1);
+                        tile_regs_release();
+#else
                         pack_tile(0,SKV4_CB_LOWER_SCORE_TILES);
                         pack_tile(1,SKV4_CB_UPPER_SCORE_TILES);
                         tile_regs_release(); cb_push_back(SKV4_CB_LOWER_SCORE_TILES,1); cb_push_back(SKV4_CB_UPPER_SCORE_TILES,1);
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_PACK+=skv_tick()-tp_CO_C_PACK;
@@ -598,6 +634,9 @@ void kernel_main() {
                     }
                     cb_pop_front(SKV4_CB_DECODED_KEYS,8);
                 }
+#if SKV4_CODEGEN_SELECT
+                pack_untilize_uninit(SKV4_CB_LOWER_INTERVALS);
+#endif
             }
         }
     }
@@ -608,6 +647,8 @@ void kernel_main() {
 #endif
     cb_pop_front(SKV4_CB_QUERY,8); cb_pop_front(SKV4_CB_METADATA,1);
 #if SKV4_CODEGEN_SELECT
+    cb_push_back(SKV4_CB_LOWER_INTERVALS, 1);
+    cb_push_back(SKV4_CB_UPPER_INTERVALS, 1);
 #if !SKV4_CODEGEN_DEBUG_HEADS
 #if SKV4_PROFILE
     uint32_t tp_CO_C_LOCAL_TOPK=skv_tick();
@@ -620,6 +661,8 @@ void kernel_main() {
     const uint32_t cohort = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT);
     const uint32_t cohorts = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORTS);
     pack_reconfig_data_format(SKV4_CB_FRONTIER_VALUES);
+    // Restore full-tile face geometry before publishing any TopK frontier.
+    pack_init(SKV4_CB_FRONTIER_VALUES);
     tile_regs_acquire();
 #if SKV4_CODEGEN_DEBUG_HEADS
 #if SKV4_PROFILE
@@ -795,57 +838,44 @@ void kernel_main() {
     const uint32_t parent_x = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_X);
     const uint32_t parent_y = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_Y);
     const uint32_t parent_level = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_LEVEL);
-    const uint32_t lower_addr = get_write_ptr(SKV4_CB_LOWER_INTERVALS);
-    const uint32_t upper_addr = get_write_ptr(SKV4_CB_UPPER_INTERVALS);
-    auto upper = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(upper_addr);
-    auto lower_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lower_addr);
-    auto upper_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(upper_addr);
-    // Preserve lower BF16 rows for TopK. Preorder upper pairs during the
-    // overlapped streaming copy, outside the exposed threshold-mask tail.
 #if SKV4_PROFILE
     uint32_t tp_CO_W_INTERVAL_COPY=skv_tick();
 #endif
-    for (uint32_t chunk = 0; chunk < N / 32; ++chunk) {
+    cb_wait_front(SKV4_CB_LOWER_INTERVALS, 1);
+    cb_wait_front(SKV4_CB_UPPER_INTERVALS, 1);
+    const uint32_t lower_addr = get_read_ptr(SKV4_CB_LOWER_INTERVALS);
+    const auto upper_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_read_ptr(SKV4_CB_UPPER_INTERVALS));
+    // This historical INTERVAL_COPY clock now covers readiness and tail padding.
+    // Upper-mask readers already exclude padding. The lower threshold tree
+    // consumes whole chunks, so neutralize only this shard's padded suffix.
+    const uint32_t first_pos = first_chunk * 32;
+    if (first_pos + N > LIVE) {
+        auto lower = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(lower_addr);
+        const uint32_t live = first_pos < LIVE ? LIVE - first_pos : 0;
+        for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t pos = live; pos < N; ++pos) {
+                lower[h * N + pos] = 0xff80;
+            }
+        }
+    }
 #else
     constexpr uint32_t CHUNKS = get_compile_time_arg_val(SKV4_ARG_CT_CHUNKS);
     constexpr auto oa = TensorAccessorArgs<SKV4_ARG_CT_ACCESSORS>();
     const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(SKV4_ARG_RT_OUTPUT), 2048);
     const uint32_t first_chunk = get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST_CHUNK);
     for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-#endif
         cb_wait_front(SKV4_CB_LOWER_SCORE_TILES, 1);
         cb_wait_front(SKV4_CB_UPPER_SCORE_TILES, 1);
-#if SKV4_CODEGEN_SELECT
-        auto lo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_LOWER_SCORE_TILES));
-        auto hi = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_UPPER_SCORE_TILES));
-        for (uint32_t h = 0; h < 4; ++h)
-            for (uint32_t j = 0; j < 32; j += 2) {
-                const uint32_t pos = chunk * 32 + j;
-                const uint32_t lane = h * 16 + (j & 15u) + (j / 16) * 256;
-                const uint32_t dst = (h * N + pos) >> 1;
-                const uint32_t global = first_chunk * 32 + pos;
-                uint32_t lo_pair = lo[lane >> 1];
-                uint32_t hi_pair = hi[lane >> 1];
-                if (global >= LIVE) {
-                    lo_pair = 0xff80ff80u;
-                    hi_pair = 0xff80ff80u;
-                } else if (global + 1 >= LIVE) {
-                    lo_pair = (lo_pair & 0x0000ffffu) | 0xff800000u;
-                    hi_pair = (hi_pair & 0x0000ffffu) | 0xff800000u;
-                }
-                lower_pairs[dst] = lo_pair;
-                upper_pairs[dst] = coarse_ordered_bf16_pair(hi_pair);
-            }
-#else
         noc_async_write(get_read_ptr(SKV4_CB_LOWER_SCORE_TILES),
                         get_noc_addr((first_chunk + chunk) * 2, output), 2048);
         noc_async_write(get_read_ptr(SKV4_CB_UPPER_SCORE_TILES),
                         get_noc_addr((first_chunk + chunk) * 2 + 1, output), 2048);
         noc_async_write_barrier();
-#endif
         cb_pop_front(SKV4_CB_LOWER_SCORE_TILES, 1);
         cb_pop_front(SKV4_CB_UPPER_SCORE_TILES, 1);
     }
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_end_CO_W_INTERVAL_COPY=skv_tick(); skv_valid_CO_W_INTERVAL_COPY=true;
@@ -977,10 +1007,11 @@ void kernel_main() {
     // four-head eligibility mask in their high nibble. BRISC owns the lower
     // half; NCRISC concurrently owns the upper half in READER_MASK_TAIL.
     auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    const uint32_t row_words = N / 2;
     const auto upper0 = upper_pairs;
-    const auto upper1 = upper_pairs + N / 2;
-    const auto upper2 = upper_pairs + N;
-    const auto upper3 = upper_pairs + 3 * N / 2;
+    const auto upper1 = upper_pairs + row_words;
+    const auto upper2 = upper_pairs + 2 * row_words;
+    const auto upper3 = upper_pairs + 3 * row_words;
     const uint16_t t0 = ordered_bf16(threshold[0]);
     const uint16_t t1 = ordered_bf16(threshold[8]);
     const uint16_t t2 = ordered_bf16(threshold[16]);
@@ -993,10 +1024,10 @@ void kernel_main() {
     uint32_t pos = 0;
     for (; pos + 1 < split; pos += 2) {
         const uint32_t pair = pos >> 1;
-        const uint32_t v0 = upper0[pair];
-        const uint32_t v1 = upper1[pair];
-        const uint32_t v2 = upper2[pair];
-        const uint32_t v3 = upper3[pair];
+        const uint32_t v0 = coarse_ordered_bf16_pair(upper0[pair]);
+        const uint32_t v1 = coarse_ordered_bf16_pair(upper1[pair]);
+        const uint32_t v2 = coarse_ordered_bf16_pair(upper2[pair]);
+        const uint32_t v3 = coarse_ordered_bf16_pair(upper3[pair]);
         const uint32_t mask0 =
             (static_cast<uint32_t>((v0 & 0xffffu) >= t0) << 0) |
             (static_cast<uint32_t>((v1 & 0xffffu) >= t1) << 1) |
@@ -1013,10 +1044,10 @@ void kernel_main() {
     if (pos < split) {
         const uint32_t pair = pos >> 1;
         const uint32_t mask =
-            (static_cast<uint32_t>((upper0[pair] & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((upper1[pair] & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((upper2[pair] & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((upper3[pair] & 0xffffu) >= t3) << 3);
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper0[pair]) & 0xffffu) >= t0) << 0) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper1[pair]) & 0xffffu) >= t1) << 1) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper2[pair]) & 0xffffu) >= t2) << 2) |
+            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper3[pair]) & 0xffffu) >= t3) << 3);
         if (mask) out[16 + count++] = (first + pos) | (mask << 28);
     }
     const uint32_t front_count = count;
@@ -1024,6 +1055,8 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_MASK_REAR_READY)), 1);
     __sync_synchronize();
     const uint32_t rear_count = out[2];
+    cb_pop_front(SKV4_CB_UPPER_INTERVALS, 1);
+    cb_pop_front(SKV4_CB_LOWER_INTERVALS, 1);
     count = front_count + rear_count;
 #if SKV4_PROFILE
     skv_end_CO_W_MASK=skv_tick(); skv_valid_CO_W_MASK=true;
