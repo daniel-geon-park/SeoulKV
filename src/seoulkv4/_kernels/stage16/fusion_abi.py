@@ -26,7 +26,6 @@ class AttentionSemaphore(IntEnum):
 class FusionCB(IntEnum):
     FRONTIER_INPUT = 0
     DECODED_KEYS = 1
-    STAGE16_SCORE_STAGING = 2
     TOPK_SECOND_INPUT = 4
     COPY_WITNESS = 5
     UNION_META = 14
@@ -40,7 +39,7 @@ class FusionCB(IntEnum):
     PACKED_CANDIDATES = 25
     PACKED_MIDDLE = 26
     SOURCE_IDS = 27
-    SCORE_TILES = 28
+    HEAD_SCORE_ROWS = 28
     STAGE2_EXCHANGE = 29
     SELECTOR_INPUT = 30
     WRITER_SCRATCH = 31
