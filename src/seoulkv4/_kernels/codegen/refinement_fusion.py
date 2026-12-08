@@ -511,14 +511,17 @@ void kernel_main() {
     if(part==0) {
         await(SKV4_SEM_STAGE2_FRONTIERS_READY,4);
         auto p=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
-        uint32_t cursors[4]={};
+        uint32_t cursor[4] = {};
+        uint32_t values[4] = {p[0], p[200], p[400], p[600]};
         auto final=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+4096);
-        for(uint32_t j=0;j<128;++j) final[j]=0xffffffffu;
+        for(uint32_t j=100;j<128;++j) final[j]=0xffffffffu;
         for(uint32_t rank=0;rank<100;++rank) {
-            uint32_t winner=0;
-            for(uint32_t s=1;s<4;++s)
-                if(p[s*200+2*cursors[s]]>p[winner*200+2*cursors[winner]]) winner=s;
-            final[rank]=p[winner*200+2*cursors[winner]+1]; ++cursors[winner];
+            const uint32_t a = values[1] > values[0] ? 1 : 0;
+            const uint32_t b = values[3] > values[2] ? 3 : 2;
+            const uint32_t winner = values[b] > values[a] ? b : a;
+            const uint32_t pos = winner * 200 + 2 * cursor[winner]++;
+            final[rank] = p[pos+1];
+            if (rank + 1 < 100) values[winner] = p[pos + 2];
         }
         __sync_synchronize();
         noc_async_write(scratch+4096,get_noc_addr(slot*4+shard,handoff),512);
