@@ -28,10 +28,39 @@ lab[0]=error;
 noc_async_write(base,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),errors),64);noc_async_write_barrier();
 """
 
+# Disjoint 128-centroid slabs keep the original worker order inside each list.
+PREFIX_WORKERS = r"""
+constexpr uint32_t width = 128, stride = width * sizeof(uint32_t);
+const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
+const uint32_t nw = get_compile_time_arg_val(BUILD_CT_WORKERS);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto starts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+const uint32_t totals_addr = base + nw * stride;
+auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(totals_addr);
+for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+     slab < get_arg_val<uint32_t>(BUILD_RT_LAST); ++slab) {
+    const uint32_t first = slab * width;
+    const uint32_t size = nc - first < width ? nc - first : width;
+    for (uint32_t w = 0; w < nw; ++w)
+        noc_async_read(get_noc_addr(w, partials) + first*4, base + w*stride, size*4);
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < size; ++j) counts[j] = 0;
+    for (uint32_t w = 0; w < nw; ++w) {
+        for (uint32_t j = 0; j < size; ++j) {
+            const uint32_t value = starts[w*width+j];
+            starts[w*width+j] = counts[j];
+            counts[j] += value;
+        }
+        noc_async_write(base + w*stride, get_noc_addr(w, cursors) + first*4, size*4);
+    }
+    noc_async_write(totals_addr, get_noc_addr(0, totals) + first*4, size*4);
+    noc_async_write_barrier();
+}
+"""
+
 PLAN = r"""
 const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),nw=get_compile_time_arg_val(BUILD_CT_WORKERS);
 const uint32_t n=get_compile_time_arg_val(BUILD_CT_N),base=get_write_ptr(BUILD_SCRATCH);
-auto slab=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto count=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+65536);
 auto off=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+65536+nc*4);
 const uint32_t hp=base+65536+2*nc*4+64;
@@ -43,32 +72,26 @@ uint32_t total=0,error=0,max_count=0,max_block=0,sum_block=0;
 for(uint32_t c=0;c<nc+16;++c)off[c]=0;
 for(uint32_t c=0;c<512;++c)heap[c]=0;
 for(uint32_t w=0;w<nw;++w) {noc_async_read(get_noc_addr(w,errors),temp,64);noc_async_read_barrier();error|=packet[0];}
-for(uint32_t first=0;first<nc;first+=128) {
-    uint32_t width=nc-first<128?nc-first:128;
-    for(uint32_t w=0;w<nw;++w)noc_async_read(get_noc_addr(w,partials)+first*4,base+w*512,width*4);
-    noc_async_read_barrier();
-    for(uint32_t j=0;j<width;++j) {
-        uint32_t c=first+j,run=0;
-        off[c]=total;
-        for(uint32_t w=0;w<nw;++w){uint32_t v=slab[w*128+j];slab[w*128+j]=total+run;run+=v;}
-        count[c]=run;total+=run;
-        uint32_t bytes=((run*8+63)/64)*64+run*64;
-        if(run>max_count)max_count=run;
-        if(bytes>max_block)max_block=bytes;
-        sum_block+=bytes;
-        if(run>heap[0]) {
-            heap[0]=run;uint32_t at=0;
-            while(at*2+1<512){uint32_t child=at*2+1;if(child+1<512 && heap[child+1]<heap[child])++child;
-                if(heap[at]<=heap[child]) {break;}
-                uint32_t v=heap[at];heap[at]=heap[child];heap[child]=v;at=child;}
-        }
+noc_async_read(get_noc_addr(0,totals),base+65536,nc*4);
+noc_async_read_barrier();
+for(uint32_t c=0;c<nc;++c) {
+    const uint32_t run=count[c];
+    off[c]=total;
+    total+=run;
+    uint32_t bytes=((run*8+63)/64)*64+run*64;
+    if(run>max_count)max_count=run;
+    if(bytes>max_block)max_block=bytes;
+    sum_block+=bytes;
+    if(run>heap[0]) {
+        heap[0]=run;uint32_t at=0;
+        while(at*2+1<512){uint32_t child=at*2+1;if(child+1<512 && heap[child+1]<heap[child])++child;
+            if(heap[at]<=heap[child]) {break;}
+            uint32_t v=heap[at];heap[at]=heap[child];heap[child]=v;at=child;}
     }
-    for(uint32_t w=0;w<nw;++w)noc_async_write(base+w*512,get_noc_addr(w,cursors)+first*4,width*4);
-    noc_async_write_barrier();
 }
 off[nc]=total;
 if(total!=2*n)error|=2;
-for(uint32_t c=0;c<(nc+16)/16;++c)noc_async_write(base+65536+nc*4+c*64,get_noc_addr(c,offsets),64);
+noc_async_write(base+65536+nc*4,get_noc_addr(0,offsets),(nc+16)*4);
 uint32_t page_bytes=max_block>16384?max_block:16384,page=0,at=0;
 for(uint32_t c=0;c<nc;++c) {
     uint32_t num=count[c],bytes=((num*8+63)/64)*64+num*64;
@@ -99,12 +122,16 @@ auto cursor=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+nc*4);
 auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+nc*4+64);
 for(uint32_t d=0;d<16;++d)packet[d]=0;
-noc_async_read(get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),cursors),base,nc*4);noc_async_read_barrier();
+const uint32_t offsets_addr = base + nc*4 + 128;
+const auto cluster_start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(offsets_addr);
+noc_async_read(get_noc_addr(0,offsets), offsets_addr, nc*4);
+noc_async_read(get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),cursors),base,nc*4);
+noc_async_read_barrier();
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
     noc_async_read(get_noc_addr(r,remapped),base+nc*4,64);noc_async_read_barrier();
     for(uint32_t s=0;s<2;++s) {
         packet[0]=r+r0;packet[1]=label[1-s];
-        noc_async_write(base+nc*4+64,get_noc_addr(cursor[label[s]]++,entries),64);noc_async_write_barrier();
+        noc_async_write(base+nc*4+64,get_noc_addr(cluster_start[label[s]] + cursor[label[s]]++,entries),64);noc_async_write_barrier();
     }
 }
 """
@@ -131,7 +158,7 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+192);
 uint32_t last_desc=0xffffffffu,last_off=0xffffffffu;
 for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
     if(c/4!=last_desc){noc_async_read(get_noc_addr(c/4,descriptors),base,64);noc_async_read_barrier();last_desc=c/4;}
-    if(c/16!=last_off){noc_async_read(get_noc_addr(c/16,offsets),base+64,64);noc_async_read_barrier();last_off=c/16;}
+    if(c/16!=last_off){noc_async_read(get_noc_addr(0,offsets)+(c/16)*64,base+64,64);noc_async_read_barrier();last_off=c/16;}
     uint32_t page=desc[(c%4)*4],at=desc[(c%4)*4+1],n=desc[(c%4)*4+2],start=off[c%16];
     for(uint32_t j=0;j<n;j+=8) {
         for(uint32_t d=0;d<16;++d)packet[d]=0;
@@ -172,7 +199,20 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         scratch=786432,
     )
-    offsets = allocate(tt, device, (nc + 16) // 16, 16, tt.uint32)
+    totals = allocate(tt, device, 1, nc, tt.uint32)
+    slabs = (nc + 127) // 128
+    grid = device.compute_with_storage_grid_size()
+    launch(
+        tt,
+        device,
+        PREFIX_WORKERS,
+        dict(partials=partials, cursors=cursors, totals=totals),
+        pages=dict(partials=nc * 4, cursors=nc * 4, totals=nc * 4),
+        scalars=dict(nc=nc, workers=nw),
+        jobs=jobs(device, slabs, workers=grid.x * grid.y),
+        scratch=(nw + 1) * 512,
+    )
+    offsets = allocate(tt, device, 1, nc + 16, tt.uint32)
     descriptors = allocate(tt, device, nc // 4, 16, tt.uint32, l1=True)
     bounds = allocate(tt, device, 33, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
@@ -181,8 +221,7 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
         device,
         PLAN,
         dict(
-            partials=partials,
-            cursors=cursors,
+            totals=totals,
             errors=errors,
             offsets=offsets,
             descriptors=descriptors,
@@ -190,10 +229,9 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
             status=status,
         ),
         pages=dict(
-            partials=nc * 4,
-            cursors=nc * 4,
+            totals=nc * 4,
             errors=64,
-            offsets=64,
+            offsets=(nc + 16) * 4,
             descriptors=64,
             bounds=64,
             status=64,
@@ -211,8 +249,8 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
         tt,
         device,
         SCATTER,
-        dict(remapped=remapped, cursors=cursors, entries=entries),
-        pages=dict(remapped=64, cursors=nc * 4, entries=64),
+        dict(remapped=remapped, cursors=cursors, offsets=offsets, entries=entries),
+        pages=dict(remapped=64, cursors=nc * 4, offsets=(nc + 16) * 4, entries=64),
         scalars=dict(nc=nc, r0=r0),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         scratch=786432,
@@ -238,7 +276,7 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
             prefix=prefix,
             pages=pages,
         ),
-        pages=dict(descriptors=64, offsets=64, entries=64, prefix=64, pages=page_bytes),
+        pages=dict(descriptors=64, offsets=(nc + 16) * 4, entries=64, prefix=64, pages=page_bytes),
         scalars=dict(page_bytes=page_bytes, context=context, head=head),
         jobs=jobs(device, nc),
     )
