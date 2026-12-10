@@ -100,11 +100,12 @@ for(uint32_t g=get_arg_val<uint32_t>(BUILD_RT_FIRST);g<get_arg_val<uint32_t>(BUI
     if(g*32<nc) {
         noc_async_read(get_noc_addr(g*2,permutation),base+50176,64);
         noc_async_read(get_noc_addr(g*2+1,permutation),base+50240,64);noc_async_read_barrier();
+        // Stable range ordering puts the largest recovered FP32 range last.
+        constexpr uint32_t range_offset = 62784;
+        noc_async_read(get_noc_addr(order[31], ranges), base + range_offset, 64);
         for(uint32_t r=0;r<32;++r)noc_async_read(get_noc_addr(order[r],rows),base+33792+r*512,512);
         noc_async_read_barrier();
-        float max=0;
-        for(uint32_t d=0;d<8192;++d){float v=half_float(input[d]&0x7fffu);if(v>max)max=v;}
-        volatile float recovered=max*(16.f/15.f);a=recovered<1e-9f?1e-9f:recovered;
+        a = *reinterpret_cast<volatile tt_l1_ptr float*>(base + range_offset);
         volatile float step=a/8.f;
         for(uint32_t d=0;d<8192;++d) {
             volatile float added=half_float(input[d])+a;volatile float z=added/step;
@@ -213,6 +214,7 @@ def build(tt, device, source, maps):
     )
     tensors = dict(
         rows=rows,
+        ranges=ranges,
         permutation=permutation,
         **maps,
         **coarse,
@@ -229,6 +231,7 @@ def build(tt, device, source, maps):
         tensors,
         pages=dict(
             rows=512,
+            ranges=64,
             permutation=64,
             native_map=32768,
             fine_map=1024,
