@@ -355,7 +355,7 @@ def assign_batch(tt, device, buckets, *, refining=False):
             )
         )
     ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
-    return leaf_scoring.score(tt, device, groups, ranges)
+    return leaf_scoring.score(tt, device, groups, ranges, top_one=refining)
 
 
 GATHER_BUCKETS = (

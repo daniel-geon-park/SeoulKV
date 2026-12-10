@@ -84,6 +84,17 @@ inline void best_pair() {
             const uint32_t i = 16 * face + v;
             sfpi::vUInt a = ordered_score(sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>());
             sfpi::vUInt b = ordered_score(sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>());
+#if LEAF_TOP_ONE
+            sfpi::vUInt ai = 0;
+            v_if (higher(b, a)) { a = b; ai = 16; } v_endif;
+            #pragma GCC unroll 2
+            for (uint32_t j = 0; j < 2; ++j) {
+                sfpi::vUInt x = ordered_score(sfpi::dst_reg[32+i+8*j].mode<sfpi::DataLayout::U32>());
+                v_if (higher(x, a)) { a = x; ai = 32 + 16*j; } v_endif;
+            }
+            sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = score_bits(a);
+            sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
+#else
             sfpi::vUInt ai = 0, bi = 16;
             v_if (higher(b, a)) {
                 sfpi::vUInt tmp = a;
@@ -103,6 +114,7 @@ inline void best_pair() {
             // Embed IDs in finite FP32 mantissas to carry them through the score packer.
             sfpi::dst_reg[32+i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
             sfpi::dst_reg[32+i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | bi;
+#endif
         }
     }
 }
@@ -120,7 +132,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < columns;) {
             const uint32_t ntiles = c*32 + 64 <= leaves ? 2 : 1;
             // Fixed two-page records also handle an unpaired tail at a CB wrap.
-            cb_reserve_back(score, 2);
+            cb_reserve_back(score, LEAF_SCORE_PAGES);
             tile_regs_acquire();
             for (uint32_t t = 0; t < ntiles; ++t) {
                 cb_wait_front(centers, 8);
@@ -133,9 +145,9 @@ void kernel_main() {
             }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t t = 0; t < ntiles; ++t) pack_tile(t, score);
+            for (uint32_t t = 0; t < (LEAF_TOP_ONE ? 1u : ntiles); ++t) pack_tile(t, score);
             tile_regs_release();
-            cb_push_back(score, 2);
+            cb_push_back(score, LEAF_SCORE_PAGES);
             c += ntiles;
         }
         cb_pop_front(keys, 8);
@@ -169,9 +181,9 @@ void kernel_main() {
         }
         for (uint32_t first = 0; first < live;) {
             const uint32_t ntiles = first + 64 <= live ? 2 : 1;
-            cb_wait_front(SKV4_CB_SCORE, 2);
+            cb_wait_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
             auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
-            const uint32_t cols = live-first < 32 ? live-first : 32;
+            const uint32_t cols = (LEAF_TOP_ONE && ntiles == 2) ? 16 : (live-first < 32 ? live-first : 32);
             for (uint32_t r = 0; r < count; ++r) {
                 uint32_t a = best[r], s = second[r], ai = labels[r*16], si = labels[r*16+1];
                 const uint32_t row = (r/16)*512 + (r%16)*16;
@@ -179,15 +191,21 @@ void kernel_main() {
                     const uint32_t offset = row + (c/16)*256 + c%16;
                     const uint32_t bits = tile[offset];
                     const uint32_t value = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+#if LEAF_TOP_ONE
+                    if (value < a) continue;
+                    const uint32_t id = ntiles == 2 ? first + c + (tile[offset+256] & 63u) : first + c;
+                    if (value > a || id < ai) { a = value; ai = id; }
+#else
                     if (value < s) continue;
                     const uint32_t id = ntiles == 2
                         ? first + c%16 + (tile[1024 + offset] & 63u) : first + c;
                     if (value > a || (value == a && id < ai)) { s=a; si=ai; a=value; ai=id; }
                     else if (value > s || (value == s && id < si)) { s=value; si=id; }
+#endif
                 }
                 best[r]=a; second[r]=s; labels[r*16]=ai; labels[r*16+1]=si;
             }
-            cb_pop_front(SKV4_CB_SCORE, 2);
+            cb_pop_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
             first += 32 * ntiles;
         }
         for (uint32_t r = 0; r < count; ++r)
@@ -208,7 +226,7 @@ class ScoreGroup:
     track_changes: bool = False
 
 
-def score(tt, device, groups, ranges):
+def score(tt, device, groups, ranges, *, top_one=False):
     grid = device.compute_with_storage_grid_size()
     args = tt.RuntimeArgs()
     points = []
@@ -233,7 +251,11 @@ def score(tt, device, groups, ranges):
         for tensor in tensors:
             compile_args.extend(tt.TensorAccessorArgs(tensor).get_compile_time_args())
         return tt.KernelDescriptor(
-            kernel_source=HEADER + source,
+            kernel_source=(
+                f"#define LEAF_TOP_ONE {int(top_one)}\n"
+                f"#define LEAF_SCORE_PAGES {1 if top_one else 2}\n"
+                + HEADER + source
+            ),
             source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=cores,
             compile_time_args=compile_args,

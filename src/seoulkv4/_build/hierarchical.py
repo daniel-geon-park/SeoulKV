@@ -27,7 +27,7 @@ def build_cell(
     k0 = min(max(2, coarse_clusters), nc, n)
     if coarse_labels is None:
         _, coarse_labels = kmeans.spherical(
-            tt, device, x, k0, iterations=coarse_iters, seed=seed
+            tt, device, x, k0, iterations=coarse_iters, seed=seed, partition_only=True
         )
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
     plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)

@@ -238,7 +238,7 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
 
 
 def spherical(
-    tt, device, x, nc, *, iterations, seed, initial_ids=None, id_offset=0, epsilon=1e-9
+    tt, device, x, nc, *, iterations, seed, initial_ids=None, id_offset=0, epsilon=1e-9, partition_only=False
 ):
     if initial_ids is None:
         initial_ids = make_ids(tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed)
@@ -253,7 +253,7 @@ def spherical(
     for round_id in range(iterations + 1):
         center_tiles = tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
         group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
-        leaf_scoring.score(tt, device, [group], ranges)
+        leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only or round_id < iterations)
         if round_id < iterations:
             c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)
     return c, labels
