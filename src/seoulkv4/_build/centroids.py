@@ -28,26 +28,48 @@ ROW_QUANT = (
     + r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-auto out=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+512);
-auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+1024);
-for(uint32_t c=16*get_arg_val<uint32_t>(BUILD_RT_FIRST);c<16*get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
-    noc_async_read(get_noc_addr(c,source),base,512);noc_async_read_barrier();
-    float a=1e-9f;uint32_t error=0;
-    for(uint32_t d=0;d<256;++d) {if((row[d]&0x7fff)>=0x7f80) error=1;float v=from_bf16(row[d]&0x7fff);if(v>a)a=v;}
-    volatile float twice=a*2.f;volatile float step=twice/16.f;
+// Transient row: 128 bytes of nibbles, sixteen rounded FP16 levels, then padding.
+auto packed = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base + 512);
+auto levels = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 640);
+auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 704);
+for (uint32_t c = 16 * get_arg_val<uint32_t>(BUILD_RT_FIRST);
+     c < 16 * get_arg_val<uint32_t>(BUILD_RT_LAST); ++c) {
+    noc_async_read(get_noc_addr(c, source), base, 512);
+    noc_async_read_barrier();
+    float a = 1e-9f;
+    uint32_t error = 0;
+    for (uint32_t d = 0; d < 256; ++d) {
+        if ((row[d] & 0x7fff) >= 0x7f80) error = 1;
+        const float v = from_bf16(row[d] & 0x7fff);
+        if (v > a) a = v;
+    }
+    volatile float twice = a * 2.f;
+    volatile float step = twice / 16.f;
+    for (uint32_t j = 0; j < 16; ++j) {
+        volatile float product = (float(j) + 0.5f) * step;
+        levels[j] = half_word(product - a);
+    }
+    uint32_t used = 0;
+    for (uint32_t d = 0; d < 256; d += 2) {
+        uint32_t pair = 0;
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            volatile float shifted = from_bf16(row[d+lane]) + a;
+            const float z = shifted / step;
+            const uint32_t j = z <= 0.f ? 0 : z >= 15.f ? 15 : uint32_t(z);
+            used |= 1u << j;
+            pair |= j << (4*lane);
+        }
+        packed[d/2] = pair;
+    }
     uint32_t magnitude = 0;
-    for(uint32_t d=0;d<256;++d) {
-        volatile float added=from_bf16(row[d])+a;volatile float z=added/step;
-        uint32_t code=z<=0.f?0:z>=15.f?15:uint32_t(z);
-        volatile float product=(float(code)+0.5f)*step;volatile float decoded=product-a;
-        out[d]=half_word(decoded);
-        const uint32_t bits = out[d] & 0x7fffu;
-        if (bits <= 0x7c00u && bits > magnitude) magnitude = bits;
+    for (uint32_t j = 0; j < 16; ++j) {
+        const uint32_t bits = levels[j] & 0x7fffu;
+        if ((used & (1u << j)) && bits <= 0x7c00u && bits > magnitude) magnitude = bits;
     }
     packet[c % 16] = magnitude | (error << 15);
-    noc_async_write(base+512, get_noc_addr(c, rows), 512);
+    noc_async_write(base + 512, get_noc_addr(c, rows), 160);
     if (c % 16 == 15)
-        noc_async_write(base+1024, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
+        noc_async_write(base+704, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
     noc_async_write_barrier();
 }
 """
@@ -110,7 +132,8 @@ const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),upper_groups=get_compile
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto map=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto fine_order=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+32768);
-auto input=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+33792);
+constexpr uint32_t row_bytes = 192;
+auto input = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base + 33792);
 auto order=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+50176);
 auto code=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+50304);
 auto up=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+58496);
@@ -131,28 +154,53 @@ for(uint32_t g=get_arg_val<uint32_t>(BUILD_RT_FIRST);g<get_arg_val<uint32_t>(BUI
         // Stable range ordering puts the largest recovered FP32 range last.
         constexpr uint32_t range_offset = 62784;
         noc_async_read(get_noc_addr(order[31]/64, ranges) + (order[31]%64/16)*64, base + range_offset, 64);
-        for(uint32_t r=0;r<32;++r)noc_async_read(get_noc_addr(order[r],rows),base+33792+r*512,512);
+        for(uint32_t r=0;r<32;++r)noc_async_read(get_noc_addr(order[r],rows),base+33792+r*row_bytes,160);
         noc_async_read_barrier();
         const auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + range_offset);
         const float recovered = half_float(keys[order[31]%16] & 0x7fffu) * (16.f/15.f);
         a = recovered < 1e-9f ? 1e-9f : recovered;
         volatile float step=a/8.f;
-        for(uint32_t d=0;d<8192;++d) {
-            volatile float added=half_float(input[d])+a;volatile float z=added/step;
-            code[d]=z<=0?0:z>=15?15:uint8_t(z);
-        }
-        for(uint32_t d=0;d<8192;++d)up[d/4]|=uint8_t((code[map[d]]>>2)<<(2*(d%4)));
-        for(uint32_t r=0;r<32;++r) {
-            float sum=0;
-            for(uint32_t d=0;d<256;++d) {
-                uint32_t idx=r*256+d;float source=half_float(input[idx]);
-                volatile float v=a*float(int(2*(code[idx]>>2))-3);volatile float decoded=v/4.f;
-                volatile float diff=source-decoded;sum+=diff*diff;
-                lo[r*64+d/4]|=uint8_t((code[r*256+fine_order[d]]&3)<<(2*(d%4)));
+        for (uint32_t r = 0; r < 32; ++r) {
+            const auto packed = input + r*row_bytes;
+            const auto levels = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(packed + 128);
+            uint8_t group_code[16];
+            float delta[16];
+            bool identity = true;
+            for (uint32_t j = 0; j < 16; ++j) {
+                const float source = half_float(levels[j]);
+                volatile float shifted = source + a;
+                const float z = shifted / step;
+                const uint32_t v = z <= 0.f ? 0 : z >= 15.f ? 15 : uint32_t(z);
+                group_code[j] = v;
+                identity &= v == j;
+                volatile float product = a * float(int(2*(v >> 2))-3);
+                volatile float decoded = product / 4.f;
+                delta[j] = source - decoded;
+            }
+            float sum = 0;
+            for (uint32_t d = 0; d < 256; d += 2) {
+                const uint32_t bits = packed[d/2];
+                for (uint32_t lane = 0; lane < 2; ++lane) {
+                    const uint32_t j = (bits >> (4*lane)) & 15;
+                    code[r*256+d+lane] = identity ? j : group_code[j];
+                    sum += delta[j] * delta[j];
+                }
+            }
+            for (uint32_t d = 0; d < 256; d += 4) {
+                uint32_t byte = 0;
+                for (uint32_t l = 0; l < 4; ++l)
+                    byte |= (code[r*256+fine_order[d+l]] & 3) << (2*l);
+                lo[r*64+d/4] = byte;
             }
             float norm=sum==0?0:sum*invnorm(sum,1e-30f);
             rn[r]=to_bf16(half_float(half_word(norm)));
             noc_async_write(base+60544+r*64,get_noc_addr(g*32+r,lower),64);
+        }
+        for (uint32_t d = 0; d < 8192; d += 4) {
+            uint32_t byte = 0;
+            for (uint32_t l = 0; l < 4; ++l)
+                byte |= (code[map[d+l]] >> 2) << (2*l);
+            up[d/4] = byte;
         }
         scale[0]=a/4.f;
         table[g%16]=half_float(half_word(a/16.f));
@@ -207,14 +255,14 @@ def build(tt, device, source, maps):
     if nc % 32 or not 32 <= nc <= 65536:
         raise ValueError("grouped centroid count must be32-aligned, <=65536")
     grid = device.compute_with_storage_grid_size()
-    rows = allocate(tt, device, nc, 256, tt.uint16)
+    rows = allocate(tt, device, nc, 192, tt.uint8)
     ranges = allocate(tt, device, (nc + 63) // 64, 64, tt.uint32)
     launch(
         tt,
         device,
         ROW_QUANT,
         dict(source=source, rows=rows, ranges=ranges),
-        pages=dict(source=512, rows=512, ranges=256),
+        pages=dict(source=512, rows=192, ranges=256),
         scalars={},
         jobs=jobs(device, nc // 16, workers=grid.x * grid.y),
     )
@@ -263,7 +311,7 @@ def build(tt, device, source, maps):
         GROUP,
         tensors,
         pages=dict(
-            rows=512,
+            rows=192,
             ranges=256,
             permutation=64,
             native_map=32768,
