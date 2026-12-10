@@ -14,6 +14,7 @@ const auto ids = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABE
 const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
+if (n == 0) return;  // Unpaired writer on the final wave.
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
@@ -173,8 +174,14 @@ def update_batch(tt, device, buckets):
         output=first.centers,
     )
     programs = []
-    for start in range(0, len(work), capacity):
-        wave = work[start : start + capacity]
+    for start in range(0, len(work), 2 * capacity):
+        wave = work[start : start + 2 * capacity]
+        readers, writers = wave[:capacity], wave[capacity:]
+        if writers:
+            # Each processor owns complete, disjoint 32-centroid output tiles.
+            # Both keep the original per-centroid FP32 summation order.
+            idle = dict(readers[0], rows=0)
+            writers += [idle] * (len(readers) - len(writers))
         program = launch(
             tt,
             device,
@@ -182,7 +189,8 @@ def update_batch(tt, device, buckets):
             witnesses,
             pages=dict(keys=512, labels=64, tiles=2048, output=512),
             scalars={},
-            jobs=wave,
+            jobs=readers,
+            writer_jobs=writers or None,
             scratch=81920
             + 64 * max(((j["rows"] + 31) // 32 for j in wave if j["track"]), default=0),
         )
