@@ -77,16 +77,18 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384, *, include_mates=F
         desc[cid]=page,offset,n,size
         offset+=size
     pages=np.zeros((page+1,page_bytes),dtype=np.uint8)
-    for cid in range(len(counts)):
-        pg,at,n,size=map(int,desc[cid])
-        if not n:continue
-        values=ids[off[cid]:off[cid+1]]
-        meta=(np.column_stack((values,mate[off[cid]:off[cid+1]]))
-              if include_mates else values)
-        idbytes=meta.astype('<u4').reshape(-1).view(np.uint8)
-        pages[pg,at:at+len(idbytes)]=idbytes
-        start=at+align64(n*metadata_bytes)
-        pages[pg,start:start+n*64]=prefix[values].reshape(-1)
+    # Scatter CSR occurrences into the same aligned block layout in bulk.
+    owners = np.repeat(np.arange(len(counts)), counts)
+    ranks = np.arange(len(ids)) - off[owners]
+    block_starts = desc[owners, 0].astype(np.int64) * page_bytes + desc[owners, 1]
+    words = pages.reshape(-1).view("<u4")
+    metadata_at = block_starts // 4 + ranks * (metadata_bytes // 4)
+    words[metadata_at] = ids
+    if include_mates:
+        words[metadata_at + 1] = mate
+    # Each block ends with one 64-byte prefix per posting.
+    prefix_at = (block_starts + sizes[owners]) // 64 - counts[owners] + ranks
+    pages.reshape(-1, 64)[prefix_at] = prefix[ids]
     padded=np.zeros((align64(desc.nbytes)//16,4),dtype=np.uint32)
     padded[:len(desc)]=desc
     stats=dict(clusters=len(counts),memberships=len(ids),max_count=int(counts.max(initial=0)),
