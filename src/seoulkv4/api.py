@@ -157,7 +157,7 @@ class SeoulKV4:
         return DecodeResult(self, self._generation)
 
     def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
-        """Build on the first invocation, then bind Q and enqueue without readback."""
+        """Return initialization's first-Q result, then enqueue later queries."""
         self._require_open()
         self._validate_query(q, device=self._device)
         if self._state is None:
@@ -165,6 +165,8 @@ class SeoulKV4:
             self._state = _runtime.initialize(
                 self._tt, self._device, q, self._index, self._args
             )
+            self._generation += 1
+            return DecodeResult(self, self._generation)
         self._bind_query(q)
         return self._run_bound()
 
