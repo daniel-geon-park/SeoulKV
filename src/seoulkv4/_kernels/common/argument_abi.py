@@ -7,6 +7,7 @@ No completed kernel source is accepted or rewritten here.
 
 from dataclasses import dataclass
 from numbers import Integral
+import struct
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,9 @@ class Layout:
         names = [field.name for field in self.fields]
         if len(set(names)) != len(names):
             raise ValueError("duplicate argument field")
+        flat = all(field.words == 1 for field in self.fields)
+        object.__setattr__(self, "_scalar_names", tuple(names) if flat else None)
+        object.__setattr__(self, "_word_format", f"<{len(names)}I" if flat else None)
         for field in self.fields:
             if not field.name.isidentifier() or field.words < 0:
                 raise ValueError(f"invalid argument field: {field}")
@@ -40,6 +44,15 @@ class Layout:
         raise KeyError(name)
 
     def pack(self, **values):
+        if tuple(values) == self._scalar_names:
+            words = list(values.values())
+            if all(type(word) is int for word in words):
+                try:
+                    struct.pack(self._word_format, *words)
+                except struct.error:
+                    pass  # Report the failing field via the regular validation.
+                else:
+                    return words
         expected = {field.name for field in self.fields}
         if values.keys() != expected:
             raise ValueError(
