@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 
 from . import kmeans, leaf_scoring
-from .dm import allocate, launch
+from .dm import allocate, launch, repeat_rounds
+from .tiling import TILE_OPERANDS
 
 UPDATE = r"""
 // Each worker owns up to 32 consecutive centroids from one bucket. Tensor
@@ -262,36 +263,6 @@ def extract_keys(tt, device, bucketed, slices):
     return outputs, labels
 
 
-TILE_OPERANDS = r"""
-constexpr uint32_t row_bytes = 512, tile_bytes = 2048, tiles_per_block = 8;
-const auto src = TensorAccessor(rows_args, get_arg_val<uint32_t>(BUILD_RT_SRC), row_bytes);
-const auto dst = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_DST), tile_bytes);
-const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS_COUNT);
-const uint32_t base = get_write_ptr(BUILD_SCRATCH), packed = base + 32*row_bytes;
-auto input = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto output = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packed);
-for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_t>(BUILD_RT_LAST); ++b) {
-    const uint32_t valid = n-b*32 < 32 ? n-b*32 : 32;
-    for (uint32_t r = 0; r < valid; ++r)
-        noc_async_read(get_noc_addr(b*32+r, src), base+r*row_bytes, row_bytes);
-    noc_async_read_barrier();
-    for (uint32_t r = valid; r < 32; ++r)
-        for (uint32_t w = 0; w < 128; ++w) input[r*128+w] = 0;
-    for (uint32_t t = 0; t < tiles_per_block; ++t) {
-        for (uint32_t face = 0; face < 4; ++face) {
-            for (uint32_t r = 0; r < 16; ++r) {
-                const uint32_t from = (face/2*16+r)*128+t*16+face%2*8;
-                const uint32_t to = t*512+face*128+r*8;
-                for (uint32_t w = 0; w < 8; ++w) output[to+w] = input[from+w];
-            }
-        }
-        noc_async_write(packed+t*tile_bytes, get_noc_addr(b*tiles_per_block+t, dst), tile_bytes);
-    }
-    noc_async_write_barrier();
-}
-"""
-
-
 def tile_operands(tt, device, buckets):
     operands = []
 
@@ -427,16 +398,3 @@ def fit(tt, device, bucketed, initial, slices, *, iterations):
                 break
     assign_batch(tt, device, buckets)
     return buckets
-
-
-def repeat_rounds(tt, device, programs, count):
-    if count <= 0:
-        return
-    # One in-order command queue enforces Lloyd's score -> update dependency.
-    # The caller keeps ALL buckets alive, including non-witness tensor owners.
-    try:
-        for _ in range(count):
-            for inputs, program in programs:
-                tt.generic_op(inputs, program)
-    finally:
-        tt.synchronize_device(device)

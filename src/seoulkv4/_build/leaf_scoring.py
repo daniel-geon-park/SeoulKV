@@ -226,7 +226,7 @@ class ScoreGroup:
     track_changes: bool = False
 
 
-def score(tt, device, groups, ranges, *, top_one=False):
+def score_program(tt, device, groups, ranges, *, top_one=False):
     grid = device.compute_with_storage_grid_size()
     args = tt.RuntimeArgs()
     points = []
@@ -298,6 +298,11 @@ def score(tt, device, groups, ranges, *, top_one=False):
     ]
     inputs = [first.key_tiles, first.center_tiles, first.labels]
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+    return inputs, program
+
+
+def score(tt, device, groups, ranges, *, top_one=False):
+    inputs, program = score_program(tt, device, groups, ranges, top_one=top_one)
     tt.generic_op(inputs, program)
     tt.synchronize_device(device)
     return inputs, program

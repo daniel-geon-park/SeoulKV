@@ -28,7 +28,7 @@ def read_control(tt, tensor, words):
     return memoryview(tensor.cpu().to_numpy()).cast("B").cast("I")
 
 
-def launch(
+def dataflow_program(
     tt,
     device,
     body,
@@ -41,7 +41,7 @@ def launch(
     preamble="",
     writer_jobs=None,
 ):
-    """Run independent row ranges, optionally on both data-movement RISCs per core."""
+    """Bind independent row ranges on one or both data-movement RISCs per core."""
     names = tuple(tensors)
     rt = layout(*names, *jobs[0])
     ct = CompileABI(layout(*scalars), names)
@@ -148,8 +148,28 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     # output as the input witness instead of allocating an unused tensor.
     if len(io) == 1:
         io.append(io[0])
+    return io, program
+
+
+def launch(tt, device, body, tensors, **options):
+    io, program = dataflow_program(tt, device, body, tensors, **options)
     tt.generic_op(io, program)
     # Initial build primitives are synchronous. Keep scratch inputs alive until
     # consumption completes before the allocator can recycle temporary buffers.
     tt.synchronize_device(device)
     return program
+
+
+def repeat_rounds(tt, device, programs, count, *, last_program=None):
+    if count <= 0 and last_program is None:
+        return
+    # One in-order command queue enforces Lloyd's score -> update dependency.
+    # The caller retains the workspace and any bucket buffers referenced by address.
+    try:
+        for _ in range(count):
+            for inputs, program in programs:
+                tt.generic_op(inputs, program)
+        if last_program is not None:
+            tt.generic_op(*last_program)
+    finally:
+        tt.synchronize_device(device)

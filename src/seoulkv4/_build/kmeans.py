@@ -4,7 +4,8 @@ import struct
 
 from . import leaf_scoring
 from .initialization import make_ids
-from seoulkv4._build.dm import allocate, launch
+from .dm import allocate, dataflow_program, launch, repeat_rounds
+from .tiling import TILE_OPERANDS
 
 GATHER_ROWS = r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
@@ -197,21 +198,31 @@ def assign(tt, device, x, centroids, *, live, chunk=8192):
 
 
 def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
-    n = int(x.shape[-2])
+    out = allocate(tt, device, int(previous.shape[-2]), 256, tt.bfloat16)
+    updates = _update_programs(tt, device, x, labels, previous, out, epsilon)
+    repeat_rounds(tt, device, updates, 1)
+    return out
+
+
+def _update_programs(tt, device, x, labels, previous, out, epsilon):
+    """Bind partial and final reductions to a shared, per-call scratch allocation."""
     padded = int(previous.shape[-2])
-    out = allocate(tt, device, padded, 256, tt.bfloat16)
-    work = jobs(device, n)
+    work = jobs(device, int(x.shape[-2]))
     workers = len(work)
     grid = device.compute_with_storage_grid_size()
+    scratch_rows = workers * min(128, padded)
+    sums = allocate(tt, device, scratch_rows, 256, tt.float32)
+    counts = allocate(tt, device, scratch_rows, 16, tt.uint32)
+    partial_io = dict(keys=x, labels=labels, sums=sums, counts=counts)
+    final_io = dict(sums=sums, counts=counts, previous=previous, output=out)
+    programs = []
     for start in range(0, padded, 128):
         count = min(128, padded - start)
-        sums = allocate(tt, device, workers * count, 256, tt.float32)
-        counts = allocate(tt, device, workers * count, 16, tt.uint32)
-        launch(
+        partial = dataflow_program(
             tt,
             device,
             PARTIAL_UPDATE,
-            dict(keys=x, labels=labels, sums=sums, counts=counts),
+            partial_io,
             pages=dict(keys=512, labels=64, sums=1024, counts=64),
             scalars=dict(count=count, cfirst=start),
             # Preserve the exact row reduction on each shard while the two
@@ -220,11 +231,11 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
             writer_jobs=[dict(j, worker=w, dim_first=128) for w, j in enumerate(work)],
             scratch=16 * (256 + 64) + count * (512 + 64),
         )
-        launch(
+        finalize = dataflow_program(
             tt,
             device,
             FINALIZE,
-            dict(sums=sums, counts=counts, previous=previous, output=out),
+            final_io,
             pages=dict(sums=1024, counts=64, previous=512, output=512),
             scalars=dict(
                 count=count,
@@ -234,11 +245,23 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
             ),
             jobs=jobs(device, count, workers=grid.x * grid.y),
         )
-    return out
+        programs.append(partial)
+        programs.append(finalize)
+    return programs
 
 
 def spherical(
-    tt, device, x, nc, *, iterations, seed, initial_ids=None, id_offset=0, epsilon=1e-9, partition_only=False
+    tt,
+    device,
+    x,
+    nc,
+    *,
+    iterations,
+    seed,
+    initial_ids=None,
+    id_offset=0,
+    epsilon=1e-9,
+    partition_only=False,
 ):
     if initial_ids is None:
         initial_ids = make_ids(tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed)
@@ -250,10 +273,43 @@ def spherical(
     blocks = (n + 31) // 32
     work = jobs(device, blocks, workers=grid.x * grid.y)
     ranges = [(0, job["first"], job["last"]) for job in work]
-    for round_id in range(iterations + 1):
-        center_tiles = tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
-        group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
-        leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only or round_id < iterations)
-        if round_id < iterations:
-            c = update(tt, device, x, labels, c, live=nc, epsilon=epsilon)
+    center_tiles = tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
+    group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
+    if iterations == 0:
+        leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only)
+        return c, labels
+
+    assignment = leaf_scoring.score_program(tt, device, [group], ranges, top_one=True)
+    # The previous row is only read for an empty centroid, by its sole writer.
+    # Other centroids depend exclusively on sums from the finished assignment.
+    updates = _update_programs(tt, device, x, labels, c, c, epsilon)
+    padded = int(c.shape[-2])
+    operands = dict(rows=c, tiles=center_tiles)
+    tile_args = dict(
+        src=c.buffer_address(), dst=center_tiles.buffer_address(), rows_count=padded
+    )
+    retile = dataflow_program(
+        tt,
+        device,
+        TILE_OPERANDS,
+        operands,
+        pages=dict(rows=512, tiles=2048),
+        scalars={},
+        jobs=jobs(
+            device, padded // 32, workers=grid.x * grid.y, extra=lambda _: tile_args
+        ),
+        scratch=32768,
+    )
+    final_assignment = (
+        assignment
+        if partition_only
+        else leaf_scoring.score_program(tt, device, [group], ranges)
+    )
+    repeat_rounds(
+        tt,
+        device,
+        [assignment, *updates, retile],
+        iterations,
+        last_program=final_assignment,
+    )
     return c, labels
