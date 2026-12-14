@@ -204,14 +204,22 @@ constexpr uint32_t row_bytes = 512, depth = 16;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t offset = get_arg_val<uint32_t>(BUILD_RT_OFFSET);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_DEST), row_bytes);
+const auto ids = TensorAccessor(label_rows_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
+const uint32_t init = base + depth * row_bytes;
+auto old = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init);
+for (uint32_t w = 0; w < 16; ++w) old[w] = 0;
+// Every assigned centroid must be dirty on the first Lloyd update.
+old[0] = 0xffffffffu;
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t row = get_arg_val<uint32_t>(BUILD_RT_FIRST); row < last; row += depth) {
     const uint32_t count = last-row < depth ? last-row : depth;
     for (uint32_t i = 0; i < count; ++i)
         noc_async_read(get_noc_addr(offset+row+i, keys), base+i*row_bytes, row_bytes);
     noc_async_read_barrier();
-    for (uint32_t i = 0; i < count; ++i)
+    for (uint32_t i = 0; i < count; ++i) {
         noc_async_write(base+i*row_bytes, get_noc_addr(row+i, dst), row_bytes);
+        noc_async_write(init, get_noc_addr(row+i, ids), 64);
+    }
     noc_async_write_barrier();
 }
 """
@@ -230,10 +238,12 @@ def row_ranges(device, sizes):
 def extract_keys(tt, device, bucketed, slices):
     sizes = [size for _, _, size, _ in slices]
     outputs = [allocate(tt, device, size, 256, tt.bfloat16) for size in sizes]
+    labels = [allocate(tt, device, size, 16, tt.uint32) for size in sizes]
     work = [
         dict(
             first=first,
             last=last,
+            label_base=labels[i].buffer_address(),
             offset=slices[i][0],
             dest=outputs[i].buffer_address(),
         )
@@ -243,13 +253,13 @@ def extract_keys(tt, device, bucketed, slices):
         tt,
         device,
         COPY_ROWS,
-        dict(keys=bucketed, output=outputs[0]),
-        pages=dict(keys=512, output=512),
+        dict(keys=bucketed, output=outputs[0], label_rows=labels[0]),
+        pages=dict(keys=512, output=512, label_rows=64),
         scalars={},
         jobs=work,
-        scratch=16 * 512,
+        scratch=16 * 512 + 64,
     )
-    return outputs
+    return outputs, labels
 
 
 TILE_OPERANDS = r"""
@@ -368,12 +378,14 @@ const auto dest = TensorAccessor(centroids_args, get_arg_val<uint32_t>(BUILD_RT_
 
 
 def seed_buckets(tt, device, bucketed, initial, slices):
-    keys = extract_keys(tt, device, bucketed, slices)
+    keys, labels = extract_keys(tt, device, bucketed, slices)
     buckets = []
-    for (offset, leaf, size, leaves), rows in zip(slices, keys, strict=True):
+    for (offset, leaf, size, leaves), rows, ids in zip(
+        slices, keys, labels, strict=True
+    ):
         padded = (leaves + 31) // 32 * 32
         centers = allocate(tt, device, padded, 256, tt.bfloat16)
-        buckets.append(Bucket(offset, leaf, size, leaves, rows, centers))
+        buckets.append(Bucket(offset, leaf, size, leaves, rows, centers, labels=ids))
     jobs = [
         dict(
             first=first,
@@ -405,12 +417,12 @@ def fit(tt, device, bucketed, initial, slices, *, iterations):
     active = [b for b in buckets if b.size >= b.leaves]
     if active:
         # The bounded scorer owns stable key, center and label buffers. After
-        # the first update, its tracking flags and all program arguments repeat.
+        # initialization with an invalid winner, every round can reuse its descriptors.
         repeatable = all(bucket.size <= 8192 for bucket in active)
         for i in range(iterations):
             assignment = assign_batch(tt, device, active, refining=True)
             updates = update_batch(tt, device, active)
-            if repeatable and i == 1:
+            if repeatable:
                 repeat_rounds(tt, device, [assignment, *updates], iterations - i - 1)
                 break
     assign_batch(tt, device, buckets)
