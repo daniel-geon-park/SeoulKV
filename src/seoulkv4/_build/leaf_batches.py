@@ -400,7 +400,7 @@ def score_ranges(buckets, workers, *, top_one):
             yield i, rows * part // parts, rows * (part + 1) // parts
 
 
-def extract_keys(tt, device, bucketed, buckets):
+def extract_keys(tt, device, bucketed, buckets, *, defer_sync=False):
     sizes = [b.size for b in buckets]
     work = [
         dict(
@@ -421,6 +421,7 @@ def extract_keys(tt, device, bucketed, buckets):
         scalars={},
         jobs=work,
         scratch=16 * 512 + 64,
+        defer_sync=defer_sync,
     )
 
 
@@ -519,12 +520,7 @@ const auto dest = TensorAccessor(centroids_args, get_arg_val<uint32_t>(BUILD_RT_
 )
 
 
-def seed_buckets(tt, device, bucketed, initial, slices, slots):
-    buckets = [
-        Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3])))
-        for i, s in enumerate(slices)
-    ]
-    extract_keys(tt, device, bucketed, buckets)
+def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
     jobs = [
         dict(
             first=first,
@@ -547,17 +543,25 @@ def seed_buckets(tt, device, bucketed, initial, slices, slots):
         scalars={},
         jobs=jobs,
         scratch=576,
+        defer_sync=defer_sync,
     )
-    return buckets
 
 
 def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=False):
-    buckets = seed_buckets(tt, device, bucketed, initial, slices, slots)
+    buckets = [
+        Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3])))
+        for i, s in enumerate(slices)
+    ]
     active = [b for b in buckets if b.size >= b.leaves]
     # Large buckets allocate new labels on each pass. Only the bounded path
     # retains every address through the final spill assignment and emission.
     queued = all(b.size <= MAX_NATIVE_ROWS for b in buckets)
     try:
+        # COPY initializes the previous winners too. One in-order queue
+        # guarantees COPY -> GATHER -> tiling, with every address retained
+        # through the emission fence (or the exception drain below).
+        extract_keys(tt, device, bucketed, buckets, defer_sync=queued)
+        gather_seeds(tt, device, initial, buckets, defer_sync=queued)
         if active and iterations:
             for _ in range(iterations):
                 assignment = assign_batch(
