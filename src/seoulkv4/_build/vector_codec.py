@@ -54,7 +54,6 @@ auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(base);
 auto mid = reinterpret_cast<tt_l1_ptr uint8_t*>(base + 64);
 auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 128);
 auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(base + 256);
-auto norm = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 1024);
 uint32_t invalid = 0;
 for (uint32_t start = first; start < last; start += 4) {
     const uint32_t count = last - start < 4 ? last - start : 4;
@@ -67,22 +66,7 @@ for (uint32_t start = first; start < last; start += 4) {
     }
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_INPUT, 1);
-    for (uint32_t j = 0; j < count; ++j) {
-        const uint32_t i = start + j;
-        if (i >= r0 && i < r1) {
-            auto k = reinterpret_cast<tt_l1_ptr uint16_t*>(ptr + j*1024);
-            float sum = 0.f;
-            for (uint32_t d = 0; d < 256; ++d) {
-                const float x = from_bf16(k[d]);
-                sum += x*x;
-            }
-            const float inv = invnorm(sum);
-            for (uint32_t d = 0; d < 256; ++d) norm[d] = to_bf16(from_bf16(k[d])*inv);
-            noc_async_write(base + 1024, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
-            noc_async_write_barrier();
-        }
-    }
-    cb_wait_front(SKV4_CB_OUTPUT, 1);
+    cb_wait_front(SKV4_CB_OUTPUT, 2);
     const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
     for (uint32_t j = 0; j < count; ++j) {
         auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(output + j*1024);
@@ -102,9 +86,13 @@ for (uint32_t start = first; start < last; start += 4) {
         noc_async_write(base + 64, get_noc_addr(row, residual2), 64);
         noc_async_write(base + 128, get_noc_addr(row, residual4), 128);
         noc_async_write(base + 256, get_noc_addr(row, kv8), 512);
+        const uint32_t i = start + j;
+        if (i >= r0 && i < r1) {
+            noc_async_write(output + 4096 + j*512, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
+        }
         noc_async_write_barrier();
     }
-    cb_pop_front(SKV4_CB_OUTPUT, 1);
+    cb_pop_front(SKV4_CB_OUTPUT, 2);
 }
 auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 flags[0] = (invalid & 0x80808080u) != 0;
@@ -169,6 +157,96 @@ namespace ckernel::sfpu {
            (sfpi::shft(x, -12) & 48u) | (sfpi::shft(x, -18) & 192u);
 }
 
+[[gnu::always_inline]] inline sfpi::vFloat inverse_norm(sfpi::vFloat sum) {
+    const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(sum);
+    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0x5f3759dfu) - sfpi::shft(bits, -1));
+    for (uint32_t i = 0; i < 4; ++i) {
+        y = y * (1.5f - 0.5f * sum * y * y);
+    }
+    v_if (sum < 1e-9f * 1e-9f) { y = 1.f / 1e-9f; }
+    v_elseif (bits >= 0x7f800000u) { y = 0.f; } v_endif;
+    return y;
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt rounded(sfpi::vFloat x) {
+    const sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x);
+    return (u + 0x7fffu + (sfpi::shft(u, -16) & 1u)) & 0xffff0000u;
+}
+
+[[gnu::noinline, gnu::noclone]] void ordered_squares() {
+    // After quantization Dst tile 1 is scratch. Each eight-lane subvector
+    // owns one key. Rotate the accumulator after each four coordinates so
+    // lane zero visits all 256 in the same order as the scalar reference.
+    #pragma GCC unroll 4
+    for (uint32_t j = 0; j < 4; ++j) {
+        sfpi::vUInt a = load_word(j), b = load_word(8+j);
+        sfpi::vUInt c = load_word(16+j), d = load_word(24+j);
+        sfpi::subvec_transp(a, b, c, d);
+        const uint32_t base = 32 + 8*(j/2) + j%2;
+        sfpi::dst_reg[base].mode<sfpi::DataLayout::U32>() = a;
+        sfpi::dst_reg[base+2].mode<sfpi::DataLayout::U32>() = b;
+        sfpi::dst_reg[base+4].mode<sfpi::DataLayout::U32>() = c;
+        sfpi::dst_reg[base+6].mode<sfpi::DataLayout::U32>() = d;
+    }
+    #pragma GCC unroll 4
+    for (uint32_t i = 0; i < 16; ++i) {
+        auto raw = load_word(32+i);
+        sfpi::vFloat x = sfpi::as<sfpi::vFloat>(sfpi::shft(raw, 16));
+        sfpi::vFloat y = sfpi::as<sfpi::vFloat>(raw & 0xffff0000u);
+        sfpi::dst_reg[96+2*i] = x*x;
+        sfpi::dst_reg[97+2*i] = y*y;
+    }
+    sfpi::vFloat sum = 0.f;
+    for (uint32_t row = 0; row < 8; ++row) {
+        sfpi::vFloat x0 = sfpi::dst_reg[96+4*row];
+        sfpi::vFloat x1 = sfpi::dst_reg[97+4*row];
+        sfpi::vFloat x2 = sfpi::dst_reg[98+4*row];
+        sfpi::vFloat x3 = sfpi::dst_reg[99+4*row];
+        #pragma GCC unroll 8
+        for (uint32_t g = 0; g < 8; ++g) {
+            sum = sum + x0;
+            sum = sum + x1;
+            sum = sum + x2;
+            sum = sum + x3;
+            sum = sfpi::subvec_shflror1(sum);
+        }
+    }
+    sfpi::dst_reg[32] = sum;
+}
+
+[[gnu::noinline, gnu::noclone]] void normalize_keys() {
+    sfpi::vFloat scale = inverse_norm(sfpi::dst_reg[32]);
+    v_if ((sfpi::vConstTileId & 15) != 0) { scale = 0.f; } v_endif;
+    sfpi::vFloat next = scale;
+    #pragma GCC unroll 7
+    for (uint32_t i = 0; i < 7; ++i) {
+        next = sfpi::subvec_shflror1(next);
+        scale = scale + next;
+    }
+    sfpi::dst_reg[32] = scale;
+    sfpi::dst_reg[33] = scale;
+    sfpi::dst_reg[34] = scale;
+    sfpi::dst_reg[35] = scale;
+    sfpi::vFloat a = sfpi::dst_reg[32], b = sfpi::dst_reg[33];
+    sfpi::vFloat c = sfpi::dst_reg[34], d = sfpi::dst_reg[35];
+    sfpi::subvec_transp(a, b, c, d);
+    sfpi::dst_reg[32] = a;
+    sfpi::dst_reg[33] = b;
+    sfpi::dst_reg[34] = c;
+    sfpi::dst_reg[35] = d;
+    for (uint32_t row = 0; row < 4; ++row) {
+        sfpi::vFloat factor = sfpi::dst_reg[32 + row];
+        #pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; ++j) {
+            auto raw = load_word(8*row + j);
+            sfpi::vFloat x = sfpi::as<sfpi::vFloat>(sfpi::shft(raw, 16));
+            sfpi::vFloat y = sfpi::as<sfpi::vFloat>(raw & 0xffff0000u);
+            sfpi::dst_reg[96 + 4*row + j].mode<sfpi::DataLayout::U32>() =
+                sfpi::shft(rounded(x * factor), -16) | rounded(y * factor);
+        }
+    }
+}
+
 inline void encode_rows() {
     for (uint32_t row = 0; row < 4; ++row) {
         for (uint32_t half = 0; half < 2; ++half) {
@@ -186,6 +264,8 @@ inline void encode_rows() {
         sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
             fp8_pair(load_word(i)) | sfpi::shft(fp8_pair(load_word(i+1)), 16);
     }
+    ordered_squares();
+    normalize_keys();
 }
 }
 #endif
@@ -207,11 +287,12 @@ void kernel_main() {
             encode_rows, 0, VectorMode::None));
         tile_regs_commit();
         cb_pop_front(input, 1);
-        cb_reserve_back(output, 1);
+        cb_reserve_back(output, 2);
         tile_regs_wait();
         pack_tile(2, output);
+        pack_tile(3, output);
         tile_regs_release();
-        cb_push_back(output, 1);
+        cb_push_back(output, 2);
     }
     cb_pop_front(SKV4_CB_PARAMETERS, 1);
 }
