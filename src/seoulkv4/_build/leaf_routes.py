@@ -15,6 +15,9 @@ struct alignas(64) LeafRoute {
     uint32_t members;
     uint32_t dirty;
     uint8_t local_id[32];
+    // On the last key tile of a top-1 shard, group zero carries this
+    // shard's cumulative change flag. It fits in the existing 64 B page.
+    uint32_t moved;
 };
 static_assert(sizeof(LeafRoute) == 64);
 

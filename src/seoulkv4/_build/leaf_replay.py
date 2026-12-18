@@ -11,8 +11,56 @@ from . import (
     partition,
     tiling,
 )
-from .leaf_work import Op, Packet
+from .leaf_work import FIELDS, WORDS, Op, Packet
 from . import leaf_schedule as s
+
+
+# Before consuming its own update job, each reader checks the writers
+# that covered its previous score bucket. The two jobs need not correspond.
+# All of those writes completed in the preceding assignment program.
+_CONVERGENCE_HEADER = (
+    leaf_scoring.ARGS.cpp_defines("LEAF")
+    + f"""
+#if BUILD_SCRATCH == {int(dm.BuildCB.SCRATCH)}
+#define CHECK_SCORE_CONVERGENCE 1
+constexpr uint32_t score_distance = {(Op.READER - Op.ONE) * WORDS};
+constexpr uint32_t score_parts = {FIELDS[Op.ONE].index('parts')};
+#endif
+"""
+)
+
+_CONVERGENCE = r"""
+#ifdef CHECK_SCORE_CONVERGENCE
+{
+    auto* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_arg_val<uint32_t>(LEAF_PACKET_JOB)) - score_distance;
+    if (one[LEAF_LAST]) {
+        const uint32_t tasks = one[score_parts];
+        const uint32_t blocks = (one[LEAF_ROWS]+31)/32;
+        const uint32_t groups = (one[LEAF_LEAVES]+31)/32;
+        const uint32_t first = one[LEAF_ROUTE_PAGE];
+        const auto flags = TensorAccessor(routes_args, one[LEAF_ROUTES], 64);
+        // One page per score worker fits in the route scratch allocation.
+        // Finish the reads before UPDATE reuses this scratch for counts.
+        const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+        auto pages = reinterpret_cast<const volatile tt_l1_ptr LeafRoute*>(base);
+        for (uint32_t j = 1; j <= tasks; ++j) {
+            const uint32_t tile = blocks*j/tasks - 1;
+            noc_async_read(get_noc_addr(first+tile*groups, flags), base+(j-1)*64, 64);
+        }
+        noc_async_read_barrier();
+        uint32_t changed = 0;
+        for (uint32_t j = 0; j < tasks; ++j) changed |= pages[j].moved;
+        // Keep zero-dirty routes for the update. ADVANCE restores both
+        // bounds on every batch. The separate final top-two job is live.
+        if (!changed) {
+            one[LEAF_FIRST] = 0;
+            one[LEAF_LAST] = 0;
+        }
+    }
+}
+#endif
+"""
 
 
 def body(tt, device, local, x, r0, iterations):
@@ -76,7 +124,7 @@ def body(tt, device, local, x, r0, iterations):
     one, two = score(True), score(False)
     update = flow(
         Op.READER,
-        leaf_batches.UPDATE,
+        _CONVERGENCE + leaf_batches.UPDATE,
         dict(
             keys=x["keys"],
             routes=x["routes"],
@@ -84,8 +132,11 @@ def body(tt, device, local, x, r0, iterations):
             output=x["centers"],
         ),
         (512, 64, 2048, 512),
-        128 + 64 * ((s.MAX_ROWS + 15) // 16 + (s.MAX_ROWS + 31) // 32),
-        preamble=leaf_routes.HEADER,
+        max(
+            64 * s.WORKERS,
+            128 + 64 * ((s.MAX_ROWS + 15) // 16 + (s.MAX_ROWS + 31) // 32),
+        ),
+        preamble=leaf_routes.HEADER + _CONVERGENCE_HEADER,
         compute=leaf_reduce.compute(True),
         compute_cbs=leaf_reduce.buffers(tt, True),
     )

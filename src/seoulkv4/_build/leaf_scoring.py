@@ -309,6 +309,7 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const bool track = LEAF_ARG(LEAF_TRACK_CHANGES);
+    uint32_t moved = 0;
     // Use a separate scratch page for old IDs. Zero padding once per worker.
     constexpr uint32_t words = COARSE_PACKED_IDS ? page / sizeof(uint32_t) : rows*16;
     for (uint32_t w = 0; w < words; ++w) labels[w] = 0;
@@ -335,12 +336,17 @@ void kernel_main() {
 #if !LEAF_TOP_ONE
             labels[r*16+1] = live > 1 ? tile[row+1] & 0xffffu : 0;
 #endif
-            if (track) labels[r*16+2] = labels[(rows+r)*16];
+            if (track) {
+                const uint32_t old = labels[(rows+r)*16];
+                labels[r*16+2] = old;
+                moved |= labels[r*16] ^ old;
+            }
         }
         cb_pop_front(SKV4_CB_SCORE, 1);
         if (route_base) {
             const uint32_t addr = get_write_ptr(SKV4_CB_ROUTES);
             route_rows(addr, groups, count, track, labels);
+            reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(addr)->moved = moved;
             for (uint32_t g = 0; g < groups; ++g)
                 noc_async_write(addr+g*page, get_noc_addr(route_page+b*groups+g, routes), page);
         }

@@ -32,7 +32,12 @@ EMIT = (
     "cfirst clast label_base cent_base key_row center_row"
 )
 ASSIGN = " ".join(field.name for field in SCORE.fields)
-FIELDS = [x.split() for x in (COPY, GATHER, TILE, ASSIGN, UPDATE, UPDATE, ASSIGN, EMIT)]
+# Top-1 and top-2 share the scorer ABI. Only the update program reads
+# the extra top-1 word, the number of writers in this bucket.
+FIELDS = [
+    x.split()
+    for x in (COPY, GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, ASSIGN, EMIT)
+]
 WORDS = 16
 PACKET = len(Op) * WORDS
 PAGES = dict(
@@ -131,7 +136,7 @@ if (stage == op_READER || stage == op_WRITER) {
         for (uint32_t j=0; j<tasks; ++j) {
             out[cursor++] = {xt, ct, lab, b.keys()*j/tasks, b.keys()*(j+1)/tasks,
                              b.rows, b.leaves, uint32_t(top_one), top_one ? route : 0,
-                             b.key_row, b.center_row, b.route_page};
+                             b.key_row, b.center_row, b.route_page, top_one ? tasks : 0};
         }
     }
 } else {
