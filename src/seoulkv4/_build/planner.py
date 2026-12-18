@@ -121,6 +121,34 @@ header[6] = end_leaf;
 for (uint32_t j=0; j<buckets; ++j)
     if (counts[j] > header[7]) header[7] = counts[j];
 noc_async_write(reinterpret_cast<uint32_t>(header), get_noc_addr(0, status), 128);
+#ifdef BUILD_CT_FIXED_LAYER
+// There is no host branch inside a layer replay. On overflow, keep the
+// rejection in the header and drain every consumer with safe in-bounds
+// ranges. Never consume placement or seed offsets from a previous replay.
+// 128 buckets, <=1024 rows and <=256 leaves each, <=26 slots per batch.
+// The host discards this entire result and runs the general builder.
+if (!packet[3]) {
+    static_assert(batch_count == 5 && slots >= 26 && center_groups >= 26*8);
+    static_assert(key_groups >= 26*32 && route_pages >= 26*32*8);
+    for (uint32_t j = 0; j < batch_count; ++j) {
+        auto* target = bins + j*slots;
+        uint32_t kr = 0, cr = 0, rp = 0, used = 0;
+        for (uint32_t i = j*buckets/batch_count; i < (j+1)*buckets/batch_count; ++i) {
+            const uint32_t x = i*n/buckets, y = i*nc/buckets;
+            packet[16+2*i] = (i+1)*n/buckets;
+            packet[17+2*i] = (i+1)*nc/buckets;
+            auto& item = target[used++];
+            item = {x, y, packet[16+2*i]-x, packet[17+2*i]-y, kr, cr, rp, 0};
+            kr += 32*item.keys();
+            cr += 32*item.groups();
+            rp += item.keys()*item.groups();
+        }
+        while (used < slots) target[used++] = {};
+        noc_async_write(reinterpret_cast<uint32_t>(target), get_noc_addr(j, placement),
+                        slots*sizeof(BucketSlice));
+    }
+}
+#endif
 #endif
 noc_async_write(uint32_t(reinterpret_cast<uintptr_t>(packet)),
                 get_noc_addr(0, schedule), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
@@ -161,6 +189,11 @@ def plan_buckets(
         if compact:
             tensors["status"] = allocate(tt, device, 1, 32, tt.uint32)
             pages["status"] = 128
+    scalars = dict(count_bytes=int(counts.shape[1]) * 4, schedule_bytes=words * 4)
+    if queue is not None:
+        if "status" not in tensors or centroids > 32768:
+            raise ValueError("unsupported fixed layer profile")
+        scalars["fixed_layer"] = 1
     launch(
         tt,
         device,
@@ -168,16 +201,19 @@ def plan_buckets(
         tensors,
         queue=queue,
         pages=pages,
-        scalars=dict(count_bytes=int(counts.shape[1]) * 4, schedule_bytes=words * 4),
+        scalars=scalars,
         jobs=[dict(buckets=buckets, keys=keys, centroids=centroids)],
         preamble=TOPK + leaf_schedule.HEADER,
     )
-    if "status" in tensors:
-        status = (
-            queue.control(tensors["status"], 32)
-            if queue
-            else read_control(tt, tensors["status"], 32)
+    if queue is not None:
+        queue.status("placement", tensors["status"])
+        # The bounded schedule always uses eight seed workers. Actual sizes
+        # and RNG offsets are read by the seed kernel from the live schedule.
+        return BucketPlan(
+            schedule, (), 0, tensors["placement"], buckets, leaf_schedule.MAX_ROWS
         )
+    if "status" in tensors:
+        status = read_control(tt, tensors["status"], 32)
         if status[0] or tuple(status[4:7]) != (buckets, keys, centroids):
             raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
         if status[3]:

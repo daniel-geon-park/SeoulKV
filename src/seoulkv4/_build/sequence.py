@@ -5,6 +5,10 @@ from functools import partial
 from . import dm, tiling
 
 
+class CapacityMiss(Exception):
+    """The fixed workspace cannot represent this input."""
+
+
 class LayerSequence:
     def __init__(self, tt, device):
         self.tt = tt
@@ -56,7 +60,12 @@ class LayerSequence:
         values = dm.read_control(self.tt, self.report, self.words)
         offset = 0
         for kind, tensor in self.packets:
-            if values[offset]:
+            if kind == "placement":
+                if values[offset] or values[offset + 4] != 128:
+                    raise ValueError("invalid Leaf partition")
+                if values[offset + 3] != 1:
+                    raise CapacityMiss("unbounded Leaf placement")
+            elif values[offset]:
                 raise ValueError(f"nonfinite {kind}")
             offset += int(tensor.shape[-1])
 
