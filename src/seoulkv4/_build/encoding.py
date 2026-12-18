@@ -47,18 +47,23 @@ const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), shard=get_arg_val<uint32_t>(BUILD_RT_SHARD);
 const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST), last=get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-auto maxima=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+512);
+auto maxima=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+1024);
 const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
+if (first < last) noc_async_read(get_noc_addr(head*context+first, keys), base, 512);
 for(uint32_t d=0;d<256;++d) maxima[d]=0;
 for(uint32_t i=first;i<last;++i) {
-    noc_async_read(get_noc_addr(head*context+i, keys),base,512); noc_async_read_barrier();
+    const uint32_t slot = (i-first) & 1;
+    noc_async_read_barrier();
+    if (i+1 < last) {
+        noc_async_read(get_noc_addr(head*context+i+1, keys), base+(slot^1)*512, 512);
+    }
+    auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+slot*512);
     for(uint32_t d=0;d<256;++d) {
         const uint32_t a=row[d]&0x7fff;
         if(a<0x7f80u && a>maxima[d]) maxima[d]=a;
     }
 }
-noc_async_write(base+512,get_noc_addr(head*shards+shard,partials),1024);
+noc_async_write(base+1024,get_noc_addr(head*shards+shard,partials),1024);
 noc_async_write_barrier();
 """
 
@@ -177,23 +182,22 @@ def prepare(tt, device, k, v, *, r0, r1):
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
     grid = device.compute_with_storage_grid_size()
-    shards = min(context, grid.x * grid.y // 4)
-    encode_shards = min(context, 2 * shards)
-    packets = 4 * encode_shards
-    partials = allocate(tt, device, 4 * shards, 256, tt.uint32)
+    # Both passes use the same disjoint token ranges on the two RISCs.
+    shards = min(context, 2 * (grid.x * grid.y // 4))
+    packets = 4 * shards
+    partials = allocate(tt, device, packets, 256, tt.uint32)
     status = allocate(tt, device, packets, 16, tt.uint32)
 
-    def shard_jobs(count):
-        return [
-            dict(
-                head=h,
-                shard=s,
-                first=context * s // count,
-                last=context * (s + 1) // count,
-            )
-            for h in range(4)
-            for s in range(count)
-        ]
+    work = [
+        dict(
+            head=h,
+            shard=s,
+            first=context * s // shards,
+            last=context * (s + 1) // shards,
+        )
+        for h in range(4)
+        for s in range(shards)
+    ]
 
     launch(
         tt,
@@ -202,7 +206,9 @@ def prepare(tt, device, k, v, *, r0, r1):
         dict(keys=k, partials=partials),
         pages=dict(keys=512, partials=1024),
         scalars=dict(context=context, shards=shards),
-        jobs=shard_jobs(shards),
+        jobs=work[::2],
+        writer_jobs=work[1::2],
+        scratch=2 * 512 + 1024,
     )
     scales = allocate(tt, device, 4, 256, tt.float32)
     query_scales = allocate(tt, device, 4, 32768, tt.uint8, l1=True)
@@ -231,7 +237,6 @@ def prepare(tt, device, k, v, *, r0, r1):
         normalized=normalized,
         status=status,
     )
-    encode_jobs = shard_jobs(encode_shards)
     launch(
         tt,
         device,
@@ -248,9 +253,9 @@ def prepare(tt, device, k, v, *, r0, r1):
             normalized=512,
             status=64,
         ),
-        scalars=dict(context=context, r0=r0, r1=r1, shards=encode_shards),
-        jobs=encode_jobs[::2],
-        writer_jobs=encode_jobs[1::2],
+        scalars=dict(context=context, r0=r0, r1=r1, shards=shards),
+        jobs=work[::2],
+        writer_jobs=work[1::2],
         scratch=4608,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
