@@ -53,7 +53,7 @@ def build_cell(tt, device, x, nc, *, seed, r0, local_iters=10, **options):
     return fit_cell(tt, device, part, initial, nc, r0=r0, local_iters=local_iters)
 
 
-def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10):
+def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
     bucketed, tokens, plan = part.keys, part.tokens, part.plan
     n = int(bucketed.shape[-2])
     previous = ((0, 0),) + plan.ends[:-1]
@@ -73,7 +73,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10):
     slices.sort(key=lambda item: item[2])
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
-    slots = leaf_batches.workspace(tt, device, slices, batch_size)
+    slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
     for start in range(0, len(slices), batch_size):
         buckets = leaf_batches.fit(
             tt,

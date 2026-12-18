@@ -48,10 +48,14 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
 
     part = prepare_head(0)
     initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan)
+    # fit_cell fences the last emission before the next head can reuse a slot.
+    leaf_pool = {}
     for head in range(4):
         at = perf_counter()
         logger.info("head %s: leaf clustering", head)
-        clustered = hierarchical.fit_cell(tt, device, part, initial, nc, r0=sink)
+        clustered = hierarchical.fit_cell(
+            tt, device, part, initial, nc, r0=sink, pool=leaf_pool
+        )
         times[f"head{head}_clustering"] += perf_counter() - at
         del part, initial
 

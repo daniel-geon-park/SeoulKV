@@ -207,15 +207,32 @@ def _buffers(tt, device, size, leaves):
     )
 
 
-def workspace(tt, device, slices, batch_size):
-    """Reuse interleaved tensors per slot through one head's batch fences."""
+def _capacity(n):
+    """Round up to a quarter of the next power of two, capped at 50% slack."""
+    quantum = 1 << max(0, (n - 1).bit_length() - 2)
+    return (n + quantum - 1) // quantum * quantum
+
+
+def workspace(tt, device, slices, batch_size, *, pool=None):
+    """Reuse slots after the emission fence, including across heads of one build."""
     slots = []
     for i in range(min(batch_size, len(slices))):
         column = slices[i::batch_size]
         rows = max(s[2] for s in column)
         leaves = max(s[3] for s in column)
         # Oversized buckets use a fallback that infers live rows from shape.
-        slots.append(_buffers(tt, device, rows, leaves) if rows <= MAX_NATIVE_ROWS else None)
+        if rows > MAX_NATIVE_ROWS:
+            slots.append(None)
+        elif pool is None:
+            slots.append(_buffers(tt, device, rows, leaves))
+        else:
+            old_rows, old_leaves, buffers = pool.get(i, (0, 0, None))
+            if rows > old_rows or leaves > old_leaves:
+                rows = max(old_rows, _capacity(rows))
+                leaves = max(old_leaves, _capacity(leaves))
+                buffers = _buffers(tt, device, rows, leaves)
+                pool[i] = (rows, leaves, buffers)
+            slots.append(buffers)
     return slots
 
 
