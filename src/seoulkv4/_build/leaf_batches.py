@@ -138,7 +138,7 @@ class Bucket:
     center_tiles: object = None
 
 
-def update_batch(tt, device, buckets):
+def update_batch(tt, device, buckets, *, defer_sync=False):
     grid = device.compute_with_storage_grid_size()
     capacity = grid.x * grid.y
     work = []
@@ -192,6 +192,7 @@ def update_batch(tt, device, buckets):
             scalars={},
             jobs=readers,
             writer_jobs=writers or None,
+            defer_sync=defer_sync,
             scratch=81920
             + 64 * max(((j["rows"] + 31) // 32 for j in wave if j["track"]), default=0),
         )
@@ -263,7 +264,7 @@ def extract_keys(tt, device, bucketed, slices):
     return outputs, labels
 
 
-def tile_operands(tt, device, buckets):
+def tile_operands(tt, device, buckets, *, defer_sync=False):
     operands = []
 
     def tile_buffer(source):
@@ -303,10 +304,11 @@ def tile_operands(tt, device, buckets):
             scalars={},
             jobs=jobs,
             scratch=32768,
+            defer_sync=defer_sync,
         )
 
 
-def assign_batch(tt, device, buckets, *, refining=False):
+def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
     """Score independent leaf buckets and select labels in worker-local SRAM."""
     native = []
     for bucket in buckets:
@@ -319,7 +321,7 @@ def assign_batch(tt, device, buckets, *, refining=False):
             native.append(bucket)
     if not native:
         return
-    tile_operands(tt, device, native)
+    tile_operands(tt, device, native, defer_sync=defer_sync)
     groups = []
     for bucket in native:
         bucket.track_changes = refining and bucket.labels is not None
@@ -336,7 +338,9 @@ def assign_batch(tt, device, buckets, *, refining=False):
             )
         )
     ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
-    return leaf_scoring.score(tt, device, groups, ranges, top_one=refining)
+    return leaf_scoring.score(
+        tt, device, groups, ranges, top_one=refining, defer_sync=defer_sync
+    )
 
 
 GATHER_BUCKETS = (
@@ -383,18 +387,30 @@ def seed_buckets(tt, device, bucketed, initial, slices):
     return buckets
 
 
-def fit(tt, device, bucketed, initial, slices, *, iterations):
+def fit(tt, device, bucketed, initial, slices, *, iterations, defer_sync=False):
     buckets = seed_buckets(tt, device, bucketed, initial, slices)
     active = [b for b in buckets if b.size >= b.leaves]
-    if active:
-        # The bounded scorer owns stable key, center and label buffers. After
-        # initialization with an invalid winner, every round can reuse its descriptors.
-        repeatable = all(bucket.size <= 8192 for bucket in active)
-        for i in range(iterations):
-            assignment = assign_batch(tt, device, active, refining=True)
-            updates = update_batch(tt, device, active)
-            if repeatable:
-                repeat_rounds(tt, device, [assignment, *updates], iterations - i - 1)
-                break
-    assign_batch(tt, device, buckets)
+    # Large buckets allocate new labels on each pass. Only the bounded path
+    # retains every address through the final spill assignment and emission.
+    queued = all(b.size <= 8192 for b in buckets)
+    try:
+        if active and iterations:
+            for _ in range(iterations):
+                assignment = assign_batch(
+                    tt, device, active, refining=True, defer_sync=queued
+                )
+                updates = update_batch(tt, device, active, defer_sync=queued)
+                if queued:
+                    repeat_rounds(
+                        tt, device, [assignment, *updates], iterations - 1,
+                        defer_sync=True,
+                    )
+                    break
+        assign_batch(tt, device, buckets, defer_sync=queued)
+    except BaseException:
+        if queued:
+            tt.synchronize_device(device)
+        raise
+    if queued and not defer_sync:
+        tt.synchronize_device(device)
     return buckets

@@ -301,8 +301,9 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
     return inputs, program
 
 
-def score(tt, device, groups, ranges, *, top_one=False):
+def score(tt, device, groups, ranges, *, top_one=False, defer_sync=False):
     inputs, program = score_program(tt, device, groups, ranges, top_one=top_one)
     tt.generic_op(inputs, program)
-    tt.synchronize_device(device)
+    if not defer_sync:
+        tt.synchronize_device(device)
     return inputs, program

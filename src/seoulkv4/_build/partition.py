@@ -158,7 +158,9 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
     )
 
 
-def emit_buckets(tt, device, buckets, tokens, centroids, memberships, *, r0, ranges):
+def emit_buckets(
+    tt, device, buckets, tokens, centroids, memberships, *, r0, ranges, defer_sync=False
+):
     jobs = []
     for i, first, last in ranges:
         b = buckets[i]
@@ -191,4 +193,5 @@ def emit_buckets(tt, device, buckets, tokens, centroids, memberships, *, r0, ran
         scalars=dict(r0=r0),
         jobs=jobs,
         scratch=640,
+        defer_sync=defer_sync,
     )

@@ -57,17 +57,24 @@ def build_cell(
             initial,
             slices[start : start + batch_size],
             iterations=local_iters,
+            defer_sync=True,
         )
-        emit_buckets(
-            tt,
-            device,
-            buckets,
-            tokens,
-            centroids,
-            memberships,
-            r0=r0,
-            ranges=leaf_batches.row_ranges(device, [b.size for b in buckets]),
-        )
+        try:
+            emit_buckets(
+                tt,
+                device,
+                buckets,
+                tokens,
+                centroids,
+                memberships,
+                r0=r0,
+                ranges=leaf_batches.row_ranges(device, [b.size for b in buckets]),
+                defer_sync=True,
+            )
+        finally:
+            # Most per-bucket buffers are passed by address only.
+            tt.synchronize_device(device)
+        del buckets
     if offset != n or leaf != nc:
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
     return dict(

@@ -151,16 +151,16 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     return io, program
 
 
-def launch(tt, device, body, tensors, **options):
+def launch(tt, device, body, tensors, *, defer_sync=False, **options):
     io, program = dataflow_program(tt, device, body, tensors, **options)
     tt.generic_op(io, program)
-    # Initial build primitives are synchronous. Keep scratch inputs alive until
-    # consumption completes before the allocator can recycle temporary buffers.
-    tt.synchronize_device(device)
+    # A deferred caller owns every operand until its enclosing queue fence.
+    if not defer_sync:
+        tt.synchronize_device(device)
     return program
 
 
-def repeat_rounds(tt, device, programs, count, *, last_program=None):
+def repeat_rounds(tt, device, programs, count, *, last_program=None, defer_sync=False):
     if count <= 0 and last_program is None:
         return
     # One in-order command queue enforces Lloyd's score -> update dependency.
@@ -172,4 +172,5 @@ def repeat_rounds(tt, device, programs, count, *, last_program=None):
         if last_program is not None:
             tt.generic_op(*last_program)
     finally:
-        tt.synchronize_device(device)
+        if not defer_sync:
+            tt.synchronize_device(device)
