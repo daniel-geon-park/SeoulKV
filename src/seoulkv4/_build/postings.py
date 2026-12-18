@@ -5,29 +5,57 @@ from dataclasses import dataclass
 from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
+HISTOGRAM_BATCH = 16
 HISTO = r"""
-const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),base=get_write_ptr(BUILD_SCRATCH);
-auto lab=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto inv0=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
-auto inv1=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+128);
-auto count=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+192);
-uint32_t error=0;
-for(uint32_t c=0;c<nc;++c)count[c]=0;
-for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,memberships),base,64);noc_async_read_barrier();
-    uint32_t a=lab[0],b=lab[1];
-    if(a>=nc || b>=nc || a==b){error=1;continue;}
-    noc_async_read(get_noc_addr(a/16,inverse),base+64,64);
-    noc_async_read(get_noc_addr(b/16,inverse),base+128,64);noc_async_read_barrier();
-    lab[0]=inv0[a%16];lab[1]=inv1[b%16];
-    ++count[lab[0]];++count[lab[1]];
-    noc_async_write(base,get_noc_addr(r,remapped),64);noc_async_write_barrier();
+const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
+constexpr uint32_t batch = get_compile_time_arg_val(BUILD_CT_BATCH);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t lut = base + batch*64, counters = lut + batch*128;
+auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+auto inv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lut);
+auto count = reinterpret_cast<tt_l1_ptr uint32_t*>(counters);
+uint32_t error = 0;
+// Issue local zero-page transfers instead of clearing all centroid counts
+// with one scalar store per centroid. The first read barrier covers them.
+for (uint32_t d = 0; d < nc*4; d += MEM_ZEROS_SIZE) {
+    uint32_t n = nc*4 - d;
+    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), counters+d,
+                   n < MEM_ZEROS_SIZE ? n : MEM_ZEROS_SIZE);
 }
-noc_async_write(base+192,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),partials),nc*4);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
+    const uint32_t n = last-r < batch ? last-r : batch;
+    for (uint32_t i = 0; i < n; ++i)
+        noc_async_read(get_noc_addr(r+i, memberships), base + 64*i, 64);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t a = ids[16*i], b = ids[16*i+1];
+        if (a >= nc || b >= nc || a == b) {
+            error = 1;
+            continue;
+        }
+        noc_async_read(get_noc_addr(a/16, inverse), lut + 128*i, 64);
+        noc_async_read(get_noc_addr(b/16, inverse), lut + 128*i + 64, 64);
+    }
+    noc_async_read_barrier();
+    if (error) break;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t a = inv[32*i + ids[16*i]%16];
+        uint32_t b = inv[32*i + 16 + ids[16*i+1]%16];
+        ids[16*i] = a;
+        ids[16*i+1] = b;
+        ++count[a];
+        ++count[b];
+        noc_async_write(base + 64*i, get_noc_addr(r+i, remapped), 64);
+    }
+    noc_async_write_barrier();
+}
+const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
+noc_async_write(counters, get_noc_addr(worker, partials), nc*4);
+for (uint32_t d = 0; d < 16; ++d) ids[d] = 0;
+ids[0] = error;
+noc_async_write(base, get_noc_addr(worker, errors), 64);
 noc_async_write_barrier();
-for(uint32_t d=0;d<16;++d){lab[d]=0;}
-lab[0]=error;
-noc_async_write(base,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),errors),64);noc_async_write_barrier();
 """
 
 # Disjoint 128-centroid slabs keep the original worker order inside each list.
@@ -204,11 +232,11 @@ def histogram_program(tt, device, memberships, inverse, nc):
             errors=errors,
         ),
         pages=dict(memberships=64, inverse=64, partials=nc * 4, remapped=64, errors=64),
-        scalars=dict(nc=nc),
+        scalars=dict(nc=nc, batch=HISTOGRAM_BATCH),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        # Three 64-byte input pages and one uint32 counter per centroid.
+        # Three 64-byte pages per token and one uint32 counter per centroid.
         # The other RISC also needs its own scratch in the combined program.
-        scratch=3 * 64 + nc * 4,
+        scratch=HISTOGRAM_BATCH * 3 * 64 + nc * 4,
         writer_only=True,
     )
     return Histogram(partials, errors, remapped), program
