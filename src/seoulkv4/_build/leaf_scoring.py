@@ -62,12 +62,6 @@ inline sfpi::vUInt ordered_score(sfpi::vUInt bits) {
     return bits ^ mask;
 }
 
-inline sfpi::vUInt score_bits(sfpi::vUInt ordered) {
-    sfpi::vUInt mask = 0xffffffffu;
-    v_if (sfpi::as<sfpi::vInt>(ordered) < 0) { mask = 0x80000000u; } v_endif;
-    return ordered ^ mask;
-}
-
 // SFPI integer comparisons use signed differences. Compare bounded halves
 // separately so opposite-sign FP32 scores cannot overflow that difference.
 inline sfpi::vBool higher(sfpi::vUInt lhs, sfpi::vUInt rhs) {
@@ -79,7 +73,7 @@ inline sfpi::vBool higher(sfpi::vUInt lhs, sfpi::vUInt rhs) {
 // the last incomplete face and any missing faces before comparing lanes.
 inline void mask_tail(uint32_t live) {
     const sfpi::vUInt invalid = 0xff800000u;
-    for (uint32_t band = live / 16; band < (live > 64 ? 8u : 4u); ++band) {
+    for (uint32_t band = live / 16; band < 4; ++band) {
         const uint32_t col = band * 16;
         for (uint32_t half = 0; half < 2; ++half) {
             const uint32_t base = (band / 2) * 32 + (band % 2) * 8 + half * 16;
@@ -101,7 +95,6 @@ inline void mask_tail(uint32_t live) {
     }
 }
 
-#if LEAF_TOP_ONE
 // A subvector holds the eight even (or odd) columns of one key.
 // Compare both the score and the original ID as rotations change tie order.
 template <uint32_t distance>
@@ -125,90 +118,124 @@ inline __attribute__((always_inline)) void reduce_row(uint32_t i) {
     sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
 }
 
-// Keep tile 2 live across all centroid pairs. Tiles 0 and 1 are the
-// next pair of FP32 accumulators, so clear them before reusing Dst.
-inline void accumulate_winners(uint32_t first, uint32_t last) {
+// Tile 2 holds the best ordered score and its band offset per lane.
+// Tile 3 holds the second-best pair only during spill-2 assignment.
+// SFPI 7.71 needs constant Dst addresses in these predicated operations.
+inline __attribute__((always_inline)) void merge_row(uint32_t i) {
+    reduce_row<0>(i);
+    reduce_row<1>(i);
+    reduce_row<2>(i);
+    reduce_row<4>(i);
+}
+
+inline __attribute__((always_inline)) void finish_row(uint32_t i) {
+    sfpi::vUInt lane = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u;
+    #pragma GCC unroll 2
+    for (uint32_t p = 0; p < 2; ++p) {
+        sfpi::vUInt ai = sfpi::dst_reg[72+i+p].mode<sfpi::DataLayout::U32>();
+        ai = ai + lane + p;
+        sfpi::dst_reg[72+i+p].mode<sfpi::DataLayout::U32>() = ai;
+#if !LEAF_TOP_ONE
+        // The parity merge overwrites even lanes. Save them in the now
+        // idle first matrix tile before broadcasting the global winner.
+        sfpi::vUInt a = sfpi::dst_reg[64+i+p].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[i+p].mode<sfpi::DataLayout::U32>() = a;
+        sfpi::dst_reg[8+i+p].mode<sfpi::DataLayout::U32>() = ai;
+#endif
+    }
+    merge_row(i);
+#if !LEAF_TOP_ONE
+    // Only the lane owning the winner may promote its runner-up. The
+    // next horizontal maximum then includes every possible second ID.
+    #pragma GCC unroll 2
+    for (uint32_t p = 0; p < 2; ++p) {
+        sfpi::vUInt a = sfpi::dst_reg[i+p].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt ai = sfpi::dst_reg[8+i+p].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt winner = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt second = sfpi::dst_reg[104+i+p].mode<sfpi::DataLayout::U32>();
+        v_if (ai == winner) {
+            a = sfpi::dst_reg[96+i+p].mode<sfpi::DataLayout::U32>();
+            ai = second + (sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u) + p;
+        } v_endif;
+        sfpi::dst_reg[64+i+p].mode<sfpi::DataLayout::U32>() = a;
+        sfpi::dst_reg[32+i+p].mode<sfpi::DataLayout::U32>() = ai;
+    }
+#endif
+    sfpi::vUInt id = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+    // The FP32 packer preserves finite mantissas, including ID zero.
+    sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | id;
+#if !LEAF_TOP_ONE
+    #pragma GCC unroll 2
+    for (uint32_t p = 0; p < 2; ++p) {
+        sfpi::vUInt ai = sfpi::dst_reg[32+i+p].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[72+i+p].mode<sfpi::DataLayout::U32>() = ai;
+    }
+    merge_row(i);
+    sfpi::vUInt runner = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+    sfpi::dst_reg[i+1].mode<sfpi::DataLayout::U32>() = 0x3f800000u | runner;
+#endif
+}
+
+// Hold winners across all centroid pairs. Clear only the matrix tiles
+// between pairs. Each lane sees IDs in ascending order so equality keeps
+// the earlier candidate until the horizontal merge.
+inline void accumulate_winners(uint32_t first, uint32_t remaining) {
     if (first == 0) {
         #pragma GCC unroll 32
-        for (uint32_t v = 0; v < 32; ++v)
+        for (uint32_t v = 0; v < 32; ++v) {
             sfpi::dst_reg[64+v] = 0.f;
+#if !LEAF_TOP_ONE
+            sfpi::dst_reg[96+v] = 0.f;
+#endif
+        }
     }
-        #pragma GCC unroll 2
+    #pragma GCC unroll 2
     for (uint32_t half = 0; half < 2; ++half) {
         #pragma GCC unroll 8
         for (uint32_t v = 0; v < 8; ++v) {
             const uint32_t i = half * 16 + v;
             sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
             sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
-            // IDs within a lane arrive in ascending order.
+#if !LEAF_TOP_ONE
+            sfpi::vUInt b = sfpi::dst_reg[96+i].mode<sfpi::DataLayout::U32>();
+            sfpi::vUInt bi = sfpi::dst_reg[104+i].mode<sfpi::DataLayout::U32>();
+#endif
             #pragma GCC unroll 4
             for (uint32_t j = 0; j < 4; ++j) {
                 const uint32_t addr = i + 32*(j/2) + 8*(j%2);
                 sfpi::vUInt x = ordered_score(sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>());
                 v_if (higher(x, a)) {
+#if !LEAF_TOP_ONE
+                    b = a;
+                    bi = ai;
+#endif
                     a = x;
                     ai = sfpi::vUInt(first) + 16*j;
+#if !LEAF_TOP_ONE
+                } v_elseif (higher(x, b)) {
+                    b = x;
+                    bi = sfpi::vUInt(first) + 16*j;
+#endif
                 } v_endif;
                 sfpi::dst_reg[addr] = 0.f;
             }
             sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
             sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
+#if !LEAF_TOP_ONE
+            sfpi::dst_reg[96+i].mode<sfpi::DataLayout::U32>() = b;
+            sfpi::dst_reg[104+i].mode<sfpi::DataLayout::U32>() = bi;
+#endif
         }
     }
-    if (last) {
+    if (remaining <= 64) {
         #pragma GCC unroll 2
         for (uint32_t half = 0; half < 2; ++half) {
             #pragma GCC unroll 4
-            for (uint32_t v = 0; v < 8; v += 2) {
-                const uint32_t i = half*16 + v;
-                sfpi::vUInt lane = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u;
-                sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
-                sfpi::vUInt bi = sfpi::dst_reg[73+i].mode<sfpi::DataLayout::U32>();
-                sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai + lane;
-                sfpi::dst_reg[73+i].mode<sfpi::DataLayout::U32>() = bi + lane + 1u;
-                reduce_row<0>(i);
-                reduce_row<1>(i);
-                reduce_row<2>(i);
-                reduce_row<4>(i);
-                sfpi::vUInt id = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
-                sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | id;
-            }
+            for (uint32_t v = 0; v < 8; v += 2)
+                finish_row(half*16 + v);
         }
     }
 }
-#else
-inline void best_group(uint32_t columns) {
-    // A lane competes over offsets 0, 16, ... 48 (or 112 for four tiles).
-    // Visit IDs in order, retaining the writer's FP32 ordering including signed zero.
-    for (uint32_t face = 0; face < 2; ++face) {
-        #pragma GCC unroll 8
-        for (uint32_t v = 0; v < 8; ++v) {
-            const uint32_t i = 16 * face + v;
-            sfpi::vUInt a = ordered_score(sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>());
-            sfpi::vUInt b = ordered_score(sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>());
-            sfpi::vUInt ai = 0, bi = 16;
-            v_if (higher(b, a)) {
-                sfpi::vUInt tmp = a;
-                a = b; b = tmp; ai = 16; bi = 0;
-            } v_endif;
-            #pragma GCC unroll 2
-            for (uint32_t j = 0; j < 2; ++j) {
-                sfpi::vUInt x = ordered_score(sfpi::dst_reg[32+i+8*j].mode<sfpi::DataLayout::U32>());
-                v_if (higher(x, a)) {
-                    b = a; bi = ai; a = x; ai = 32 + 16*j;
-                } v_elseif (higher(x, b)) {
-                    b = x; bi = 32 + 16*j;
-                } v_endif;
-            }
-            sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = score_bits(a);
-            sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>() = score_bits(b);
-            // Embed IDs in finite FP32 mantissas to carry them through the score packer.
-            sfpi::dst_reg[32+i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
-            sfpi::dst_reg[32+i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | bi;
-        }
-    }
-}
-#endif
 }
 #endif
 void kernel_main() {
@@ -220,55 +247,30 @@ void kernel_main() {
     MATH(SFPU_UNARY_INIT(unused));
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
         cb_wait_front(keys, 8);
-#if LEAF_TOP_ONE
         cb_reserve_back(score, 1);
         tile_regs_acquire();
-#endif
         for (uint32_t c = 0; c < columns;) {
             const uint32_t remaining = leaves - c * 32;
             constexpr uint32_t group = 64;
             const uint32_t ntiles = remaining >= group ? group/32 : (remaining+31)/32;
-            // Each group publishes one page for top-1 or two for top-2,
-            // even at the tail, so records never straddle a CB wrap.
-#if !LEAF_TOP_ONE
-            cb_reserve_back(score, LEAF_SCORE_PAGES);
-            tile_regs_acquire();
-#endif
             for (uint32_t t = 0; t < ntiles; ++t) {
                 cb_wait_front(centers, 8);
                 for (uint32_t k = 0; k < 8; ++k) matmul_tiles(keys, centers, k, k, t);
                 cb_pop_front(centers, 8);
             }
-#if LEAF_TOP_ONE
             if (remaining < group) {
                 MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
             }
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
-                accumulate_winners,0,VectorMode::None,c*32,remaining <= group));
+                accumulate_winners,0,VectorMode::None,c*32,remaining));
             reconfig_data_format<SrcOrder::Reverse>(keys, centers);
-#else
-            if (remaining > 32) {
-                if (remaining < group) {
-                    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
-                }
-                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,best_group,0,VectorMode::None,group));
-                reconfig_data_format<SrcOrder::Reverse>(keys, centers);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t t = 0; t < (LEAF_TOP_ONE ? 1u : ntiles); ++t) pack_tile(t, score);
-            tile_regs_release();
-            cb_push_back(score, LEAF_SCORE_PAGES);
-#endif
             c += ntiles;
         }
-#if LEAF_TOP_ONE
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, score);
         tile_regs_release();
         cb_push_back(score, 1);
-#endif
         cb_pop_front(keys, 8);
     }
 }
@@ -294,48 +296,17 @@ void kernel_main() {
                 noc_async_read(get_noc_addr(b*rows+r, output), base+(rows+r)*page, page);
             noc_async_read_barrier();
         }
-#if LEAF_TOP_ONE
         cb_wait_front(SKV4_CB_SCORE, 1);
         auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
         for (uint32_t r = 0; r < count; ++r) {
-            labels[r*16] = tile[(r/16)*512+(r%16)*16] & 0xffffu;
+            const uint32_t row = (r/16)*512 + (r%16)*16;
+            labels[r*16] = tile[row] & 0xffffu;
+#if !LEAF_TOP_ONE
+            labels[r*16+1] = live > 1 ? tile[row+1] & 0xffffu : 0;
+#endif
             if (track) labels[r*16+2] = labels[(rows+r)*16];
         }
         cb_pop_front(SKV4_CB_SCORE, 1);
-#else
-        uint32_t best[rows] = {}, second[rows] = {};
-        for (uint32_t r = 0; r < count; ++r) labels[16*r] = labels[16*r+1] = 0;
-        for (uint32_t first = 0; first < live;) {
-            constexpr uint32_t lanes = LEAF_TOP_ONE ? 16 : 32;
-            const bool reduced = live - first > lanes;
-            cb_wait_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
-            auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
-            const uint32_t cols = reduced ? lanes : live - first;
-            for (uint32_t r = 0; r < count; ++r) {
-                uint32_t a = best[r], s = second[r], ai = labels[r*16], si = labels[r*16+1];
-                const uint32_t row = (r/16)*512 + (r%16)*16;
-                for (uint32_t c = 0; c < cols; ++c) {
-                    const uint32_t offset = row + (c/16)*256 + c%16;
-                    const uint32_t bits = tile[offset];
-                    const uint32_t value = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
-#if LEAF_TOP_ONE
-                    if (value < a) continue;
-                    const uint32_t id = reduced ? first + c + (tile[offset+256] & 127u) : first + c;
-                    if (value > a || id < ai) { a = value; ai = id; }
-#else
-                    if (value < s) continue;
-                    const uint32_t id = reduced
-                        ? first + c%16 + (tile[1024 + offset] & 63u) : first + c;
-                    if (value > a || (value == a && id < ai)) { s=a; si=ai; a=value; ai=id; }
-                    else if (value > s || (value == s && id < si)) { s=value; si=id; }
-#endif
-                }
-                best[r]=a; second[r]=s; labels[r*16]=ai; labels[r*16+1]=si;
-            }
-            cb_pop_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
-            first += LEAF_TOP_ONE ? 128 : 64;
-        }
-#endif
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, get_noc_addr(b*rows+r, output), page);
         noc_async_write_barrier();
@@ -381,7 +352,6 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
         return tt.KernelDescriptor(
             kernel_source=(
                 f"#define LEAF_TOP_ONE {int(top_one)}\n"
-                f"#define LEAF_SCORE_PAGES {1 if top_one else 2}\n"
                 + HEADER + source
             ),
             source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
