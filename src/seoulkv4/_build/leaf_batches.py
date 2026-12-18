@@ -21,13 +21,17 @@ auto send = [&](uint32_t word) {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb)) = word;
     cb_push_back(tag_cb, 1);
 };
-// Even an idle paired writer must terminate its compute stream.
-if (!n) { send(0); return; }
+// The same queue carries a scatter terminator, then a rescale header.
+// Every stream, even an idle writer, must participate in both phases.
+auto empty_stream = [&]() {
+    send(0);
+    send(0);
+};
+if (!n) { empty_stream(); return; }
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
 const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
-auto mean = reinterpret_cast<tt_l1_ptr float*>(tile_addr + 8*2048);
-auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(mean + dim);
+auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr + 8*2048);
 const uint32_t id_addr = reinterpret_cast<uint32_t>(counts + width);
 const uint32_t row_addr = id_addr + batch_rows*64;
 auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(id_addr);
@@ -48,7 +52,7 @@ for (uint32_t r = 0; r < n; r += batch_rows) {
         if (old-first < width) dirty |= 1u << (old-first);
     }
 }
-if (!dirty) { send(0); return; }
+if (!dirty) { empty_stream(); return; }
 
 // Prepend in reverse order to retain the original FP32 reduction order.
 // Each nibble selects a row within a quartet and marks its final shard member.
@@ -84,12 +88,28 @@ for (uint32_t g = 0; g < 8; ++g) {
         }
         noc_async_read_barrier();
         cb_push_back(input_cb, 1);
-        send(word | (r == n ? quartet_end : 0u));
+        if (r == n) {
+            // The four 3-bit exponents above the row tags encode the
+            // count when it is a power of two. Other sums pass through.
+            word |= quartet_end;
+            for (uint32_t f = 0; f < 4; ++f) {
+                const uint32_t m = counts[g*4+f];
+                if (dyadic(m)) word |= uint32_t(__builtin_ctz(m)) << (16+3*f);
+            }
+        }
+        send(word);
     }
 }
 send(0);
-if (!groups) return;
-cb_wait_front(sum_cb, groups);
+if (!groups) { send(0); return; }
+// Every group yields two tiles, sums (or exact means) then squares.
+cb_wait_front(sum_cb, 2*groups);
+cb_reserve_back(tag_cb, 1);
+auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
+scales[0] = groups;
+for (uint32_t i = 1; i <= 4*groups; ++i) scales[i] = 0;
+cb_reserve_back(mean_cb, groups);
+auto means = reinterpret_cast<tt_l1_ptr float*>(get_write_ptr(mean_cb));
 auto sums = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(sum_cb));
 const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
 if (pack_tiles) {
@@ -102,15 +122,35 @@ auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
 for (uint32_t c = 0; c < width; ++c) {
     const uint32_t members = counts[c];
     if (!members) continue;  // Empty and unchanged centroids stay in place.
-    const auto src = sums + (loc[c/4]*4 + c%4)*dim;
+    const auto src = sums + (loc[c/4]*8 + c%4)*dim;
+    const uint32_t dest = loc[c/4]*4 + c%4;
+    auto mean = means + dest*dim;
     float norm = 0;
-    for (uint32_t d = 0; d < dim; ++d) {
-        mean[d] = src[d] / float(members);
-        norm += mean[d] * mean[d];
+    // Keep the coordinate order of the scalar norm in both cases.
+    if (dyadic(members)) {
+        for (uint32_t d = 0; d < dim; ++d) {
+            mean[d] = src[d];
+            norm += src[4*dim+d];
+        }
+    } else {
+        for (uint32_t d = 0; d < dim; ++d) {
+            mean[d] = src[d] / float(members);
+            norm += mean[d] * mean[d];
+        }
     }
-    const float inv = invnorm(norm, 1e-12f);
+    FloatWord inv;
+    inv.f = invnorm(norm, 1e-12f);
+    scales[1 + dest] = inv.u;
+}
+cb_push_back(mean_cb, groups);
+cb_push_back(tag_cb, 1);
+cb_wait_front(out_cb, groups);
+auto results = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(out_cb));
+for (uint32_t c = 0; c < width; ++c) {
+    if (!counts[c]) continue;
+    const auto res = results + (loc[c/4]*4 + c%4)*dim;
     for (uint32_t d = 0; d < dim; ++d)
-        row[d] = to_bf16(mean[d] * inv);
+        row[d] = uint16_t(res[d]);
     if (pack_tiles) {
         for (uint32_t face = 0; face < dim / 16; ++face) {
             const uint32_t pos = (face/2)*512 + (c/16)*256 + (face%2)*128 + (c%16)*8;
@@ -125,7 +165,8 @@ if (pack_tiles) {
         noc_async_write(tile_addr+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
     noc_async_write_barrier();
 }
-cb_pop_front(sum_cb, groups);
+cb_pop_front(sum_cb, 2*groups);
+cb_pop_front(out_cb, groups);
 """
 )
 
@@ -221,10 +262,9 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             defer_sync=defer_sync,
             compute=leaf_reduce.compute(bool(writers)),
             compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
-            # 8 BF16 tiles, FP32 mean, counts, 16 labels, one BF16 row,
+            # 8 BF16 tiles, counts, 16 labels, one BF16 row,
             # and two uint16 arrays for the ordered stream.
             scratch=8 * 2048
-            + 1024
             + 128
             + 16 * 64
             + 512

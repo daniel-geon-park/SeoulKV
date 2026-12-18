@@ -1,4 +1,4 @@
-"""Ordered FP32 scatter-add for compact, shard-tagged leaf key rows."""
+"""Ordered FP32 scatter-add and rescaling for shard-tagged leaf key rows."""
 
 from enum import IntEnum
 
@@ -13,18 +13,26 @@ class StreamCB(IntEnum):
     WRITER_KEYS = 5
     WRITER_TAGS = 6
     WRITER_SUMS = 7
+    READER_MEANS = 8
+    WRITER_MEANS = 9
+    READER_OUTPUT = 10
+    WRITER_OUTPUT = 11
 
 
 def buffers(tt, paired):
-    # One RISC may finish submitting all eight quartets before it consumes
-    # any results. Keep every sum page available to avoid a circular wait.
-    for keys, tags, sums in (
-        (StreamCB.READER_KEYS, StreamCB.READER_TAGS, StreamCB.READER_SUMS),
-        (StreamCB.WRITER_KEYS, StreamCB.WRITER_TAGS, StreamCB.WRITER_SUMS),
+    # A RISC submits all eight quartets before waiting for results.
+    # Provision all output pages to avoid a circular wait.
+    cb = StreamCB
+    for keys, tags, sums, means, out in (
+        (cb.READER_KEYS, cb.READER_TAGS, cb.READER_SUMS, cb.READER_MEANS, cb.READER_OUTPUT),
+        (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_SUMS, cb.WRITER_MEANS, cb.WRITER_OUTPUT),
     ):
         yield keys, tt.bfloat16, 2048, 4
         yield tags, tt.uint32, 4096, 4
-        yield sums, tt.float32, 4096, 8
+        yield sums, tt.float32, 4096, 16
+        # Preserve all FP32 mean bits across UNPACK.
+        yield means, tt.uint32, 4096, 8
+        yield out, tt.float32, 4096, 8
         if not paired:
             break
 
@@ -45,6 +53,9 @@ constexpr bool writer = BUILD_SCRATCH == {int(BuildCB.WRITER_SCRATCH)};
 constexpr uint32_t input_cb = writer ? SKV4_CB_WRITER_KEYS : SKV4_CB_READER_KEYS;
 constexpr uint32_t tag_cb = writer ? SKV4_CB_WRITER_TAGS : SKV4_CB_READER_TAGS;
 constexpr uint32_t sum_cb = writer ? SKV4_CB_WRITER_SUMS : SKV4_CB_READER_SUMS;
+constexpr uint32_t mean_cb = writer ? SKV4_CB_WRITER_MEANS : SKV4_CB_READER_MEANS;
+constexpr uint32_t out_cb = writer ? SKV4_CB_WRITER_OUTPUT : SKV4_CB_READER_OUTPUT;
+auto dyadic = [](uint32_t n) { return n && n <= 128 && !(n & (n-1)); };
 """
 )
 
@@ -68,6 +79,7 @@ namespace ckernel::sfpu {
 inline void scatter(uint32_t codes, uint32_t reset) {
     // Dst tile 0 holds up to four packed keys. Tile 1 holds shard sums,
     // tile 2 the totals. One 256-coordinate row occupies a whole face.
+    const uint32_t tag = codes;
     if (reset) {
         for (uint32_t tile = 1; tile <= 2; ++tile) {
             #pragma GCC unroll 8
@@ -89,6 +101,39 @@ inline void scatter(uint32_t codes, uint32_t reset) {
                 sfpi::dst_reg[64+dest+j] = s + p;
                 sfpi::dst_reg[32+dest+j] = 0.f;
             }
+        }
+    }
+    if (tag & quartet_end) {
+        // Power-of-two divisors have exact FP32 reciprocals. Keep other
+        // totals intact for the writer's original correctly rounded division.
+        for (uint32_t f = 0; f < 4; ++f) {
+            const uint32_t shift = (tag >> (16+3*f)) & 7;
+            const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(
+                sfpi::vUInt(0x3f800000u - (shift << 23)));
+            #pragma GCC unroll 8
+            for (uint32_t j = 0; j < 8; ++j) {
+                sfpi::vFloat sum = sfpi::dst_reg[64+8*f+j];
+                sfpi::vFloat mean = sum * scale;
+                sfpi::dst_reg[64+8*f+j] = mean;
+                sfpi::dst_reg[32+8*f+j] = mean * mean;
+            }
+        }
+    }
+}
+
+inline void normalize_rows(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+    uint32_t scales[] = {v0, v1, v2, v3};
+    for (uint32_t f = 0; f < 4; ++f) {
+        sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(scales[f]));
+        #pragma GCC unroll 8
+        for (uint32_t j = 0; j < 8; ++j) {
+            sfpi::vFloat x = sfpi::dst_reg[8*f+j];
+            // Match to_bf16 for finite normalized coordinates. Carry the
+            // rounded BF16 bits in a normal FP32 word's low half through PACK.
+            sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x * scale);
+            u = u + 0x7fffu + (sfpi::shft(u, -16) & 1u);
+            sfpi::dst_reg[8*f+j].mode<sfpi::DataLayout::U32>() =
+                0x3f800000u | sfpi::shft(u, -16);
         }
     }
 }
@@ -118,12 +163,39 @@ inline void consume() {
             cb_pop_front(tags, 1);
         }
         tile_regs_commit();
-        cb_reserve_back(output, 1);
+        cb_reserve_back(output, 2);
         tile_regs_wait();
         pack_tile(2, output);
+        pack_tile(1, output);
+        tile_regs_release();
+        cb_push_back(output, 2);
+    }
+}
+
+template<uint32_t input, uint32_t tags, uint32_t output>
+inline void rescale() {
+    cb_wait_front(tags, 1);
+    const uint32_t groups = read_tile_value(tags, 0, 0);
+    for (uint32_t i = 0; i < groups; ++i) {
+        // read_tile_value uses mailboxes shared by all three TRISCs.
+        [[maybe_unused]] const uint32_t a = read_tile_value(tags, 0, 4*i+1);
+        [[maybe_unused]] const uint32_t b = read_tile_value(tags, 0, 4*i+2);
+        [[maybe_unused]] const uint32_t c = read_tile_value(tags, 0, 4*i+3);
+        [[maybe_unused]] const uint32_t d = read_tile_value(tags, 0, 4*i+4);
+        cb_wait_front(input, 1);
+        tile_regs_acquire();
+        copy_tile(input, 0, 0);
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+            normalize_rows, 0, VectorMode::None, a, b, c, d));
+        tile_regs_commit();
+        cb_pop_front(input, 1);
+        cb_reserve_back(output, 1);
+        tile_regs_wait();
+        pack_tile(0, output);
         tile_regs_release();
         cb_push_back(output, 1);
     }
+    cb_pop_front(tags, 1);
 }
 
 void kernel_main() {
@@ -132,6 +204,11 @@ void kernel_main() {
     consume<SKV4_CB_READER_KEYS, SKV4_CB_READER_TAGS, SKV4_CB_READER_SUMS>();
 #if LEAF_PAIRED
     consume<SKV4_CB_WRITER_KEYS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_SUMS>();
+#endif
+    copy_tile_to_dst_init_short_with_dt(SKV4_CB_READER_KEYS, SKV4_CB_READER_MEANS);
+    rescale<SKV4_CB_READER_MEANS, SKV4_CB_READER_TAGS, SKV4_CB_READER_OUTPUT>();
+#if LEAF_PAIRED
+    rescale<SKV4_CB_WRITER_MEANS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_OUTPUT>();
 #endif
 }
 """
