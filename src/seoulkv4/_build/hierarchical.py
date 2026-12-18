@@ -73,6 +73,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10):
     slices.sort(key=lambda item: item[2])
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
+    slots = leaf_batches.workspace(tt, device, slices, batch_size)
     for start in range(0, len(slices), batch_size):
         buckets = leaf_batches.fit(
             tt,
@@ -80,6 +81,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10):
             bucketed,
             initial,
             slices[start : start + batch_size],
+            slots=slots,
             iterations=local_iters,
             defer_sync=True,
         )

@@ -6,6 +6,9 @@ from . import kmeans, leaf_reduce, leaf_scoring
 from .dm import allocate, launch, repeat_rounds
 from .tiling import TILE_OPERANDS
 
+# The bounded update keeps two uint16 arrays of this many rows in L1.
+MAX_NATIVE_ROWS = 8192
+
 UPDATE = (
     leaf_reduce.DATAFLOW
     + r"""
@@ -183,6 +186,41 @@ class Bucket:
     key_tiles: object = None
     track_changes: bool = False
     center_tiles: object = None
+    tiled: bool = False
+
+    @property
+    def padded_leaves(self):
+        return (self.leaves + 31) // 32 * 32
+
+
+def _tiles(tt, device, source):
+    return tt.allocate_tensor_on_device(
+        source.shape, tt.bfloat16, tt.TILE_LAYOUT, device, tt.DRAM_MEMORY_CONFIG
+    )
+
+
+def _buffers(tt, device, size, leaves):
+    keys = allocate(tt, device, size, 256, tt.bfloat16)
+    centers = allocate(tt, device, (leaves + 31) // 32 * 32, 256, tt.bfloat16)
+    return dict(
+        keys=keys,
+        centers=centers,
+        labels=allocate(tt, device, size, 16, tt.uint32),
+        key_tiles=_tiles(tt, device, keys) if size <= MAX_NATIVE_ROWS else None,
+        center_tiles=_tiles(tt, device, centers) if size <= MAX_NATIVE_ROWS else None,
+    )
+
+
+def workspace(tt, device, slices, batch_size):
+    """Reuse five interleaved tensors per slot through one head's batch fences."""
+    slots = []
+    for i in range(min(batch_size, len(slices))):
+        column = slices[i::batch_size]
+        rows = max(s[2] for s in column)
+        leaves = max(s[3] for s in column)
+        # Oversized buckets use a fallback that infers live rows from shape.
+        slots.append(_buffers(tt, device, rows, leaves) if rows <= MAX_NATIVE_ROWS else None)
+    return slots
 
 
 def update_batch(tt, device, buckets, *, defer_sync=False):
@@ -191,7 +229,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
     # reduction for those buckets, which have no persistent center tiles.
     native = []
     for bucket in buckets:
-        if bucket.size > 8192:
+        if bucket.size > MAX_NATIVE_ROWS:
             bucket.centers = kmeans.update(
                 tt,
                 device,
@@ -210,8 +248,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
     capacity = grid.x * grid.y
     work = []
     for bucket in buckets:
-        padded = int(bucket.centers.shape[-2])
-        assert padded % 32 == 0
+        padded = bucket.padded_leaves
         shards = min(capacity, (bucket.size + 255) // 256)
         for first in range(0, padded, 32):
             work.append(
@@ -345,17 +382,15 @@ def score_ranges(buckets, workers, *, top_one):
             yield i, rows * part // parts, rows * (part + 1) // parts
 
 
-def extract_keys(tt, device, bucketed, slices):
-    sizes = [size for _, _, size, _ in slices]
-    outputs = [allocate(tt, device, size, 256, tt.bfloat16) for size in sizes]
-    labels = [allocate(tt, device, size, 16, tt.uint32) for size in sizes]
+def extract_keys(tt, device, bucketed, buckets):
+    sizes = [b.size for b in buckets]
     work = [
         dict(
             first=first,
             last=last,
-            label_base=labels[i].buffer_address(),
-            offset=slices[i][0],
-            dest=outputs[i].buffer_address(),
+            label_base=buckets[i].labels.buffer_address(),
+            offset=buckets[i].offset,
+            dest=buckets[i].keys.buffer_address(),
         )
         for i, first, last in row_ranges(device, sizes)
     ]
@@ -363,29 +398,27 @@ def extract_keys(tt, device, bucketed, slices):
         tt,
         device,
         COPY_ROWS,
-        dict(keys=bucketed, output=outputs[0], label_rows=labels[0]),
+        dict(keys=bucketed, output=buckets[0].keys, label_rows=buckets[0].labels),
         pages=dict(keys=512, output=512, label_rows=64),
         scalars={},
         jobs=work,
         scratch=16 * 512 + 64,
     )
-    return outputs, labels
 
 
 def tile_operands(tt, device, buckets, *, defer_sync=False):
     operands = []
 
-    def tile_buffer(source):
-        dest = tt.allocate_tensor_on_device(
-            source.shape, tt.bfloat16, tt.TILE_LAYOUT, device, tt.DRAM_MEMORY_CONFIG
-        )
-        operands.append((source, dest, int(source.shape[-2])))
-        return dest
-
     for bucket in buckets:
+        if bucket.tiled:
+            continue
         if bucket.key_tiles is None:
-            bucket.key_tiles = tile_buffer(bucket.keys)
-            bucket.center_tiles = tile_buffer(bucket.centers)
+            bucket.key_tiles = _tiles(tt, device, bucket.keys)
+            bucket.center_tiles = _tiles(tt, device, bucket.centers)
+        # Tensor capacity can exceed the live range in a reused slot.
+        operands.append((bucket.keys, bucket.key_tiles, bucket.size))
+        operands.append((bucket.centers, bucket.center_tiles, bucket.padded_leaves))
+        bucket.tiled = True
     # Two operands per bucket may exceed the grid on smaller test devices.
     grid = device.compute_with_storage_grid_size()
     workers = grid.x * grid.y
@@ -420,7 +453,7 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
     """Score independent leaf buckets and select labels in worker-local SRAM."""
     native = []
     for bucket in buckets:
-        if bucket.size > 8192:
+        if bucket.size > MAX_NATIVE_ROWS:
             # Keep the tiled key workspace bounded for an unusually skewed bucket.
             bucket.labels = kmeans.assign(
                 tt, device, bucket.keys, bucket.centers, live=bucket.leaves
@@ -461,15 +494,12 @@ const auto dest = TensorAccessor(centroids_args, get_arg_val<uint32_t>(BUILD_RT_
 )
 
 
-def seed_buckets(tt, device, bucketed, initial, slices):
-    keys, labels = extract_keys(tt, device, bucketed, slices)
-    buckets = []
-    for (offset, leaf, size, leaves), rows, ids in zip(
-        slices, keys, labels, strict=True
-    ):
-        padded = (leaves + 31) // 32 * 32
-        centers = allocate(tt, device, padded, 256, tt.bfloat16)
-        buckets.append(Bucket(offset, leaf, size, leaves, rows, centers, labels=ids))
+def seed_buckets(tt, device, bucketed, initial, slices, slots):
+    buckets = [
+        Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3])))
+        for i, s in enumerate(slices)
+    ]
+    extract_keys(tt, device, bucketed, buckets)
     jobs = [
         dict(
             first=first,
@@ -480,14 +510,14 @@ def seed_buckets(tt, device, bucketed, initial, slices):
             cent_base=buckets[i].centers.buffer_address(),
         )
         for i, first, last in row_ranges(
-            device, [int(b.centers.shape[-2]) for b in buckets]
+            device, [b.padded_leaves for b in buckets]
         )
     ]
     launch(
         tt,
         device,
         GATHER_BUCKETS,
-        dict(keys=keys[0], indices=initial, centroids=buckets[0].centers),
+        dict(keys=buckets[0].keys, indices=initial, centroids=buckets[0].centers),
         pages=dict(keys=512, indices=64, centroids=512),
         scalars={},
         jobs=jobs,
@@ -496,12 +526,12 @@ def seed_buckets(tt, device, bucketed, initial, slices):
     return buckets
 
 
-def fit(tt, device, bucketed, initial, slices, *, iterations, defer_sync=False):
-    buckets = seed_buckets(tt, device, bucketed, initial, slices)
+def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=False):
+    buckets = seed_buckets(tt, device, bucketed, initial, slices, slots)
     active = [b for b in buckets if b.size >= b.leaves]
     # Large buckets allocate new labels on each pass. Only the bounded path
     # retains every address through the final spill assignment and emission.
-    queued = all(b.size <= 8192 for b in buckets)
+    queued = all(b.size <= MAX_NATIVE_ROWS for b in buckets)
     try:
         if active and iterations:
             for _ in range(iterations):
