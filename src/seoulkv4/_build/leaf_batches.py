@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import kmeans, leaf_reduce, leaf_scoring
+from . import kmeans, leaf_reduce, leaf_routes, leaf_scoring
 from .dm import allocate, launch, repeat_rounds
 from . import tiling
 from .tiling import TILE_OPERANDS
@@ -16,7 +16,7 @@ UPDATE = (
 // Each data mover owns one block of 32 centroids within a bucket.
 constexpr uint32_t dim = 256, width = 32, batch_rows = 16;
 const auto x = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
-const auto ids = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
+const auto owner_routes = TensorAccessor(routes_args, get_arg_val<uint32_t>(BUILD_RT_ROUTE_BASE), 64);
 const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
@@ -36,39 +36,41 @@ const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
 const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
 auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr + 8*2048);
-const uint32_t id_addr = reinterpret_cast<uint32_t>(counts + width);
-const uint32_t row_addr = id_addr + batch_rows*64;
-auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(id_addr);
+const uint32_t row_addr = reinterpret_cast<uint32_t>(counts + width);
 auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(row_addr);
 auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr + 512);
 auto links = owners + n;
-uint32_t dirty = get_arg_val<uint32_t>(BUILD_RT_TRACK) ? 0 : ~0u;
-for (uint32_t r = 0; r < n; r += batch_rows) {
-    const uint32_t size = n-r < batch_rows ? n-r : batch_rows;
-    for (uint32_t i = 0; i < size; ++i)
-        noc_async_read(get_noc_addr(r+i, ids), id_addr+i*64, 64);
+const uint32_t route_addr = row_addr + 512 + ((4*n+63)/64)*64;
+const auto packets = reinterpret_cast<const volatile tt_l1_ptr LeafRoute*>(route_addr);
+const uint32_t blocks = (n+31)/32;
+const uint32_t stride = get_arg_val<uint32_t>(BUILD_RT_GROUPS);
+uint32_t dirty = 0;
+for (uint32_t b = 0; b < blocks; b += batch_rows) {
+    const uint32_t end = b+batch_rows < blocks ? b+batch_rows : blocks;
+    for (uint32_t j = b; j < end; ++j)
+        noc_async_read(get_noc_addr(j*stride + first/width, owner_routes), route_addr + j*64, 64);
     noc_async_read_barrier();
-    for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t next = label[16*i], old = label[16*i+2];
-        owners[r+i] = next-first < width ? next-first : width;
-        if (next == old) continue;
-        if (next-first < width) dirty |= 1u << (next-first);
-        if (old-first < width) dirty |= 1u << (old-first);
-    }
+    for (uint32_t j = b; j < end; ++j) dirty |= packets[j].dirty;
 }
 if (!dirty) { empty_stream(); return; }
 
-// Prepend in reverse order to retain the original FP32 reduction order.
-// Each nibble selects a row within a quartet and marks its final shard member.
+// Only this owner's rows enter the linked lists. Walk them backwards so
+// prepending preserves FP32 summation order, including uneven shard cuts.
 uint32_t heads[8], loc[8];
 for (uint32_t g = 0; g < 8; ++g) heads[g] = n;
 for (uint32_t c = 0; c < width; ++c) counts[c] = 0;
-for (uint32_t w = shards; w > 0; --w) {
-    uint32_t seen = 0;
-    const uint32_t start = n*(w-1)/shards;
-    for (uint32_t r = n*w/shards; r > start;) {
-        const uint32_t c = owners[--r];
-        if (c >= width || !(dirty & (1u << c))) continue;
+uint32_t shard = shards-1, start = n*shard/shards, seen = 0;
+for (uint32_t b = blocks; b > 0;) {
+    const auto& page = packets[--b];
+    for (uint32_t bits = page.members; bits; bits &= bits-1) {
+        const uint32_t lane = 31 - __builtin_ctz(bits);
+        const uint32_t c = page.local_id[lane];
+        if (!(dirty & (1u << c))) continue;
+        const uint32_t r = b*32 + lane;
+        while (r < start) {
+            start = n*(--shard)/shards;
+            seen = 0;
+        }
         ++counts[c];
         owners[r] = valid_row | (c & 3) | ((seen & (1u << c)) ? 0 : shard_end);
         seen |= 1u << c;
@@ -188,6 +190,8 @@ class Bucket:
     track_changes: bool = False
     center_tiles: object = None
     tiled: bool = False
+    routes: object = None
+    routed_labels: object = None
 
     @property
     def padded_leaves(self):
@@ -207,13 +211,14 @@ def _buffers(tt, device, size, leaves):
         keys=keys,
         centers=centers,
         labels=allocate(tt, device, size, 16, tt.uint32),
+        routes=leaf_routes.workspace(tt, device, size, leaves) if size <= MAX_NATIVE_ROWS else None,
         key_tiles=_tiles(tt, device, keys) if size <= MAX_NATIVE_ROWS else None,
         center_tiles=_tiles(tt, device, centers) if size <= MAX_NATIVE_ROWS else None,
     )
 
 
 def workspace(tt, device, slices, batch_size):
-    """Reuse five interleaved tensors per slot through one head's batch fences."""
+    """Reuse interleaved tensors per slot through one head's batch fences."""
     slots = []
     for i in range(min(batch_size, len(slices))):
         column = slices[i::batch_size]
@@ -248,14 +253,21 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
     grid = device.compute_with_storage_grid_size()
     capacity = grid.x * grid.y
     work = []
+    sources = []
     for bucket in buckets:
+        routes = bucket.routes if bucket.routed_labels is bucket.labels else None
+        if routes is None:
+            if defer_sync:
+                raise ValueError("deferred update requires assignment and its live routing buffer")
+            routes = leaf_routes.from_labels(tt, device, bucket)
+        sources.append(routes)
         padded = bucket.padded_leaves
         shards = min(capacity, (bucket.size + 255) // 256)
         for first in range(0, padded, 32):
             work.append(
                 dict(
                     key_base=bucket.keys.buffer_address(),
-                    label_base=bucket.labels.buffer_address(),
+                    route_base=routes.buffer_address(),
                     tile_base=bucket.center_tiles.buffer_address()
                     if bucket.center_tiles is not None
                     else 0,
@@ -263,7 +275,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
                     rows=bucket.size,
                     shards=shards,
                     cfirst=first,
-                    track=int(bucket.track_changes),
+                    groups=padded // 32,
                 )
             )
     first = buckets[0]
@@ -272,7 +284,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
     # until every wave finishes, including outputs from earlier waves.
     witnesses = dict(
         keys=first.keys,
-        labels=first.labels,
+        routes=sources[0],
         tiles=next(
             (b.center_tiles for b in buckets if b.center_tiles is not None),
             first.centers,
@@ -293,20 +305,20 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             device,
             UPDATE,
             witnesses,
-            pages=dict(keys=512, labels=64, tiles=2048, output=512),
+            pages=dict(keys=512, routes=64, tiles=2048, output=512),
             scalars={},
             jobs=readers,
             writer_jobs=writers or None,
             defer_sync=defer_sync,
+            preamble=leaf_routes.HEADER,
             compute=leaf_reduce.compute(bool(writers)),
             compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
-            # 8 BF16 tiles, counts, 16 labels, one BF16 row,
-            # and two uint16 arrays for the ordered stream.
-            scratch=8 * 2048
-            + 128
-            + 16 * 64
-            + 512
-            + 64 * max((j["rows"] + 15) // 16 for j in wave),
+            # Tiles, counts, a BF16 row, two uint16 row lists, and one
+            # 64-byte membership page per block of 32 keys.
+            scratch=8 * 2048 + 128 + 512 + max(
+                64 * ((j["rows"] + 15) // 16 + (j["rows"] + 31) // 32)
+                for j in wave
+            ),
         )
 
         programs.append((list(witnesses.values()), program))
@@ -350,14 +362,14 @@ def row_ranges(device, sizes):
 
 
 def score_ranges(buckets, workers, *, top_one):
-    """Balance contiguous key tiles by the number of comparisons on BRISC."""
+    """Balance key tiles by a weight derived from the centroid span."""
     if len(buckets) > workers:
         raise ValueError("each leaf bucket requires at least one worker")
     if not buckets:
         return
 
-    # SFPU leaves at most one or two winners per lane, including the tail.
-    # Allow ten comparisons' worth of fixed work per row.
+    # Retain the validated schedule while moving selection into Dst.
+    # These are relative scheduling weights, not BRISC comparison counts.
     costs = []
     for bucket in buckets:
         groups, tail = divmod(bucket.leaves, 128 if top_one else 64)
@@ -472,6 +484,9 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
         bucket.track_changes = refining and bucket.labels is not None
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
+        if refining and bucket.routes is None:
+            bucket.routes = leaf_routes.workspace(tt, device, bucket.size, bucket.leaves)
+        bucket.routed_labels = bucket.labels if refining else None
         groups.append(
             leaf_scoring.ScoreGroup(
                 bucket.key_tiles,
@@ -480,6 +495,7 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
                 bucket.size,
                 bucket.leaves,
                 bucket.track_changes,
+                bucket.routes if refining else None,
             )
         )
     grid = device.compute_with_storage_grid_size()

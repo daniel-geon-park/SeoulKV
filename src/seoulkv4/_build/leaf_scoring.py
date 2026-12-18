@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 
+from . import leaf_routes
 from seoulkv4._kernels.common.argument_abi import layout
 from seoulkv4._kernels.common.cb_layout import cpp_defines
 from seoulkv4._kernels.common.core_ranges import core_ranges
@@ -13,10 +14,11 @@ class CB(IntEnum):
     CENTERS = 1
     SCORE = 2
     LABELS = 3
+    ROUTES = 4
 
 
 ARGS = layout(
-    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes"
+    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes", "routes"
 )
 HEADER = cpp_defines(CB) + ARGS.cpp_defines("LEAF")
 READER = r"""
@@ -276,14 +278,16 @@ void kernel_main() {
 }
 """
 
-WRITER = r"""
-#include "api/dataflow/dataflow_api.h"
+WRITER = '#include "api/dataflow/dataflow_api.h"\n' + leaf_routes.HEADER + r"""
 void kernel_main() {
     constexpr uint32_t rows = 32, page = 64;
     constexpr auto oa = TensorAccessorArgs<0>();
     const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(LEAF_OUTPUT), page);
     const uint32_t n = get_arg_val<uint32_t>(LEAF_ROWS);
     const uint32_t live = get_arg_val<uint32_t>(LEAF_LEAVES);
+    const uint32_t route_base = get_arg_val<uint32_t>(LEAF_ROUTES);
+    const auto routes = TensorAccessor(oa, route_base, page);
+    const uint32_t groups = (live + 31) / 32;
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const bool track = get_arg_val<uint32_t>(LEAF_TRACK_CHANGES);
@@ -307,6 +311,12 @@ void kernel_main() {
             if (track) labels[r*16+2] = labels[(rows+r)*16];
         }
         cb_pop_front(SKV4_CB_SCORE, 1);
+        if (route_base) {
+            const uint32_t addr = get_write_ptr(SKV4_CB_ROUTES);
+            route_rows(addr, groups, count, track, labels);
+            for (uint32_t g = 0; g < groups; ++g)
+                noc_async_write(addr+g*page, get_noc_addr(b*groups+g, routes), page);
+        }
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, get_noc_addr(b*rows+r, output), page);
         noc_async_write_barrier();
@@ -323,6 +333,7 @@ class ScoreGroup:
     size: int
     leaves: int
     track_changes: bool = False
+    routes: object = None
 
 
 def score_program(tt, device, groups, ranges, *, top_one=False):
@@ -342,6 +353,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
             rows=b.size,
             leaves=b.leaves,
             track_changes=int(b.track_changes),
+            routes=b.routes.buffer_address() if b.routes is not None else 0,
         )
     cores = core_ranges(tt, points)
 
@@ -377,6 +389,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
         ),
         kernel(WRITER, tt.WriterConfigDescriptor(), (first.labels,)),
     ]
+    max_groups = max(((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1)
     cbs = [
         tt.CBDescriptor(
             total_size=size * pages,
@@ -392,6 +405,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
             (CB.CENTERS, tt.bfloat16, 2048, 16),
             (CB.SCORE, tt.float32, 4096, 4),
             (CB.LABELS, tt.uint32, 2048, 2),
+            (CB.ROUTES, tt.uint32, 64, max_groups),
         )
     ]
     inputs = [first.key_tiles, first.center_tiles, first.labels]
