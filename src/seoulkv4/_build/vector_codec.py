@@ -85,6 +85,7 @@ for (uint32_t start = first; start < last; start += 4) {
         auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(row_base + 128);
         auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(row_base + 256);
         auto out = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(output + j*1024);
+        uint32_t bad_key = 0;
         #pragma GCC unroll 4
         for (uint32_t g = 0; g < 64; ++g) {
             const uint32_t k = out[2*g], v = out[128 + 2*g], code = out[2*g+1];
@@ -94,9 +95,10 @@ for (uint32_t start = first; start < last; start += 4) {
             mid[g] = code >> 16;
             low[g] = code;
             // Magnitude 127 is reserved for invalid (non-finite) input.
-            invalid |= ((k & 0x7f7f7f7fu) + 0x01010101u) |
-                       ((v & 0x7f7f7f7fu) + 0x01010101u);
+            bad_key |= (k & 0x7f7f7f7fu) + 0x01010101u;
+            invalid |= (v & 0x7f7f7f7fu) + 0x01010101u;
         }
+        invalid |= bad_key;
         const uint32_t row = head * context + start + j;
         noc_async_write(row_base, get_noc_addr(row, prefix), 64);
         noc_async_write(row_base + 64, get_noc_addr(row, residual2), 64);
@@ -104,7 +106,10 @@ for (uint32_t start = first; start < last; start += 4) {
         noc_async_write(row_base + 256, get_noc_addr(row, kv8), 512);
         const uint32_t i = start + j;
         if (i >= r0 && i < r1) {
-            noc_async_write(output + 4096 + j*512, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
+            // Deferred validation must never feed a NaN to Lloyd selection.
+            static_assert(MEM_ZEROS_SIZE >= 512);
+            const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;
+            noc_async_write(src, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
         }
     }
     noc_async_write_barrier();

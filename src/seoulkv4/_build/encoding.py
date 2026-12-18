@@ -194,7 +194,9 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         scalars=dict(packets=packets),
         jobs=[dict(first=0, last=1)],
     )
-    if (queue.control(result, 16) if queue else read_control(tt, result, 16))[0]:
+    if queue is not None:
+        queue.status("K/V", result)
+    elif read_control(tt, result, 16)[0]:
         raise ValueError("K/V must be finite")
     return dict(
         scales=scales,

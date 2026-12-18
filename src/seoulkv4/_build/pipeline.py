@@ -168,6 +168,8 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         residual4=encoded["residual4"],
         kv8=encoded["kv8"],
     )
+    if queue is not None:
+        queue.finalize()
     tt.synchronize_device(device)
     times["total"] = perf_counter() - start
     logger.info("complete device build: %.3fs", times["total"])

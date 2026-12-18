@@ -78,7 +78,9 @@ def build(
         status=status,
         queue=queue,
     )
-    if (queue.control(status, 16) if queue else read_control(tt, status, 16))[0]:
+    if queue is not None:
+        queue.status("centroids", status)
+    elif read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
     upper_groups = (nc + 63) // 64 * 2
     coarse = dict(

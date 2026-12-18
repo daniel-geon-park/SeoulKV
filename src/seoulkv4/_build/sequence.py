@@ -10,6 +10,55 @@ class LayerSequence:
         self.tt = tt
         self.device = device
         self.commands = []
+        self.packets = []
+
+    def status(self, kind, tensor):
+        self.packets.append((kind, tensor))
+
+    def finalize(self):
+        # Device packets use one aligned page each, with a 128 B header
+        # for bucket placement. Gather once after every producer has run.
+        readers, pages, reads = {}, {}, []
+        offset = 0
+        for i, (_, tensor) in enumerate(self.packets):
+            name = f"packet{i}"
+            readers[name] = tensor
+            size = pages[name] = 4 * int(tensor.shape[-1])
+            reads.append(
+                f"noc_async_read(get_noc_addr(0, {name}), base + {offset}, {size});"
+            )
+            offset += size
+        self.words = offset // 4
+        self.report = dm.allocate(self.tt, self.device, 1, self.words, self.tt.uint32)
+        source = "\n".join(
+            [
+                "const uint32_t base = get_write_ptr(BUILD_SCRATCH);",
+                *reads,
+                "noc_async_read_barrier();",
+                f"noc_async_write(base, get_noc_addr(0, report), {offset});",
+                "noc_async_write_barrier();",
+            ]
+        )
+        dm.launch(
+            self.tt,
+            self.device,
+            source,
+            dict(readers, report=self.report),
+            pages=dict(pages, report=offset),
+            scalars={},
+            jobs=[dict(worker=0)],
+            scratch=offset,
+            queue=self,
+        )
+        self.validate()
+
+    def validate(self):
+        values = dm.read_control(self.tt, self.report, self.words)
+        offset = 0
+        for kind, tensor in self.packets:
+            if values[offset]:
+                raise ValueError(f"nonfinite {kind}")
+            offset += int(tensor.shape[-1])
 
     def add(self, fn, *args, **kwargs):
         op = partial(fn, *args, **kwargs)
@@ -38,6 +87,7 @@ class LayerSequence:
                 op()
         finally:
             self.tt.synchronize_device(self.device)
+        self.validate()
 
     def head_rows(self, source, head, n):
         out = dm.allocate(self.tt, self.device, n, 256, self.tt.bfloat16)
