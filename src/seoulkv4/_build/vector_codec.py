@@ -1,0 +1,218 @@
+"""Blackhole SFPU codec for the native index. One UInt32 tile holds four K/V pairs."""
+
+from enum import IntEnum
+
+from seoulkv4._kernels.common.cb_layout import cpp_defines
+
+
+class CodecCB(IntEnum):
+    PARAMETERS = 2
+    INPUT = 3
+    OUTPUT = 4
+
+
+def buffers(tt):
+    return [
+        (CodecCB.PARAMETERS, tt.uint32, 4096, 1),
+        (CodecCB.INPUT, tt.uint32, 4096, 2),
+        (CodecCB.OUTPUT, tt.uint32, 4096, 2),
+    ]
+
+
+HEADER = cpp_defines(CodecCB)
+
+ENCODE = HEADER + r"""
+const uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
+const uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
+const uint32_t r1 = get_compile_time_arg_val(BUILD_CT_R1);
+const uint32_t head = get_arg_val<uint32_t>(BUILD_RT_HEAD);
+const uint32_t shard = get_arg_val<uint32_t>(BUILD_RT_SHARD);
+const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+noc_async_read(get_noc_addr(head, scales), base, 1024);
+noc_async_read_barrier();
+auto scale = reinterpret_cast<volatile tt_l1_ptr float*>(base);
+cb_reserve_back(SKV4_CB_PARAMETERS, 1);
+auto params = reinterpret_cast<volatile tt_l1_ptr float*>(get_write_ptr(SKV4_CB_PARAMETERS));
+for (uint32_t d = 0; d < 256; ++d) {
+    // Lane g consumes coordinates 4*g + {0,1,2,3}. SFPU vector addresses
+    // alternate even and odd columns of the same four 16-word face rows.
+    const uint32_t g = d / 4;
+    const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8) + 64 * ((d / 2) % 2) + d % 2;
+    const float a = scale[d];
+    // If 2*a overflows, the original divide returns zero or NaN (code zero).
+    const bool overflow = a >= 0x1p127f;
+    const float step = overflow ? 0.f : a / 128.f;
+    params[pos] = overflow ? 0.f : a;
+    params[256 + pos] = step;
+    params[512 + pos] = overflow ? 0.f : 1.f / step;
+}
+cb_push_back(SKV4_CB_PARAMETERS, 1);
+
+auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(base);
+auto mid = reinterpret_cast<tt_l1_ptr uint8_t*>(base + 64);
+auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 128);
+auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(base + 256);
+auto norm = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 1024);
+uint32_t invalid = 0;
+for (uint32_t start = first; start < last; start += 4) {
+    const uint32_t count = last - start < 4 ? last - start : 4;
+    cb_reserve_back(SKV4_CB_INPUT, 1);
+    const uint32_t ptr = get_write_ptr(SKV4_CB_INPUT);
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t row = head * context + start + j;
+        noc_async_read(get_noc_addr(row, keys), ptr + j*1024, 512);
+        noc_async_read(get_noc_addr(row, values), ptr + j*1024 + 512, 512);
+    }
+    noc_async_read_barrier();
+    cb_push_back(SKV4_CB_INPUT, 1);
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t i = start + j;
+        if (i >= r0 && i < r1) {
+            auto k = reinterpret_cast<tt_l1_ptr uint16_t*>(ptr + j*1024);
+            float sum = 0.f;
+            for (uint32_t d = 0; d < 256; ++d) {
+                const float x = from_bf16(k[d]);
+                sum += x*x;
+            }
+            const float inv = invnorm(sum);
+            for (uint32_t d = 0; d < 256; ++d) norm[d] = to_bf16(from_bf16(k[d])*inv);
+            noc_async_write(base + 1024, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
+            noc_async_write_barrier();
+        }
+    }
+    cb_wait_front(SKV4_CB_OUTPUT, 1);
+    const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
+    for (uint32_t j = 0; j < count; ++j) {
+        auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(output + j*1024);
+        for (uint32_t g = 0; g < 64; ++g) {
+            const uint32_t k = out[2*g], v = out[128 + 2*g], code = out[2*g+1];
+            record[g] = v;
+            record[64+g] = k;
+            top[g] = code >> 24;
+            mid[g] = code >> 16;
+            low[g] = code;
+            // Magnitude 127 is reserved for invalid (non-finite) input.
+            invalid |= ((k & 0x7f7f7f7fu) + 0x01010101u) |
+                       ((v & 0x7f7f7f7fu) + 0x01010101u);
+        }
+        const uint32_t row = head * context + start + j;
+        noc_async_write(base, get_noc_addr(row, prefix), 64);
+        noc_async_write(base + 64, get_noc_addr(row, residual2), 64);
+        noc_async_write(base + 128, get_noc_addr(row, residual4), 128);
+        noc_async_write(base + 256, get_noc_addr(row, kv8), 512);
+        noc_async_write_barrier();
+    }
+    cb_pop_front(SKV4_CB_OUTPUT, 1);
+}
+auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+flags[0] = (invalid & 0x80808080u) != 0;
+const uint32_t packet = head * get_compile_time_arg_val(BUILD_CT_SHARDS) + shard;
+noc_async_write(base, get_noc_addr(packet, status), 64);
+noc_async_write_barrier();
+"""
+
+COMPUTE = HEADER + r"""
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/cb_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+[[gnu::always_inline]] inline sfpi::vUInt load_word(uint32_t offset) {
+    return sfpi::dst_reg[offset].mode<sfpi::DataLayout::U32>();
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt byte8(sfpi::vUInt raw) {
+    sfpi::vUInt a = raw & 0x7fffu;
+    sfpi::vUInt q = sfpi::shft(a, -4) - 960u;
+    q += sfpi::shft((a & 15u) + 7u + (q & 1u), -4);
+    v_if (a < 0x3c80u) { q = 0; }
+    v_elseif (a >= 0x7f80u) { q = 127; }
+    v_elseif (a >= 0x43e0u) { q = 126; } v_endif;
+    return q | (sfpi::shft(raw, -8) & 128u);
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt fp8_pair(sfpi::vUInt x) {
+    return byte8(x) | sfpi::shft(byte8(sfpi::shft(x, -16)), 8);
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt quantize(sfpi::vUInt bits, uint32_t offset) {
+    const auto a = sfpi::as<sfpi::vFloat>(load_word(32 + offset));
+    const auto step = sfpi::as<sfpi::vFloat>(load_word(40 + offset));
+    const auto inv = sfpi::as<sfpi::vFloat>(load_word(48 + offset));
+    const sfpi::vFloat shifted = sfpi::as<sfpi::vFloat>(bits) + a;
+    // At 2^23 an FP32 ulp is one. Find the nearest integer and correct
+    // against its actual boundary. BF16 scale * 8-bit integer is exact.
+    sfpi::vFloat biased = shifted * inv + 8388608.f;
+    sfpi::vFloat nearest = biased - 8388608.f;
+    sfpi::vUInt code = sfpi::as<sfpi::vUInt>(biased) & 511u;
+    v_if (shifted < nearest * step) { code = code - 1u; } v_endif;
+    v_if (code >= 256u) { code = 255; } v_endif;
+    v_if (step == 0.f) { code = 0; } v_endif;
+    return code;
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt codes(sfpi::vUInt raw, uint32_t offset) {
+    return quantize(sfpi::shft(raw, 16), offset) |
+           sfpi::shft(quantize(raw & 0xffff0000u, offset + 1), 8);
+}
+
+[[gnu::always_inline]] inline sfpi::vUInt pairs(sfpi::vUInt x) {
+    return (x & 3u) | (sfpi::shft(x, -6) & 12u) |
+           (sfpi::shft(x, -12) & 48u) | (sfpi::shft(x, -18) & 192u);
+}
+
+inline void encode_rows() {
+    for (uint32_t row = 0; row < 4; ++row) {
+        for (uint32_t half = 0; half < 2; ++half) {
+            const uint32_t i = 8*row + 2*half;
+            sfpi::vUInt x = codes(load_word(i), 4*half) |
+                            sfpi::shft(codes(load_word(i+1), 4*half+2), 16);
+            sfpi::vUInt low = (x & 15u) | (sfpi::shft(x, -4) & 0xf0u) |
+                (sfpi::shft(x, -8) & 0xf00u) | (sfpi::shft(x, -12) & 0xf000u);
+            sfpi::dst_reg[64+i+1].mode<sfpi::DataLayout::U32>() = low |
+                sfpi::shft(pairs(sfpi::shft(x, -4)), 16) |
+                sfpi::shft(pairs(sfpi::shft(x, -6)), 24);
+        }
+    }
+    for (uint32_t i = 0; i < 32; i += 2) {
+        sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
+            fp8_pair(load_word(i)) | sfpi::shft(fp8_pair(load_word(i+1)), 16);
+    }
+}
+}
+#endif
+
+void kernel_main() {
+    constexpr auto input = SKV4_CB_INPUT, output = SKV4_CB_OUTPUT;
+    const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+    const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+    compute_kernel_hw_startup(input, input, output);
+    copy_tile_to_dst_init_short(input);
+    MATH(SFPU_UNARY_INIT(unused));
+    cb_wait_front(SKV4_CB_PARAMETERS, 1);
+    for (uint32_t pos = first; pos < last; pos += 4) {
+        cb_wait_front(input, 1);
+        tile_regs_acquire();
+        copy_tile(input, 0, 0);
+        copy_tile(SKV4_CB_PARAMETERS, 0, 1);
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+            encode_rows, 0, VectorMode::None));
+        tile_regs_commit();
+        cb_pop_front(input, 1);
+        cb_reserve_back(output, 1);
+        tile_regs_wait();
+        pack_tile(2, output);
+        tile_regs_release();
+        cb_push_back(output, 1);
+    }
+    cb_pop_front(SKV4_CB_PARAMETERS, 1);
+}
+"""

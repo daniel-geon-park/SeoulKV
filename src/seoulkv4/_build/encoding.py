@@ -1,5 +1,6 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
+from seoulkv4._build import vector_codec
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
 
@@ -79,73 +80,7 @@ for(uint32_t tile=0;tile<8;++tile)
 noc_async_write(base+2048,get_noc_addr(head,query_scales),32768);noc_async_write_barrier();
 """
 
-ENCODE = r"""
-const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
-const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0), r1=get_compile_time_arg_val(BUILD_CT_R1);
-const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), shard=get_arg_val<uint32_t>(BUILD_RT_SHARD);
-const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST), last=get_arg_val<uint32_t>(BUILD_RT_LAST);
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto k=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-auto v=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+512);
-auto scale=reinterpret_cast<volatile tt_l1_ptr float*>(base+1024);
-auto top=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+2048);
-auto mid=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+2112);
-auto low=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+2176);
-auto record=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+2304);
-auto norm=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+2816);
-auto flag=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+3328);
-noc_async_read(get_noc_addr(head,scales),base+1024,1024);noc_async_read_barrier();
-auto steps = reinterpret_cast<volatile tt_l1_ptr float*>(base+3392);
-for (uint32_t d = 0; d < 256; ++d) {
-    // Retain both FP32 rounding boundaries, including overflow of 2*a.
-    volatile float twice = 2.f * scale[d];
-    steps[d] = twice / 256.f;
-}
-uint32_t error=0;
-for(uint32_t i=first;i<last;++i) {
-    noc_async_read(get_noc_addr(head*context+i,keys),base,512);
-    noc_async_read(get_noc_addr(head*context+i,values),base+512,512);noc_async_read_barrier();
-    float sum=0;
-    for (uint32_t group = 0; group < 64; ++group) {
-        uint32_t upper = 0, middle = 0, lower = 0;
-        for (uint32_t lane = 0; lane < 4; ++lane) {
-            const uint32_t d = 4*group + lane;
-            const uint16_t kb = k[d], vb = v[d];
-            if ((kb & 0x7fff) >= 0x7f80 || (vb & 0x7fff) >= 0x7f80) error = 1;
-            const float x = from_bf16(kb);
-            volatile float shifted = x + scale[d];
-            const float z = shifted / steps[d];
-            FloatWord zw; zw.f = z;
-            const bool nan = (zw.u & 0x7fffffffu) > 0x7f800000u;
-            const uint32_t code = nan || z <= 0.f ? 0 : z >= 255.f ? 255 : uint32_t(z);
-            upper |= (code >> 6) << (2*lane);
-            middle |= ((code >> 4) & 3) << (2*lane);
-            lower |= (code & 15) << (4*lane);
-            record[d] = fp8(vb);
-            record[256+d] = fp8(kb);
-            sum += x*x;
-        }
-        top[group] = uint8_t(upper);
-        mid[group] = uint8_t(middle);
-        low[2*group] = uint8_t(lower);
-        low[2*group+1] = uint8_t(lower >> 8);
-    }
-    const uint32_t row=head*context+i;
-    noc_async_write(base+2048,get_noc_addr(row,prefix),64);
-    noc_async_write(base+2112,get_noc_addr(row,residual2),64);
-    noc_async_write(base+2176,get_noc_addr(row,residual4),128);
-    noc_async_write(base+2304,get_noc_addr(row,kv8),512);
-    if(i>=r0 && i<r1) {
-        const float inv=invnorm(sum);
-        for(uint32_t d=0;d<256;++d) norm[d]=to_bf16(from_bf16(k[d])*inv);
-        noc_async_write(base+2816,get_noc_addr(head*(r1-r0)+i-r0,normalized),512);
-    }
-    noc_async_write_barrier();
-}
-for(uint32_t d=0;d<16;++d) flag[d]=0;
-flag[0]=error;
-noc_async_write(base+3328,get_noc_addr(head*get_compile_time_arg_val(BUILD_CT_SHARDS)+shard,status),64);noc_async_write_barrier();
-"""
+ENCODE = vector_codec.ENCODE
 
 
 REDUCE_ERRORS = r"""
@@ -169,8 +104,7 @@ def prepare(tt, device, k, v, *, r0, r1):
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
     grid = device.compute_with_storage_grid_size()
-    # Encode disjoint token ranges on the two RISCs.
-    shards = min(context, 2 * (grid.x * grid.y // 4))
+    shards = min(context, grid.x * grid.y // 4)
     packets = 4 * shards
     partials, splits = _coordinate_max(tt, k, context)
     status = allocate(tt, device, packets, 16, tt.uint32)
@@ -230,9 +164,11 @@ def prepare(tt, device, k, v, *, r0, r1):
             status=64,
         ),
         scalars=dict(context=context, r0=r0, r1=r1, shards=shards),
-        jobs=work[::2],
-        writer_jobs=work[1::2],
-        scratch=4608,
+        jobs=work,
+        compute=vector_codec.COMPUTE,
+        compute_cbs=vector_codec.buffers(tt),
+        compute_uses_jobs=True,
+        scratch=2048,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
     launch(
