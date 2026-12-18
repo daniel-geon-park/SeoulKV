@@ -177,14 +177,6 @@ for (uint32_t w=0; w<worker_count; ++w)
 noc_async_write_barrier();
 """
 
-ACTIVATE = r"""
-const uint32_t index = get_arg_val<uint32_t>(BUILD_RT_INDEX);
-const uint32_t local = get_arg_val<uint32_t>(BUILD_RT_LOCAL);
-noc_async_read(get_noc_addr(index, work), local, get_compile_time_arg_val(BUILD_CT_BYTES));
-noc_async_read_barrier();
-"""
-
-
 def local_packets(tt, device, words=PACKET):
     grid = device.compute_with_storage_grid_size()
     _, cores = dm.worker_layout(tt, grid.x, grid.y, 0, s.WORKERS)
@@ -211,23 +203,6 @@ def generate(tt, device, placement, operands):
         preamble=_header(),
     )
     return work
-
-
-def activate(tt, device, work, local, batch):
-    dm.launch(
-        tt,
-        device,
-        ACTIVATE,
-        dict(work=work),
-        pages=dict(work=4 * PACKET),
-        scalars=dict(bytes=4 * PACKET),
-        jobs=[
-            dict(index=batch * s.WORKERS + i, local=local.buffer_address())
-            for i in range(s.WORKERS)
-        ],
-        scratch=64,
-        defer_sync=True,
-    )
 
 
 @dataclass(frozen=True)

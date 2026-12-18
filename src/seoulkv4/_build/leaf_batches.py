@@ -230,25 +230,6 @@ def arena(tt, device):
     )
 
 
-def arena_slots(buffers, batch):
-    key = center = route = 0
-    slots = []
-    for _, _, rows, leaves in batch:
-        slots.append(
-            dict(buffers, key_row=32 * key, center_row=32 * center, route_page=route)
-        )
-        r, g = leaf_schedule.groups(rows), leaf_schedule.groups(leaves)
-        key += r
-        center += g
-        route += r * g
-    assert (
-        key <= leaf_schedule.KEYS
-        and center <= leaf_schedule.CENTERS
-        and route <= leaf_schedule.ROUTES
-    )
-    return slots
-
-
 def _capacity(n):
     """Round up to a quarter of the next power of two, capped at 50% slack."""
     quantum = 1 << max(0, (n - 1).bit_length() - 2)
