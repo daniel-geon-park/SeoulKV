@@ -270,21 +270,19 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
         sources.append(routes)
         padded = bucket.padded_leaves
         shards = min(capacity, (bucket.size + 255) // 256)
-        for first in range(0, padded, 32):
-            work.append(
-                dict(
-                    key_base=bucket.keys.buffer_address(),
-                    route_base=routes.buffer_address(),
-                    tile_base=bucket.center_tiles.buffer_address()
-                    if bucket.center_tiles is not None
-                    else 0,
-                    out_base=bucket.centers.buffer_address(),
-                    rows=bucket.size,
-                    shards=shards,
-                    cfirst=first,
-                    groups=padded // 32,
-                )
-            )
+        job = dict(
+            key_base=bucket.keys.buffer_address(),
+            route_base=routes.buffer_address(),
+            tile_base=bucket.center_tiles.buffer_address()
+            if bucket.center_tiles is not None
+            else 0,
+            out_base=bucket.centers.buffer_address(),
+            rows=bucket.size,
+            shards=shards,
+            cfirst=0,
+            groups=padded // 32,
+        )
+        work.extend(dict(job, cfirst=first) for first in range(0, padded, 32))
     first = buckets[0]
     # All tensors have identical interleaved page layouts for a given operand.
     # The per-worker addresses select the actual bucket. Keep ALL owners alive

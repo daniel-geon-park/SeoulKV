@@ -1,6 +1,7 @@
 """Named-ABI TT-Metal dataflow launch helpers for index construction."""
 
 from enum import IntEnum
+from functools import lru_cache
 from math import prod
 
 from seoulkv4._kernels.common.argument_abi import CompileABI, layout
@@ -29,27 +30,10 @@ def read_control(tt, tensor, words):
     return memoryview(tensor.cpu().to_numpy()).cast("B").cast("I")
 
 
-def dataflow_program(
-    tt,
-    device,
-    body,
-    tensors,
-    *,
-    pages,
-    scalars,
-    jobs,
-    scratch=65536,
-    preamble="",
-    writer_jobs=None,
-    worker_offset=0,
-    writer_only=False,
-    compute=None,
-    compute_cbs=(),
-    compute_uses_jobs=False,
-):
-    """Bind independent row ranges on one or both data-movement RISCs per core."""
-    names = tuple(tensors)
-    rt = layout(*names, *jobs[0])
+@lru_cache(maxsize=128)
+def _source(body, preamble, names, page_sizes, scalars, fields):
+    """Cache only the static ABI and source. Addresses and scalar values stay live."""
+    rt = layout(*names, *fields)
     ct = CompileABI(layout(*scalars), names)
     accessors = []
     previous = None
@@ -62,8 +46,8 @@ def dataflow_program(
         accessors.append(f"constexpr auto {name}_args = TensorAccessorArgs<{start}>();")
         previous = name + "_args"
     handles = "\n".join(
-        f"const auto {n} = TensorAccessor({n}_args, get_arg_val<uint32_t>(BUILD_RT_{n.upper()}), {pages[n]});"
-        for n in names
+        f"const auto {n} = TensorAccessor({n}_args, get_arg_val<uint32_t>(BUILD_RT_{n.upper()}), {size});"
+        for n, size in zip(names, page_sizes, strict=True)
     )
     source = (
         r"""
@@ -102,12 +86,71 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
         + body
         + "\n}\n"
     )
-    grid = device.compute_with_storage_grid_size()
-    points = [(x, y) for y in range(grid.y) for x in range(grid.x)]
-    if worker_offset < 0 or worker_offset + len(jobs) > len(points):
+    defines = ct.cpp_defines("BUILD_CT") + rt.cpp_defines("BUILD_RT")
+    sources = tuple(
+        defines + f"#define BUILD_SCRATCH {int(cb)}\n" + source for cb in BuildCB
+    )
+    return rt, ct, sources
+
+
+@lru_cache(maxsize=256)
+def worker_layout(tt, width, height, offset, count):
+    """Host coordinates only. RuntimeArgs.append requires unique workers."""
+    if offset < 0 or offset + count > width * height:
         raise ValueError("build jobs exceed usable worker grid")
-    points = points[worker_offset : worker_offset + len(jobs)]
-    cores = core_ranges(tt, points)
+    points = [(i % width, i // width) for i in range(offset, offset + count)]
+    return tuple(tt.CoreCoord(*p) for p in points), core_ranges(tt, points)
+
+
+@lru_cache(maxsize=256)
+def cb_descriptors(tt, width, height, offset, count, buffers):
+    # No device handles or tensor addresses. ProgramDescriptor copies these.
+    _, cores = worker_layout(tt, width, height, offset, count)
+    return [
+        tt.CBDescriptor(
+            total_size=page * depth,
+            core_ranges=cores,
+            format_descriptors=[
+                tt.CBFormatDescriptor(
+                    buffer_index=int(slot), data_format=dtype, page_size=page
+                )
+            ],
+        )
+        for slot, dtype, page, depth in buffers
+    ]
+
+
+def dataflow_program(
+    tt,
+    device,
+    body,
+    tensors,
+    *,
+    pages,
+    scalars,
+    jobs,
+    scratch=65536,
+    preamble="",
+    writer_jobs=None,
+    worker_offset=0,
+    writer_only=False,
+    compute=None,
+    compute_cbs=(),
+    compute_uses_jobs=False,
+):
+    """Bind independent row ranges on one or both data-movement RISCs per core."""
+    fields = tuple(jobs[0])
+    rt, ct, sources = _source(
+        body,
+        preamble,
+        tuple(tensors),
+        tuple(pages[n] for n in tensors),
+        tuple(scalars),
+        fields,
+    )
+    grid = device.compute_with_storage_grid_size()
+    layout_key = (tt, grid.x, grid.y, worker_offset, len(jobs))
+    points, cores = worker_layout(*layout_key)
     processors = [(jobs, BuildCB.SCRATCH, tt.ReaderConfigDescriptor())]
     if writer_only:
         if writer_jobs is not None:
@@ -122,20 +165,25 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
             (writer_jobs, BuildCB.WRITER_SCRATCH, tt.WriterConfigDescriptor())
         )
     addresses = {name: tensor.buffer_address() for name, tensor in tensors.items()}
+    prefix = list(addresses.values())
     compile_args = ct.pack(tt, tensors=tensors, **scalars)
-    kernels, cbs = [], []
+    kernels, buffers = [], []
+    args = None
     for work, cb, config in processors:
-        args = tt.RuntimeArgs()
-        for (x, y), job in zip(points, work):
-            args[x][y] = rt.pack(**addresses, **job)
+        if work is not jobs or args is None:
+            args = tt.RuntimeArgs()
+            for coord, job in zip(points, work, strict=True):
+                # Native append converts every word to uint32. Preserve the
+                # named ABI for callers that construct fields out of order.
+                words = (
+                    prefix + list(job.values())
+                    if tuple(job) == fields
+                    else rt.pack(**addresses, **job)
+                )
+                args.append(coord, words)
         kernels.append(
             tt.KernelDescriptor(
-                kernel_source=(
-                    ct.cpp_defines("BUILD_CT")
-                    + rt.cpp_defines("BUILD_RT")
-                    + f"#define BUILD_SCRATCH {int(cb)}\n"
-                    + source
-                ),
+                kernel_source=sources[cb],
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
                 compile_time_args=compile_args,
@@ -143,17 +191,7 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
                 config=config,
             )
         )
-        cbs.append(
-            tt.CBDescriptor(
-                total_size=scratch,
-                core_ranges=cores,
-                format_descriptors=[
-                    tt.CBFormatDescriptor(
-                        buffer_index=int(cb), data_format=tt.uint8, page_size=scratch
-                    )
-                ],
-            )
-        )
+        buffers.append((cb, tt.uint8, scratch, 1))
     if compute is not None:
         # Streaming reducers use CB tags only. Fixed-range transforms share
         # the reader's exact runtime ABI, including the live block count.
@@ -178,18 +216,8 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
                 ),
             )
         )
-        for slot, dtype, page, depth in compute_cbs:
-            cbs.append(
-                tt.CBDescriptor(
-                    total_size=page * depth,
-                    core_ranges=cores,
-                    format_descriptors=[
-                        tt.CBFormatDescriptor(
-                            buffer_index=int(slot), data_format=dtype, page_size=page
-                        )
-                    ],
-                )
-            )
+        buffers.extend(compute_cbs)
+    cbs = cb_descriptors(*layout_key, tuple(buffers))
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     io = list(tensors.values())
     # generic_op requires two handles even for a write-only fill. Alias its

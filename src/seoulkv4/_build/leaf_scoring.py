@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import leaf_routes
+from .dm import cb_descriptors, worker_layout
 from seoulkv4._kernels.common.argument_abi import layout
 from seoulkv4._kernels.common.cb_layout import cpp_defines
-from seoulkv4._kernels.common.core_ranges import core_ranges
 
 
 class CB(IntEnum):
@@ -338,24 +338,31 @@ class ScoreGroup:
 
 def score_program(tt, device, groups, ranges, *, top_one=False):
     grid = device.compute_with_storage_grid_size()
+    ranges = list(ranges)
+    layout_key = (tt, grid.x, grid.y, 0, len(ranges))
+    points, cores = worker_layout(*layout_key)
     args = tt.RuntimeArgs()
-    points = []
-    for worker, (i, first, last) in enumerate(ranges):
-        x, y = worker % grid.x, worker // grid.x
-        points.append((x, y))
-        b = groups[i]
-        args[x][y] = ARGS.pack(
+    # Adjacent workers share a bucket. Bind its addresses once, then copy
+    # the two changing bounds into each worker's own runtime argument vector.
+    first_word, last_word = ARGS.offset("first"), ARGS.offset("last")
+    rows = [
+        ARGS.pack(
             keys=b.key_tiles.buffer_address(),
             centers=b.center_tiles.buffer_address(),
             output=b.labels.buffer_address(),
-            first=first,
-            last=last,
+            first=0,
+            last=0,
             rows=b.size,
             leaves=b.leaves,
             track_changes=int(b.track_changes),
             routes=b.routes.buffer_address() if b.routes is not None else 0,
         )
-    cores = core_ranges(tt, points)
+        for b in groups
+    ]
+    for coord, (i, first, last) in zip(points, ranges, strict=True):
+        row = rows[i]
+        row[first_word], row[last_word] = first, last
+        args.append(coord, row)
 
     def kernel(source, config, tensors):
         compile_args = []
@@ -390,24 +397,16 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
         kernel(WRITER, tt.WriterConfigDescriptor(), (first.labels,)),
     ]
     max_groups = max(((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1)
-    cbs = [
-        tt.CBDescriptor(
-            total_size=size * pages,
-            core_ranges=cores,
-            format_descriptors=[
-                tt.CBFormatDescriptor(
-                    buffer_index=int(cb), data_format=dtype, page_size=size
-                )
-            ],
-        )
-        for cb, dtype, size, pages in (
+    cbs = cb_descriptors(
+        *layout_key,
+        (
             (CB.KEYS, tt.bfloat16, 2048, 8),
             (CB.CENTERS, tt.bfloat16, 2048, 16),
             (CB.SCORE, tt.float32, 4096, 4),
             (CB.LABELS, tt.uint32, 2048, 2),
             (CB.ROUTES, tt.uint32, 64, max_groups),
-        )
-    ]
+        ),
+    )
     inputs = [first.key_tiles, first.center_tiles, first.labels]
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     return inputs, program
