@@ -43,15 +43,18 @@ def row_storage(tt, device, source):
     return out
 
 
-def _coordinate_max(tt, keys, context):
+def _coordinate_max(tt, keys, context, *, retain=None):
     """BF16 height reduction uses Blackhole GMPOOL for exact magnitudes."""
     # Each width tile is independent. Four splits per head expose 128 work
     # items at 128K. Avoid splitting across head boundaries for ragged inputs.
     splits = 4 if context >= 128 and context % 128 == 0 else 1
     rows = tt.reshape(keys, (4, splits, context // splits, 256))
     tiles = tt.to_layout(rows, tt.TILE_LAYOUT, pad_value=0)
-    maxima = tt.max(tt.abs(tiles), dim=-2, keepdim=True)
+    absolute = tt.abs(tiles)
+    maxima = tt.max(absolute, dim=-2, keepdim=True)
     flat = tt.to_layout(maxima, tt.ROW_MAJOR_LAYOUT)
+    if retain is not None:
+        retain[:] = [rows, tiles, absolute, maxima, flat]
     return tt.reshape(flat, (4 * splits, 256)), splits
 
 
@@ -112,8 +115,10 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         splits = 4 if context >= 128 and context % 128 == 0 else 1
         partials = allocate(tt, device, 4 * splits, 256, tt.bfloat16)
 
+        temporaries = []
+
         def refresh():
-            maxima, _ = _coordinate_max(tt, k, context)
+            maxima, _ = _coordinate_max(tt, k, context, retain=temporaries)
             tt.copy(maxima, partials)
 
         queue.add(refresh)

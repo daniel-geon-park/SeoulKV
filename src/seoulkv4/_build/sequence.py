@@ -16,6 +16,7 @@ class LayerSequence:
         self.commands = []
         self.packets = []
         self.manifests = []
+        self.trace = None
 
     def postings(self, status, nc, total):
         self.status("postings", status)
@@ -96,13 +97,44 @@ class LayerSequence:
     def submit(self, program):
         self.add(self.tt.generic_op, *program)
 
+    def record(self):
+        """Capture every producer and the status gather. Readback stays outside."""
+        tt, device = self.tt, self.device
+        if self.trace is not None:
+            raise RuntimeError("layer trace already recorded")
+        tt.synchronize_device(device)
+        trace = tt.begin_trace_capture(device, cq_id=0)
+        try:
+            try:
+                for op in self.commands:
+                    op()
+            finally:
+                tt.end_trace_capture(device, trace, cq_id=0)
+        except BaseException:
+            tt.release_trace(device, trace)
+            raise
+        self.trace = trace
+
     def execute(self):
         try:
-            for op in self.commands:
-                op()
+            if self.trace is None:
+                for op in self.commands:
+                    op()
+            else:
+                self.tt.execute_trace(self.device, self.trace, cq_id=0, blocking=False)
         finally:
             self.tt.synchronize_device(self.device)
         self.validate()
+
+    def close(self):
+        self.tt.synchronize_device(self.device)
+        if self.trace is not None:
+            self.tt.release_trace(self.device, self.trace)
+            self.trace = None
+        self.commands.clear()
+        self.packets.clear()
+        self.manifests.clear()
+        self.report = None
 
     def head_rows(self, source, head, n):
         out = dm.allocate(self.tt, self.device, n, 256, self.tt.bfloat16)
