@@ -4,7 +4,7 @@ import logging
 from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
 from .accumulator import clear_build_accumulators
-from .initialization import make_ids, seed_program
+from .initialization import make_ids, seed_program, seed_workers
 from .dm import allocate
 from seoulkv4._spec import CellSpec, IndexSpec
 
@@ -28,14 +28,20 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     coarse_count = min(128, nc, n)
     coarse_ids = make_ids(tt, device, keys=n, leaves=coarse_count, seed=seed)
     grid = device.compute_with_storage_grid_size()
-    last_worker = grid.x * grid.y - 1
+    workers = grid.x * grid.y
 
     def prepare_head(head):
         at = perf_counter()
         x = tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, 256))
         part = hierarchical.prepare_cell(
-            tt, device, x, nc, seed=seed, r0=sink,
-            coarse_clusters=coarse_count, coarse_ids=coarse_ids,
+            tt,
+            device,
+            x,
+            nc,
+            seed=seed,
+            r0=sink,
+            coarse_clusters=coarse_count,
+            coarse_ids=coarse_ids,
         )
         times[f"head{head}_clustering"] = perf_counter() - at
         return part
@@ -50,13 +56,21 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         del part, initial
 
         # The next head's seed schedule only depends on its bucket plan.
-        # Run it on the last worker while this head quantizes its centroid rows.
+        # Disjoint trailing workers generate seed batches while this head
+        # quantizes its centroid rows on the remaining cores.
         next_seeds = None
+        seed_cores = 0
         if head < 3:
             part = prepare_head(head + 1)
+            seed_cores = seed_workers(device, part.plan)
             initial, next_seeds = seed_program(
-                tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan,
-                worker_offset=last_worker,
+                tt,
+                device,
+                keys=n,
+                leaves=nc,
+                seed=seed,
+                plan=part.plan,
+                worker_offset=workers - seed_cores,
             )
         at = perf_counter()
         logger.info("head %s: centroid packing", head)
@@ -66,8 +80,13 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             tt, device, clustered["memberships"], inverse, nc
         )
         co, fi, inverse, _ = centroids.build(
-            tt, device, clustered["centroids"], next_seeds=next_seeds,
-            inverse=inverse, group_companion=histogram_program,
+            tt,
+            device,
+            clustered["centroids"],
+            next_seeds=next_seeds,
+            seed_cores=seed_cores,
+            inverse=inverse,
+            group_companion=histogram_program,
         )
         del next_seeds, histogram_program
         logger.info("head %s: spill-2 posting packing", head)

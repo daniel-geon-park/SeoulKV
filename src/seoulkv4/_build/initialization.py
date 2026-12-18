@@ -16,16 +16,26 @@ struct SeedRng {
             state[i] = 1812433253u * (state[i-1] ^ (state[i-1] >> 30)) + i;
         next = 624;
     }
-    uint32_t draw() {
-        if (next == 624) {
-            for (uint32_t i = 0; i < 624; ++i) {
-                uint32_t y = (state[i] & 0x80000000u) |
-                             (state[i == 623 ? 0 : i+1] & 0x7fffffffu);
-                state[i] = state[i < 227 ? i+397 : i-227] ^ (y >> 1) ^
-                           ((y & 1) ? 0x9908b0dfu : 0u);
-            }
-            next = 0;
+    void twist() {
+        for (uint32_t i = 0; i < 624; ++i) {
+            uint32_t y = (state[i] & 0x80000000u) |
+                         (state[i == 623 ? 0 : i+1] & 0x7fffffffu);
+            state[i] = state[i < 227 ? i+397 : i-227] ^ (y >> 1) ^
+                       ((y & 1) ? 0x9908b0dfu : 0u);
         }
+        next = 0;
+    }
+    // Skip previous batches without tempering unused values. Each worker
+    // starts from exactly the serial MT state, including padded draws.
+    void discard(uint32_t n) {
+        while (n > 624-next) {
+            n -= 624-next;
+            twist();
+        }
+        next += n;
+    }
+    uint32_t draw() {
+        if (next == 624) twist();
         uint32_t y = state[next++];
         y ^= y >> 11;
         y ^= (y << 7) & 0x9d2c5680u;
@@ -74,13 +84,19 @@ auto storage = reinterpret_cast<uint32_t*>(base + 6400);
 constexpr uint32_t capacity = 32768;
 const uint32_t seed = get_arg_val<uint32_t>(BUILD_RT_SEED);
 uint32_t written = 0;
-auto flush = [&](uint32_t block) {
-    noc_async_write(base + 128, get_noc_addr(block, indices), 64);
+uint32_t pending = 0;
+auto flush = [&]() {
+    // Two adjacent seed jobs can share an output page. Only write this
+    // worker's aligned subrange, never its neighbor's prefix or suffix.
+    const uint32_t offset = 4 * (pending%16);
+    noc_async_write(base + 128 + offset, get_noc_addr(pending/16, indices) + offset,
+                    4 * (written-pending));
     noc_async_write_barrier();
+    pending = written;
 };
 auto append = [&](uint32_t row) {
     selected[written % 16] = row;
-    if ((++written % 16) == 0) flush(written/16 - 1);
+    if ((++written % 16) == 0) flush();
 };
 auto shuffle = [&](uint32_t n, uint32_t k, uint32_t local_seed) {
     if (n < k) {
@@ -116,10 +132,10 @@ auto shuffle = [&](uint32_t n, uint32_t k, uint32_t local_seed) {
 """
 
 FINISH = r"""
-if (written % 16) {
-    for (uint32_t i = written % 16; i < 16; ++i) selected[i] = 0;
-    flush(written/16);
+if (pending < written && written == get_arg_val<uint32_t>(BUILD_RT_LEAVES)) {
+    while (written % 16) append(0);
 }
+if (pending < written) flush();
 """
 
 COARSE = (
@@ -140,10 +156,13 @@ noc_async_read_barrier();
 auto size = [&](uint32_t i, uint32_t field) {
     return ends[16+2*i+field] - (i ? ends[14+2*i+field] : 0u);
 };
+const uint32_t first_bucket = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+const uint32_t last_bucket = get_arg_val<uint32_t>(BUILD_RT_LAST);
+written = pending = first_bucket ? ends[15+2*first_bucket] : 0;
 primary->reset(seed + 0x48494552u);
 auto rows = reinterpret_cast<Priority*>(storage);
 auto before = [](const Priority& a, const Priority& b) { return a.value < b.value; };
-for (uint32_t start = 0; start < buckets; start += 16) {
+for (uint32_t start = 0; start < last_bucket; start += 16) {
     uint32_t stop = std::min<uint32_t>(start + 16, buckets);
     uint32_t max_n = 0, max_l = 0;
     for (uint32_t i = start; i < stop; ++i) {
@@ -152,6 +171,11 @@ for (uint32_t start = 0; start < buckets; start += 16) {
     }
     if (!max_n) continue;
     bool separate = uint64_t(stop-start) * max_n * max_l > (16u << 20) || max_l > max_n;
+    if (start < first_bucket) {
+        // Fallback buckets have their own seed and consume no primary draws.
+        if (!separate) primary->discard((stop-start)*max_n);
+        continue;
+    }
     for (uint32_t i = start; i < stop; ++i) {
         uint32_t n = size(i,0), k = size(i,1);
         if (separate) {
@@ -176,21 +200,44 @@ for (uint32_t start = 0; start < buckets; start += 16) {
 )
 
 
+def seed_workers(device, plan):
+    """Reserve one worker per 16-bucket batch when shuffles fit private L1."""
+    previous = 0
+    for end, _ in plan.ends:
+        if end - previous > 32768:
+            # A paged fallback shuffle uses the single shared permutation.
+            return 1
+        previous = end
+    grid = device.compute_with_storage_grid_size()
+    return min((len(plan.ends) + 15) // 16, max(1, grid.x * grid.y - 1))
+
+
 def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
     ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
     permutation = allocate(tt, device, (keys + 15) // 16, 16, tt.uint32)
     tensors = dict(indices=ids, scratch_perm=permutation)
     pages = dict(indices=64, scratch_perm=64)
     # Torch's CPU MT19937 initializes its state from the seed's low word.
-    job = dict(seed=seed & 0xFFFFFFFF)
+    job = dict(seed=seed & 0xFFFFFFFF, leaves=leaves)
     scalars = {}
     if plan is None:
-        job.update(keys=keys, leaves=leaves)
+        jobs = [dict(job, keys=keys)]
         body = COARSE
     else:
         tensors["schedule"] = plan.tensor
         pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
-        job["buckets"] = len(plan.ends)
+        buckets = len(plan.ends)
+        workers = seed_workers(device, plan)
+        batches = (buckets + 15) // 16
+        jobs = [
+            dict(
+                job,
+                buckets=buckets,
+                first=16 * (i * batches // workers),
+                last=min(buckets, 16 * ((i + 1) * batches // workers)),
+            )
+            for i in range(workers)
+        ]
         body = LOCAL
     program = dataflow_program(
         tt,
@@ -199,7 +246,7 @@ def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
         tensors,
         pages=pages,
         scalars=scalars,
-        jobs=[job],
+        jobs=jobs,
         worker_offset=worker_offset,
         preamble=SEED_TYPES,
         scratch=6400 + 32768 * (8 if plan else 4),
