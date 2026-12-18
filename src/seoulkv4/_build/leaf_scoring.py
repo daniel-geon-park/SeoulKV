@@ -58,17 +58,12 @@ COMPUTE = r"""
 #include "sfpi.h"
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
-inline sfpi::vUInt ordered_score(sfpi::vUInt bits) {
-    sfpi::vUInt mask = 0x80000000u;
-    v_if (sfpi::as<sfpi::vInt>(bits) < 0) { mask = 0xffffffffu; } v_endif;
-    return bits ^ mask;
-}
-
-// SFPI integer comparisons use signed differences. Compare bounded halves
-// separately so opposite-sign FP32 scores cannot overflow that difference.
-inline sfpi::vBool higher(sfpi::vUInt lhs, sfpi::vUInt rhs) {
-    sfpi::vUInt hi = sfpi::shft(lhs, -16), rh = sfpi::shft(rhs, -16);
-    return (hi > rh) || ((hi == rh) && ((lhs & 0xffffu) > (rhs & 0xffffu)));
+// SFPSWAP compares FP32 sign-magnitude bits directly. Its coupled index
+// mode swaps equal values depending on their sign. Update IDs explicitly
+// on changes of the winning word so ties keep the smaller centroid ID.
+inline sfpi::vUInt maximum(sfpi::vUInt a, sfpi::vUInt b) {
+    return sfpi::as<sfpi::vUInt>(
+        sfpi::max(sfpi::as<sfpi::vFloat>(a), sfpi::as<sfpi::vFloat>(b)));
 }
 
 // Dst vectors contain the even or odd columns of four rows. Suppress
@@ -110,17 +105,17 @@ inline __attribute__((always_inline)) void reduce_row(uint32_t i) {
         b = sfpi::subvec_shflror1(b);
         bi = sfpi::subvec_shflror1(bi);
     }
-    v_if (higher(b, a)) {
+    const sfpi::vUInt best = maximum(a, b);
+    v_if (best != a) {
         ai = bi;
-        a = b;
     } v_elseif ((a == b) && (bi < ai)) {
         ai = bi;
     } v_endif;
-    sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
+    sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = best;
     sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
 }
 
-// Tile 2 holds the best ordered score and its band offset per lane.
+// Tile 2 holds the best raw score and its band offset per lane.
 // Tile 3 holds the second-best pair only during spill-2 assignment.
 // SFPI 7.71 needs constant Dst addresses in these predicated operations.
 inline __attribute__((always_inline)) void merge_row(uint32_t i) {
@@ -185,9 +180,10 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
     if (first == 0) {
         #pragma GCC unroll 32
         for (uint32_t v = 0; v < 32; ++v) {
-            sfpi::dst_reg[64+v] = 0.f;
+            const sfpi::vUInt init = (v & 8) ? 0u : 0xff800000u;
+            sfpi::dst_reg[64+v].mode<sfpi::DataLayout::U32>() = init;
 #if !LEAF_TOP_ONE
-            sfpi::dst_reg[96+v] = 0.f;
+            sfpi::dst_reg[96+v].mode<sfpi::DataLayout::U32>() = init;
 #endif
         }
     }
@@ -205,20 +201,24 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
             #pragma GCC unroll 4
             for (uint32_t j = 0; j < 4; ++j) {
                 const uint32_t addr = i + 32*(j/2) + 8*(j%2);
-                sfpi::vUInt x = ordered_score(sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>());
-                v_if (higher(x, a)) {
+                sfpi::vUInt x = sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>();
+                const sfpi::vUInt best = maximum(x, a);
+#if !LEAF_TOP_ONE
+                const sfpi::vUInt runner = maximum(x, b);
+#endif
+                v_if (best != a) {
 #if !LEAF_TOP_ONE
                     b = a;
                     bi = ai;
 #endif
-                    a = x;
                     ai = sfpi::vUInt(first) + 16*j;
 #if !LEAF_TOP_ONE
-                } v_elseif (higher(x, b)) {
-                    b = x;
+                } v_elseif (runner != b) {
+                    b = runner;
                     bi = sfpi::vUInt(first) + 16*j;
 #endif
                 } v_endif;
+                a = best;
                 sfpi::dst_reg[addr] = 0.f;
             }
             sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
