@@ -2,7 +2,7 @@
 
 import struct
 
-from . import coarse_reduce, leaf_scoring
+from . import coarse_fold, coarse_reduce, leaf_scoring
 from .initialization import make_ids
 from .dm import allocate, dataflow_program, launch, repeat_rounds
 from . import tiling
@@ -49,45 +49,6 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
     }
     labels[0]=ai;labels[1]=bi;
     noc_async_write(out,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_OFFSET)+r,output),64);noc_async_write_barrier();
-}
-"""
-
-FINALIZE = r"""
-const uint32_t count=get_compile_time_arg_val(BUILD_CT_COUNT),cfirst=get_compile_time_arg_val(BUILD_CT_CFIRST);
-const uint32_t workers=get_compile_time_arg_val(BUILD_CT_WORKERS),base=get_write_ptr(BUILD_SCRATCH);
-auto sum=reinterpret_cast<volatile tt_l1_ptr float*>(base);
-constexpr uint32_t batch = 8;
-const uint32_t inputs = base + 1024, counts_in = inputs + batch*1024;
-const uint32_t output_row = counts_in + batch*64;
-auto input = reinterpret_cast<volatile tt_l1_ptr float*>(inputs);
-auto cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counts_in);
-auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(output_row);
-for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
-    for(uint32_t d=0;d<256;++d) sum[d]=0;
-    uint32_t n=0;
-    for (uint32_t w = 0; w < workers; w += batch) {
-        const uint32_t len = workers-w < batch ? workers-w : batch;
-        for (uint32_t j = 0; j < len; ++j) {
-            const uint32_t page = (w+j)*count+c;
-            noc_async_read(get_noc_addr(page, sums), inputs+j*1024, 1024);
-            noc_async_read(get_noc_addr(page, counts), counts_in+j*64, 64);
-        }
-        noc_async_read_barrier();
-        for (uint32_t j = 0; j < len; ++j) {
-            n += cnt[j*16];
-            for (uint32_t d = 0; d < 256; ++d) sum[d] += input[j*256+d];
-        }
-    }
-    if(!n) {
-        noc_async_read(get_noc_addr(cfirst+c,previous),output_row,512);noc_async_read_barrier();
-    } else {
-        float norm=0;
-        for(uint32_t d=0;d<256;++d) {sum[d]/=float(n);norm+=sum[d]*sum[d];}
-        FloatWord epsilon; epsilon.u=get_compile_time_arg_val(BUILD_CT_EPSILON_BITS);
-        float inv=invnorm(norm,epsilon.f);
-        for(uint32_t d=0;d<256;++d) row[d]=to_bf16(sum[d]*inv);
-    }
-    noc_async_write(output_row,get_noc_addr(cfirst+c,output),512);noc_async_write_barrier();
 }
 """
 
@@ -204,7 +165,7 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon):
         finalize = dataflow_program(
             tt,
             device,
-            FINALIZE,
+            coarse_fold.DATAFLOW,
             final_io,
             pages=dict(sums=1024, counts=64, previous=512, output=512),
             scalars=dict(
@@ -213,7 +174,13 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon):
                 workers=workers,
                 epsilon_bits=struct.unpack("<I", struct.pack("<f", epsilon))[0],
             ),
-            jobs=jobs(device, count, workers=grid.x * grid.y),
+            jobs=jobs(
+                device, count, workers=grid.x * grid.y, extra=lambda _: dict(parts=workers)
+            ),
+            scratch=4 * 64 + 512,
+            compute=coarse_fold.COMPUTE,
+            compute_cbs=coarse_fold.buffers(tt),
+            compute_uses_jobs=True,
         )
         programs.append(partial)
         programs.append(finalize)
