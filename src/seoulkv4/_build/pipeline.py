@@ -5,7 +5,7 @@ from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
 from . import leaf_replay
 from .accumulator import clear_build_accumulators
-from .initialization import make_ids, seed_program, seed_workers
+from .initialization import layer_ids, make_ids, seed_program, seed_workers
 from .dm import allocate
 from seoulkv4._spec import CellSpec, IndexSpec
 
@@ -69,12 +69,10 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
                 break
         else:
             at = perf_counter()
-            ids = [
-                make_ids(
-                    tt, device, keys=n, leaves=nc, seed=seed, plan=p.plan, queue=queue
-                )
-                for p in pending
-            ]
+            ids = layer_ids(
+                tt, device, [part.plan for part in pending],
+                keys=n, leaves=nc, seed=seed, queue=queue,
+            )
             bulk = leaf_replay.fit_layer(
                 tt, device, pending, ids, nc, sink, queue=queue
             )

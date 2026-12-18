@@ -264,3 +264,29 @@ def make_ids(tt, device, *, keys, leaves, seed, plan=None, queue=None):
     )
     submit(tt, device, program, queue=queue)
     return ids
+
+
+def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None):
+    """One disjoint worker range and private RNG scratch per head."""
+    widths = [seed_workers(device, plan) for plan in plans]
+    grid = device.compute_with_storage_grid_size()
+    if sum(widths) > grid.x * grid.y:
+        return [
+            make_ids(tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan, queue=queue)
+            for plan in plans
+        ]
+
+    ids, inputs, kernels, cbs = [], [], [], []
+    offset = 0
+    for plan, width in zip(plans, widths, strict=True):
+        output, (io, program) = seed_program(
+            tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan, worker_offset=offset
+        )
+        ids.append(output)
+        inputs.extend(io)
+        kernels.extend(program.kernels)
+        cbs.extend(program.cbs)
+        offset += width
+    combined = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+    submit(tt, device, (inputs, combined), queue=queue)
+    return ids
