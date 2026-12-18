@@ -35,30 +35,19 @@ for (uint32_t c = first; c < last; c += 8) {
 }
 #else
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 8*192);
+auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 for (uint32_t c = first; c < last; c += 8) {
     cb_wait_front(out, 1);
     const auto data = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(out));
     for (uint32_t j = 0; j < 8; ++j) {
-        const uint32_t addr = base + 192*j;
-        auto packed = reinterpret_cast<tt_l1_ptr uint32_t*>(addr);
-        auto levels = reinterpret_cast<tt_l1_ptr uint16_t*>(addr + 128);
-        const uint32_t peak = data[128*j + 1];
-        const float a = from_bf16(peak) < 1e-9f ? 1e-9f : from_bf16(peak);
-        const float step = a / 8.f;
-        for (uint32_t i = 0; i < 16; ++i) {
-            volatile float product = (float(i) + 0.5f) * step;
-            levels[i] = half_word(product - a);
-        }
-        // The signed extremum is in bin 0 or 15. Both have the same
-        // magnitude. All bins round to zero when the clamp is active.
-        packet[c%16 + j] = (levels[15] & 0x7fffu) | uint32_t(peak >= 0x7f80u) << 15;
-        for (uint32_t i = 0; i < 32; ++i)
-            packed[i] = data[128*j + 4*i] | (data[128*j + 4*i+2] << 16);
-        noc_async_write(addr, get_noc_addr(c+j, rows), 160);
+        const uint32_t peak = data[64*j] >> 16;
+        const float a = from_bf16(peak);
+        packet[c%16 + j] = (half_word(a * 0.9375f) & 0x7fffu) |
+                           (uint32_t(peak >= 0x7f80u) << 15);
+        noc_async_write(get_read_ptr(out) + 256*j, get_noc_addr(c+j, rows), 256);
     }
     if (c % 16)
-        noc_async_write(base+8*192, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
+        noc_async_write(base, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
     noc_async_write_barrier();
     cb_pop_front(out, 1);
 }
@@ -151,11 +140,11 @@ inline void quantize_rows() {
     row_max();
     for (uint32_t r = 0; r < 8; ++r) {
         vUInt peak = word(32+r);
-        store(64 + 4*r + 1, peak);
         vFloat a = sfpi::max(sfpi::as<vFloat>(sfpi::shft(peak, 16)), vFloat(1e-9f));
         for (uint32_t j = 0; j < 4; j += 2) {
             uint32_t k = 4*r + j;
-            store(64+k, row_pair(word(k), a) | sfpi::shft(row_pair(word(k+1), a), 8));
+            store(64+2*r+j/2, row_pair(word(k), a) |
+                sfpi::shft(row_pair(word(k+1), a), 8) | (sfpi::as<vUInt>(a) & 0xffff0000u));
         }
     }
 }
@@ -184,6 +173,239 @@ void kernel_main() {
         pack_tile(2, out);
         tile_regs_release();
         cb_push_back(out, 1);
+    }
+}
+"""
+
+GROUP = HEADER + r"""
+const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),upper_groups=get_compile_time_arg_val(BUILD_CT_UPPER_GROUPS);
+const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+auto map=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+auto fine_order=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+32768);
+constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
+auto order=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+50176);
+auto code=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+50304);
+auto up=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+58496);
+auto lo=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base+60544);
+auto rn=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+62592);
+auto scale=reinterpret_cast<volatile tt_l1_ptr float*>(base+62656);
+auto table=reinterpret_cast<volatile tt_l1_ptr float*>(base+62720);
+noc_async_read(get_noc_addr(0,native_map),base,32768);
+noc_async_read(get_noc_addr(0,fine_map),base+32768,1024);noc_async_read_barrier();
+for(uint32_t g=get_arg_val<uint32_t>(BUILD_RT_FIRST);g<get_arg_val<uint32_t>(BUILD_RT_LAST);++g) {
+    float a=1e-9f;
+    for(uint32_t d=0;d<2048;++d)up[d]=lo[d]=0;
+    for(uint32_t d=0;d<32;++d)rn[d]=0;
+    for(uint32_t d=0;d<16;++d)scale[d]=table[d]=0;
+    if(g*32<nc) {
+        noc_async_read(get_noc_addr(g*2,permutation),base+50176,64);
+        noc_async_read(get_noc_addr(g*2+1,permutation),base+50240,64);noc_async_read_barrier();
+        // Stable range ordering puts the largest recovered FP32 range last.
+        constexpr uint32_t range_offset = 62784;
+        noc_async_read(get_noc_addr(order[31]/64, ranges) + (order[31]%64/16)*64, base + range_offset, 64);
+
+        noc_async_read_barrier();
+        const auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + range_offset);
+        const float recovered = half_float(keys[order[31]%16] & 0x7fffu) * (16.f/15.f);
+        a = recovered < 1e-9f ? 1e-9f : recovered;
+        // Division rounds to FP32. Correct the two shared-scale boundaries
+        // where multiplication alone can disagree for a binary16 source.
+        const float step = a * 0.125f;
+        auto boundary = [step](uint32_t i) {
+            FloatWord b;
+            b.f = step * float(i);
+            // At most one adjacent float can round across either boundary.
+            if (b.f / step < float(i)) return b.u + 1;
+            --b.u;
+            return b.u + uint32_t(b.f / step < float(i));
+        };
+        const uint32_t t12 = boundary(12), t14 = boundary(14);
+        for (uint32_t r = 0; r < 32; r += 4) {
+            cb_reserve_back(in, 1);
+            const uint32_t ptr = get_write_ptr(in);
+            auto params = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr);
+            FloatWord shared;
+            shared.f = a;
+            params[0] = shared.u;
+            params[1] = t12;
+            params[2] = t14;
+            for (uint32_t j = 0; j < 4; ++j)
+                noc_async_read(get_noc_addr(order[r+j], rows), ptr+256+256*j, 256);
+            noc_async_read_barrier();
+            cb_push_back(in, 1);
+            cb_wait_front(out, 1);
+            const uint32_t result = get_read_ptr(out);
+            auto words = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(result);
+            auto sums = reinterpret_cast<const volatile tt_l1_ptr float*>(result + 1024);
+            for (uint32_t j = 0; j < 4; ++j) {
+                const float sum = sums[16*j];
+                float norm = sum == 0 ? 0 : sum * invnorm(sum, 1e-30f);
+                rn[r+j] = to_bf16(half_float(half_word(norm)));
+                auto dest = reinterpret_cast<tt_l1_ptr uint32_t*>(base + 50304 + (r+j)*256);
+                for (uint32_t d = 0; d < 32; ++d) {
+                    dest[d] = words[j*64+2*d];
+                    dest[32+d] = words[j*64+2*d+1];
+                }
+            }
+            cb_pop_front(out, 1);
+        }
+        for (uint32_t r = 0; r < 32; ++r) {
+            for (uint32_t d = 0; d < 256; d += 4) {
+                uint32_t byte = 0;
+                for (uint32_t l = 0; l < 4; ++l)
+                    byte |= (code[r*256+fine_order[d+l]] & 3) << (2*l);
+                lo[r*64+d/4] = byte;
+            }
+            noc_async_write(base+60544+r*64,get_noc_addr(g*32+r,lower),64);
+        }
+        for (uint32_t d = 0; d < 8192; d += 4) {
+            uint32_t byte = 0;
+            for (uint32_t l = 0; l < 4; ++l)
+                byte |= (code[map[d+l]] >> 2) << (2*l);
+            up[d/4] = byte;
+        }
+        scale[0]=a/4.f;
+        table[g%16]=half_float(half_word(a/16.f));
+    }
+    if(g<upper_groups) {
+        noc_async_write(base+58496,get_noc_addr(g/2,upper)+(g%2)*2048,2048);
+        noc_async_write(base+62592,get_noc_addr(g,residual),64);
+        noc_async_write(base+62656,get_noc_addr(g,scales),64);
+    }
+    // Four-byte writes have matching low address bits and one writer/scale.
+    noc_async_write(base+62720+4*(g%16),get_noc_addr(g/16,tables)+4*(g%16),4);
+    noc_async_write_barrier();
+}
+"""
+
+GROUP_COMPUTE = INCLUDES + r"""
+// Round an FP32 mid-rise level to IEEE binary16 and widen it again.
+// At magnitude 1/2 an FP32 ulp is the binary16 subnormal step.
+[[gnu::always_inline]] inline vFloat half_level(vFloat x) {
+    vUInt raw = sfpi::as<vUInt>(x);
+    vUInt mag = raw & 0x7fffffffu;
+    vUInt half = (mag + 4095u + (sfpi::shft(mag,-13) & 1u)) & 0xffffe000u;
+    v_if (mag < 0x38800000u) {
+        vFloat small = sfpi::as<vFloat>(mag) + 0.5f;
+        half = sfpi::as<vUInt>(small - 0.5f);
+    } v_endif;
+    return sfpi::as<vFloat>(half | (raw & 0x80000000u));
+}
+
+// Work on one four-coordinate lane group at a time. Do not use BF16
+// for the intermediate row levels or the group's recovered range.
+[[gnu::noinline, gnu::noclone]] void levels() {
+    for (uint32_t i = 0; i < 8; ++i) {
+        store(64+i, vUInt(0u));
+        #pragma GCC unroll 4
+        for (uint32_t col = 0; col < 4; ++col) {
+            vUInt packed = word(2+i);
+            vFloat peak = sfpi::as<vFloat>(packed & 0xffff0000u);
+            vUInt code = sfpi::shft(packed, -int32_t(4*col)) & 15u;
+            vFloat j = sfpi::as<vFloat>(code | 0x4b000000u) - 8388608.f;
+            sfpi::dst_reg[32+4*i+col] = half_level((j - 7.5f) * (peak * 0.125f));
+        }
+    }
+}
+
+[[gnu::noinline, gnu::noclone]] void rebin(uint32_t s, uint32_t t12, uint32_t t14) {
+    for (uint32_t i = 0; i < 32; ++i) {
+        vFloat a = sfpi::as<vFloat>(vUInt(s));
+        vFloat src = sfpi::dst_reg[32+i];
+        vFloat shifted = src + a;
+        vFloat q = 0.f;
+        v_if (shifted >= a * 0.5f) { q = 4.f; } v_endif;
+        v_if (shifted >= a) { q = 8.f; } v_endif;
+        const vFloat threshold12 = sfpi::as<vFloat>(vUInt(t12));
+        v_if (shifted >= threshold12) { q = 12.f; } v_endif;
+        sfpi::dst_reg[96+i] = q;
+        vFloat trial = q + 2.f;
+        vFloat edge = trial * (a * 0.125f);
+        vFloat corrected = sfpi::as<vFloat>(vUInt(t14));
+        v_if (trial == 14.f) { edge = corrected; } v_endif;
+        v_if (shifted >= edge) { q = trial; } v_endif;
+        vFloat last = q + 1.f;
+        v_if (shifted >= last * (a * 0.125f)) { q = last; } v_endif;
+        vUInt bits = sfpi::as<vUInt>(q + 8388608.f) & 15u;
+        store(64+i/4, word(64+i/4) | sfpi::shft(bits, int32_t(8*(i%4))));
+    }
+}
+
+[[gnu::noinline, gnu::noclone]] void squared_errors(uint32_t s) {
+    for (uint32_t i = 0; i < 32; ++i) {
+        vFloat a = sfpi::as<vFloat>(vUInt(s));
+        vFloat q = sfpi::dst_reg[96+i];
+        vFloat src = sfpi::dst_reg[32+i];
+        vFloat coarse = q * 0.125f - 0.75f;
+        vFloat delta = src - coarse * a;
+        sfpi::dst_reg[96+i] = delta * delta;
+    }
+}
+
+[[gnu::noinline, gnu::noclone]] void residual_sums() {
+    // Each vector covers four adjacent 32-coordinate stripes. Transpose
+    // the stripes so each eight-lane subvector owns a separate centroid.
+    for (uint32_t i = 0; i < 8; ++i) {
+        vFloat a = sfpi::dst_reg[96+i], b = sfpi::dst_reg[104+i];
+        vFloat c = sfpi::dst_reg[112+i], d = sfpi::dst_reg[120+i];
+        sfpi::subvec_transp(a, b, c, d);
+        const uint32_t base = 32 + 16*(i/4) + i%4;
+        sfpi::dst_reg[base] = a;
+        sfpi::dst_reg[base+4] = b;
+        sfpi::dst_reg[base+8] = c;
+        sfpi::dst_reg[base+12] = d;
+    }
+    vFloat sum = 0.f;
+    for (uint32_t i = 32; i < 64; i += 4) {
+        vFloat a = sfpi::dst_reg[i], b = sfpi::dst_reg[i+1];
+        vFloat c = sfpi::dst_reg[i+2], d = sfpi::dst_reg[i+3];
+        #pragma GCC unroll 8
+        for (uint32_t j = 0; j < 8; ++j) {
+            sum = sum + a;
+            sum = sum + b;
+            sum = sum + c;
+            sum = sum + d;
+            sum = sfpi::subvec_shflror1(sum);
+        }
+    }
+    sfpi::dst_reg[72] = sum;
+}
+
+inline void group_rows(uint32_t s, uint32_t t12, uint32_t t14) {
+    levels();
+    rebin(s, t12, t14);
+    squared_errors(s);
+    residual_sums();
+}
+}
+#endif
+
+void kernel_main() {
+    constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
+    const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+    const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LIVE);
+    compute_kernel_hw_startup(in, in, out);
+    copy_tile_to_dst_init_short(in);
+    MATH(SFPU_UNARY_INIT(unused));
+    for (uint32_t g = first; g < last; ++g) {
+        cb_wait_front(in, 1);
+        [[maybe_unused]] const uint32_t a = read_tile_value(in, 0, 0);
+        [[maybe_unused]] const uint32_t t12 = read_tile_value(in, 0, 1);
+        [[maybe_unused]] const uint32_t t14 = read_tile_value(in, 0, 2);
+        for (uint32_t j = 0; j < 8; ++j) {
+            cb_wait_front(in, 1);
+            tile_regs_acquire();
+            copy_tile(in, 0, 0);
+            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+                group_rows, 0, VectorMode::None, a, t12, t14));
+            tile_regs_commit();
+            cb_pop_front(in, 1);
+            cb_reserve_back(out, 1);
+            tile_regs_wait();
+            pack_tile(2, out);
+            tile_regs_release();
+            cb_push_back(out, 1);
+        }
     }
 }
 """
