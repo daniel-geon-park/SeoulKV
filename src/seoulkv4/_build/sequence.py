@@ -19,9 +19,6 @@ class LayerSequence:
     def submit(self, program):
         self.add(self.tt.generic_op, *program)
 
-    def fence(self):
-        self.add(self.tt.synchronize_device, self.device)
-
     def control(self, tensor, words):
         # Until a data-dependent decision has a static device implementation,
         # do not dispatch its consumers with a different input profile.

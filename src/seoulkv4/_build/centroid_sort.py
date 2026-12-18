@@ -181,7 +181,6 @@ def stable_order(tt, device, *, nc, ranges, inverse, permutation, status, queue=
     if queue is not None:
         for args in programs:
             queue.submit(args)
-        queue.fence()
         return
     try:
         for args in programs:

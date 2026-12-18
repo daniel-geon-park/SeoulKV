@@ -188,7 +188,6 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
             queue.submit(first if batch == 0 else rest)
             for program in programs:
                 queue.submit(program)
-        queue.fence()
         return heads
     # Eager wins on wall time with one build per workspace. Capturing this
     # same body trades a small upload delay for fewer host submissions.

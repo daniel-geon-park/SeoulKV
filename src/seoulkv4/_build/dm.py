@@ -261,8 +261,6 @@ def dataflow_program(
 def submit(tt, device, program, *, queue=None, defer_sync=False):
     if queue is not None:
         queue.submit(program)
-        if not defer_sync:
-            queue.fence()
         return
     tt.generic_op(*program)
     if not defer_sync:
@@ -306,8 +304,6 @@ def repeat_rounds(
                 queue.submit(program)
         if last_program is not None:
             queue.submit(last_program)
-        if not defer_sync:
-            queue.fence()
         return
     # One in-order command queue enforces Lloyd's score -> update dependency.
     # The caller retains the workspace and any bucket buffers referenced by address.
