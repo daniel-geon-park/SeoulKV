@@ -1,5 +1,6 @@
 """Device grouped-centroid quantization and native Coarse/Fine layouts."""
 
+from seoulkv4._build import centroid_sfpu
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
@@ -23,57 +24,7 @@ auto half_float=[](uint16_t x)->float {
 };
 """
 
-ROW_QUANT = (
-    HALF
-    + r"""
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-// Transient row: 128 bytes of nibbles, sixteen rounded FP16 levels, then padding.
-auto packed = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base + 512);
-auto levels = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 640);
-auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 704);
-for (uint32_t c = 16 * get_arg_val<uint32_t>(BUILD_RT_FIRST);
-     c < 16 * get_arg_val<uint32_t>(BUILD_RT_LAST); ++c) {
-    noc_async_read(get_noc_addr(c, source), base, 512);
-    noc_async_read_barrier();
-    float a = 1e-9f;
-    uint32_t error = 0;
-    for (uint32_t d = 0; d < 256; ++d) {
-        if ((row[d] & 0x7fff) >= 0x7f80) error = 1;
-        const float v = from_bf16(row[d] & 0x7fff);
-        if (v > a) a = v;
-    }
-    volatile float twice = a * 2.f;
-    volatile float step = twice / 16.f;
-    for (uint32_t j = 0; j < 16; ++j) {
-        volatile float product = (float(j) + 0.5f) * step;
-        levels[j] = half_word(product - a);
-    }
-    uint32_t used = 0;
-    for (uint32_t d = 0; d < 256; d += 2) {
-        uint32_t pair = 0;
-        for (uint32_t lane = 0; lane < 2; ++lane) {
-            volatile float shifted = from_bf16(row[d+lane]) + a;
-            const float z = shifted / step;
-            const uint32_t j = z <= 0.f ? 0 : z >= 15.f ? 15 : uint32_t(z);
-            used |= 1u << j;
-            pair |= j << (4*lane);
-        }
-        packed[d/2] = pair;
-    }
-    uint32_t magnitude = 0;
-    for (uint32_t j = 0; j < 16; ++j) {
-        const uint32_t bits = levels[j] & 0x7fffu;
-        if ((used & (1u << j)) && bits <= 0x7c00u && bits > magnitude) magnitude = bits;
-    }
-    packet[c % 16] = magnitude | (error << 15);
-    noc_async_write(base + 512, get_noc_addr(c, rows), 160);
-    if (c % 16 == 15)
-        noc_async_write(base+704, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
-    noc_async_write_barrier();
-}
-"""
-)
+ROW_QUANT = HALF + centroid_sfpu.ROW
 
 SORT = r"""
 // Positive half magnitudes have the same ordering as recovered FP32 scales.
@@ -259,6 +210,7 @@ def build(
     grid = device.compute_with_storage_grid_size()
     rows = allocate(tt, device, nc, 192, tt.uint8)
     ranges = allocate(tt, device, (nc + 63) // 64, 64, tt.uint32)
+    row_jobs = jobs(device, nc // 16, workers=grid.x * grid.y - int(next_seeds is not None))
     launch(
         tt,
         device,
@@ -266,7 +218,12 @@ def build(
         dict(source=source, rows=rows, ranges=ranges),
         pages=dict(source=512, rows=192, ranges=256),
         scalars={},
-        jobs=jobs(device, nc // 16, workers=grid.x * grid.y - int(next_seeds is not None)),
+        jobs=row_jobs,
+        writer_jobs=row_jobs,
+        compute=centroid_sfpu.ROW_COMPUTE,
+        compute_cbs=centroid_sfpu.buffers(tt),
+        compute_uses_jobs=True,
+        scratch=1600,
         companion=next_seeds,
     )
     permutation = allocate(tt, device, nc // 16, 16, tt.uint32)
