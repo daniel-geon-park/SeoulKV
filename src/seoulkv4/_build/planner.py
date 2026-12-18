@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from . import leaf_schedule
 from .dm import allocate, launch, read_control
 
 # The CPU reference uses libstdc++ partial_sort/nth_element. Matching its pivot
@@ -20,7 +21,8 @@ inline void ordered_topk(T* rows, uint32_t length, uint32_t k, Compare before) {
 }
 """
 
-PLAN = r"""
+PLAN = (
+    r"""
 const uint32_t buckets = get_arg_val<uint32_t>(BUILD_RT_BUCKETS);
 const uint32_t nc = get_arg_val<uint32_t>(BUILD_RT_CENTROIDS);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_KEYS);
@@ -104,10 +106,14 @@ for (uint32_t i = 0; i < buckets; ++i) {
 packet[0] = deficit || end_key != n || end_leaf != nc;
 packet[1] = uint32_t(pairs);
 packet[2] = uint32_t(pairs >> 32);
+"""
+    + leaf_schedule.PLACE
+    + r"""
 noc_async_write(uint32_t(reinterpret_cast<uintptr_t>(packet)),
                 get_noc_addr(0, schedule), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
 noc_async_write_barrier();
 """
+)
 
 
 @dataclass
@@ -115,6 +121,7 @@ class BucketPlan:
     tensor: object
     ends: tuple
     pairs: int
+    placement: object = None
 
 
 def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
@@ -122,18 +129,35 @@ def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
         raise ValueError("device planner supports 1..128 buckets")
     words = 16 + ((2 * buckets + 15) // 16) * 16
     schedule = allocate(tt, device, 1, words, tt.uint32)
+    grid = device.compute_with_storage_grid_size()
+    tensors = dict(histogram=counts, schedule=schedule)
+    pages = dict(histogram=int(counts.shape[1]) * 4, schedule=words * 4)
+    if (
+        grid.x * grid.y == leaf_schedule.WORKERS
+        and buckets == 128
+        and 65536 <= keys <= 131072
+    ):
+        tensors["placement"] = allocate(
+            tt, device, leaf_schedule.BATCHES, leaf_schedule.SLOTS * 8, tt.uint32
+        )
+        pages["placement"] = leaf_schedule.SLOTS * 32
     launch(
         tt,
         device,
         PLAN,
-        dict(histogram=counts, schedule=schedule),
-        pages=dict(histogram=int(counts.shape[1]) * 4, schedule=words * 4),
+        tensors,
+        pages=pages,
         scalars=dict(count_bytes=int(counts.shape[1]) * 4, schedule_bytes=words * 4),
         jobs=[dict(buckets=buckets, keys=keys, centroids=centroids)],
-        preamble=TOPK,
+        preamble=TOPK + leaf_schedule.HEADER,
     )
     packet = read_control(tt, schedule, words)
     if packet[0]:
         raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
     ends = tuple((packet[16 + 2 * i], packet[17 + 2 * i]) for i in range(buckets))
-    return BucketPlan(schedule, ends, packet[1] | packet[2] << 32)
+    return BucketPlan(
+        schedule,
+        ends,
+        packet[1] | packet[2] << 32,
+        tensors["placement"] if packet[3] else None,
+    )

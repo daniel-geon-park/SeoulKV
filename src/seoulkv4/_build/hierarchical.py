@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import leaf_batches, leaf_schedule
+from . import leaf_batches, leaf_schedule, leaf_work
 
 from .planner import BucketPlan, plan_buckets
 
@@ -73,7 +73,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
     slices.sort(key=lambda item: item[2])
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
-    batches = leaf_schedule.batches(slices) if grid.x * grid.y == 110 and n == 130688 else None
+    batches = leaf_schedule.batches(slices) if plan.placement is not None else None
     shared = None
     if batches is None:
         batches = [slices[i:i+batch_size] for i in range(0, len(slices), batch_size)]
@@ -84,8 +84,13 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         if "arena" not in pool:
             pool["arena"] = leaf_batches.arena(tt, device)
         shared = pool["arena"]
-    for batch in batches:
+        operands = dict(source=bucketed, seeds=initial, tokens=tokens, result=centroids,
+                        memberships=memberships, **shared)
+        work = leaf_work.generate(tt,device,plan.placement,operands)
+        local = leaf_work.local_packets(tt,device)
+    for bi,batch in enumerate(batches):
         if shared is not None:
+            leaf_work.activate(tt,device,work,local,bi)
             slots = leaf_batches.arena_slots(shared, batch)
         buckets = leaf_batches.fit(
             tt,
