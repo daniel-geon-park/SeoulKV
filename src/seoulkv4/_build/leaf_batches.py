@@ -2,92 +2,95 @@
 
 from dataclasses import dataclass
 
-from . import kmeans, leaf_scoring
+from . import kmeans, leaf_reduce, leaf_scoring
 from .dm import allocate, launch, repeat_rounds
 from .tiling import TILE_OPERANDS
 
-UPDATE = r"""
-// Each worker owns up to 32 consecutive centroids from one bucket. Tensor
-// accessors share their DRAM layout across the batch; the bases are per worker.
+UPDATE = (
+    leaf_reduce.DATAFLOW
+    + r"""
+// Each data mover owns one block of 32 centroids within a bucket.
 constexpr uint32_t dim = 256, width = 32, batch_rows = 16;
 const auto x = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
 const auto ids = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
 const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
-if (n == 0) return;  // Unpaired writer on the final wave.
+auto send = [&](uint32_t word) {
+    cb_reserve_back(tag_cb, 1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb)) = word;
+    cb_push_back(tag_cb, 1);
+};
+// Even an idle paired writer must terminate its compute stream.
+if (!n) { send(0); return; }
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-auto total = reinterpret_cast<tt_l1_ptr float*>(base);
-auto partial = total + width * dim;
-auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(partial + width * dim);
-const uint32_t id_addr = base + 2 * width * dim * 4 + width * 4;
-const uint32_t row_addr = id_addr + batch_rows * 64;
+const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
+auto mean = reinterpret_cast<tt_l1_ptr float*>(tile_addr + 8*2048);
+auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(mean + dim);
+const uint32_t id_addr = reinterpret_cast<uint32_t>(counts + width);
+const uint32_t row_addr = id_addr + batch_rows*64;
 auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(id_addr);
 auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(row_addr);
-const bool track = get_arg_val<uint32_t>(BUILD_RT_TRACK);
-auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr + batch_rows * 512);
-uint32_t dirty = ~0u;
-if (track) {
-    dirty = 0;
-    for (uint32_t r = 0; r < n; r += batch_rows) {
-        const uint32_t size = n-r < batch_rows ? n-r : batch_rows;
-        for (uint32_t i = 0; i < size; ++i)
-            noc_async_read(get_noc_addr(r+i, ids), id_addr+i*64, 64);
-        noc_async_read_barrier();
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint32_t next = label[i*16], old = label[i*16+2];
-            owners[r+i] = next;
-            if (next == old) continue;
-            if (next-first < width) dirty |= 1u << (next-first);
-            if (old-first < width) dirty |= 1u << (old-first);
-        }
+auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr + 512);
+auto links = owners + n;
+uint32_t dirty = get_arg_val<uint32_t>(BUILD_RT_TRACK) ? 0 : ~0u;
+for (uint32_t r = 0; r < n; r += batch_rows) {
+    const uint32_t size = n-r < batch_rows ? n-r : batch_rows;
+    for (uint32_t i = 0; i < size; ++i)
+        noc_async_read(get_noc_addr(r+i, ids), id_addr+i*64, 64);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t next = label[16*i], old = label[16*i+2];
+        owners[r+i] = next-first < width ? next-first : width;
+        if (next == old) continue;
+        if (next-first < width) dirty |= 1u << (next-first);
+        if (old-first < width) dirty |= 1u << (old-first);
     }
-    // Identical membership and identical reduction order yield the same BF16 row.
-    if (!dirty) return;
 }
+if (!dirty) { send(0); return; }
+
+// Prepend in reverse order to retain the original FP32 reduction order.
+// Each nibble selects a row within a quartet and marks its final shard member.
+uint32_t heads[8], loc[8];
+for (uint32_t g = 0; g < 8; ++g) heads[g] = n;
 for (uint32_t c = 0; c < width; ++c) counts[c] = 0;
-for (uint32_t d = 0; d < width * dim; ++d) total[d] = 0;
-for (uint32_t w = 0; w < shards; ++w) {
-    // Match the production FP32 summation order, including shard boundaries.
-    const uint32_t end = n * (w + 1) / shards;
-    uint32_t touched = 0;
-    for (uint32_t r = n * w / shards; r < end; r += batch_rows) {
-        const uint32_t size = end - r < batch_rows ? end - r : batch_rows;
-        if (!track) {
-            for (uint32_t i = 0; i < size; ++i)
-                noc_async_read(get_noc_addr(r + i, ids), id_addr + i * 64, 64);
-            noc_async_read_barrier();
-        }
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint32_t c = (track ? owners[r+i] : label[i*16]) - first;
-            if (c < width && (dirty & (1u << c)))
-                noc_async_read(get_noc_addr(r + i, x), row_addr + i * 512, 512);
-        }
-        noc_async_read_barrier();
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint32_t c = (track ? owners[r+i] : label[i*16]) - first;
-            if (c >= width || !(dirty & (1u << c))) continue;
-            auto sum = partial + c * dim;
-            const auto input = row + i * dim;
-            const uint32_t bit = 1u << c;
-            if (touched & bit) {
-                for (uint32_t d = 0; d < dim; ++d) sum[d] += from_bf16(input[d]);
-            } else {
-                for (uint32_t d = 0; d < dim; ++d) sum[d] = 0.f + from_bf16(input[d]);
-                touched |= bit;
-            }
-            ++counts[c];
-        }
-    }
-    for (uint32_t c = 0; c < width; ++c) {
-        if (!(touched & (1u << c))) continue;
-        for (uint32_t d = c * dim; d < (c + 1) * dim; ++d) total[d] += partial[d];
+for (uint32_t w = shards; w > 0; --w) {
+    uint32_t seen = 0;
+    const uint32_t start = n*(w-1)/shards;
+    for (uint32_t r = n*w/shards; r > start;) {
+        const uint32_t c = owners[--r];
+        if (c >= width || !(dirty & (1u << c))) continue;
+        ++counts[c];
+        owners[r] = valid_row | (c & 3) | ((seen & (1u << c)) ? 0 : shard_end);
+        seen |= 1u << c;
+        links[r] = heads[c/4];
+        heads[c/4] = r;
     }
 }
-// Reuse the dead partial-sum storage for eight BF16 operand tiles.
-const uint32_t tile_addr = base + width * dim * sizeof(float);
+uint32_t groups = 0;
+for (uint32_t g = 0; g < 8; ++g) {
+    uint32_t r = heads[g];
+    if (r == n) continue;
+    loc[g] = groups++;
+    while (r < n) {
+        uint32_t word = 0;
+        cb_reserve_back(input_cb, 1);
+        const uint32_t ptr = get_write_ptr(input_cb);
+        for (uint32_t i = 0; i < 4 && r < n; ++i) {
+            noc_async_read(get_noc_addr(r, x), ptr+i*512, 512);
+            word |= owners[r] << (4*i);
+            r = links[r];
+        }
+        noc_async_read_barrier();
+        cb_push_back(input_cb, 1);
+        send(word | (r == n ? quartet_end : 0u));
+    }
+}
+send(0);
+if (!groups) return;
+cb_wait_front(sum_cb, groups);
+auto sums = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(sum_cb));
 const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
 if (pack_tiles) {
     for (uint32_t t = 0; t < 8; ++t)
@@ -99,14 +102,15 @@ auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
 for (uint32_t c = 0; c < width; ++c) {
     const uint32_t members = counts[c];
     if (!members) continue;  // Empty and unchanged centroids stay in place.
+    const auto src = sums + (loc[c/4]*4 + c%4)*dim;
     float norm = 0;
     for (uint32_t d = 0; d < dim; ++d) {
-        total[c * dim + d] /= float(members);
-        norm += total[c * dim + d] * total[c * dim + d];
+        mean[d] = src[d] / float(members);
+        norm += mean[d] * mean[d];
     }
     const float inv = invnorm(norm, 1e-12f);
     for (uint32_t d = 0; d < dim; ++d)
-        row[d] = to_bf16(total[c * dim + d] * inv);
+        row[d] = to_bf16(mean[d] * inv);
     if (pack_tiles) {
         for (uint32_t face = 0; face < dim / 16; ++face) {
             const uint32_t pos = (face/2)*512 + (c/16)*256 + (face%2)*128 + (c%16)*8;
@@ -121,7 +125,9 @@ if (pack_tiles) {
         noc_async_write(tile_addr+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
     noc_async_write_barrier();
 }
+cb_pop_front(sum_cb, groups);
 """
+)
 
 
 @dataclass
@@ -139,6 +145,26 @@ class Bucket:
 
 
 def update_batch(tt, device, buckets, *, defer_sync=False):
+    # Large buckets already use synchronous, chunked assignment. Bound
+    # the per-RISC row lists to the same size and use the ordered two-pass
+    # reduction for those buckets, which have no persistent center tiles.
+    native = []
+    for bucket in buckets:
+        if bucket.size > 8192:
+            bucket.centers = kmeans.update(
+                tt,
+                device,
+                bucket.keys,
+                bucket.labels,
+                bucket.centers,
+                live=bucket.leaves,
+                epsilon=1e-12,
+            )
+        else:
+            native.append(bucket)
+    if not native:
+        return []
+    buckets = native
     grid = device.compute_with_storage_grid_size()
     capacity = grid.x * grid.y
     work = []
@@ -193,8 +219,16 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             jobs=readers,
             writer_jobs=writers or None,
             defer_sync=defer_sync,
-            scratch=81920
-            + 64 * max(((j["rows"] + 31) // 32 for j in wave if j["track"]), default=0),
+            compute=leaf_reduce.compute(bool(writers)),
+            compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
+            # 8 BF16 tiles, FP32 mean, counts, 16 labels, one BF16 row,
+            # and two uint16 arrays for the ordered stream.
+            scratch=8 * 2048
+            + 1024
+            + 128
+            + 16 * 64
+            + 512
+            + 64 * max((j["rows"] + 15) // 16 for j in wave),
         )
 
         programs.append((list(witnesses.values()), program))
@@ -436,7 +470,10 @@ def fit(tt, device, bucketed, initial, slices, *, iterations, defer_sync=False):
                 updates = update_batch(tt, device, active, defer_sync=queued)
                 if queued:
                     repeat_rounds(
-                        tt, device, [assignment, *updates], iterations - 1,
+                        tt,
+                        device,
+                        [assignment, *updates],
+                        iterations - 1,
                         defer_sync=True,
                     )
                     break

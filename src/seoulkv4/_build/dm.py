@@ -42,6 +42,8 @@ def dataflow_program(
     writer_jobs=None,
     worker_offset=0,
     writer_only=False,
+    compute=None,
+    compute_cbs=(),
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
     names = tuple(tensors)
@@ -107,7 +109,9 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     processors = [(jobs, BuildCB.SCRATCH, tt.ReaderConfigDescriptor())]
     if writer_only:
         if writer_jobs is not None:
-            raise ValueError("writer_only and paired writer_jobs are mutually exclusive")
+            raise ValueError(
+                "writer_only and paired writer_jobs are mutually exclusive"
+            )
         processors = [(jobs, BuildCB.WRITER_SCRATCH, tt.WriterConfigDescriptor())]
     elif writer_jobs is not None:
         if len(writer_jobs) != len(jobs):
@@ -148,6 +152,32 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
                 ],
             )
         )
+    if compute is not None:
+        # The compute stream receives all work through the local CBs.
+        kernels.append(
+            tt.KernelDescriptor(
+                kernel_source=compute,
+                source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=cores,
+                config=tt.ComputeConfigDescriptor(
+                    math_fidelity=tt.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                ),
+            )
+        )
+        for slot, dtype, page, depth in compute_cbs:
+            cbs.append(
+                tt.CBDescriptor(
+                    total_size=page * depth,
+                    core_ranges=cores,
+                    format_descriptors=[
+                        tt.CBFormatDescriptor(
+                            buffer_index=int(slot), data_format=dtype, page_size=page
+                        )
+                    ],
+                )
+            )
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     io = list(tensors.values())
     # generic_op requires two handles even for a write-only fill. Alias its
