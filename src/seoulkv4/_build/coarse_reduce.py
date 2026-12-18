@@ -1,0 +1,141 @@
+"""Worker-private centroid partials as sparse membership times BF16 keys."""
+
+from enum import IntEnum
+
+from seoulkv4._kernels.common.cb_layout import cpp_defines
+
+
+class PartialCB(IntEnum):
+    MEMBERS = 2
+    KEYS = 3
+    SUMS = 4
+    PASSES = 5
+
+
+def buffers(tt):
+    return (
+        (PartialCB.MEMBERS, tt.bfloat16, 2048, 4),
+        (PartialCB.KEYS, tt.bfloat16, 2048, 16),
+        (PartialCB.SUMS, tt.float32, 4096, 4),
+        (PartialCB.PASSES, tt.uint32, 4096, 4),
+    )
+
+
+HEADER = cpp_defines(PartialCB)
+
+DATAFLOW = HEADER + r"""
+constexpr uint32_t count = get_compile_time_arg_val(BUILD_CT_COUNT);
+constexpr uint32_t start = get_compile_time_arg_val(BUILD_CT_CFIRST);
+const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
+const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t buf = base + count * 64;
+auto cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+constexpr uint32_t membership = SKV4_CB_MEMBERS, in = SKV4_CB_KEYS, out = SKV4_CB_SUMS;
+for (uint32_t c = 0; c < count; ++c) cnt[c*16] = 0;
+for (uint32_t group = 0; group < count; group += 32) {
+    // Four FP32 Dst tiles cover 128 coordinates. The two halves use the
+    // same membership, but only the first half contributes to row counts.
+    for (uint32_t bank = 0; bank < 8; bank += 4) {
+        for (uint32_t b = first/32; b < (last+31)/32; ++b) {
+            const uint32_t lo = first > b*32 ? first - b*32 : 0;
+            const uint32_t hi = last < b*32+32 ? last - b*32 : 32;
+            cb_reserve_back(in, 4);
+            for (uint32_t r = lo; r < hi; ++r)
+                noc_async_read(get_noc_addr(b*32+r, labels), buf+r*64, 64);
+            for (uint32_t t = 0; t < 4; ++t)
+                noc_async_read(get_noc_addr(b*8+bank+t, keys), get_write_ptr(in)+t*2048, 2048);
+            noc_async_read_barrier();
+            // The matrix engine rounds colliding terms within a dot product.
+            // Give every center at most one key per pass, in row order.
+            uint32_t pass[32], repeats[32] = {}, passes = 0;
+            for (uint32_t r = lo; r < hi; ++r) {
+                const uint32_t c = ids[r*16] - start - group;
+                if (c >= 32) {
+                    pass[r] = 32;
+                    continue;
+                }
+                pass[r] = repeats[c]++;
+                if (passes < repeats[c]) passes = repeats[c];
+                if (bank == 0) ++cnt[(group+c)*16];
+            }
+            cb_reserve_back(SKV4_CB_PASSES, 1);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_PASSES))[0] = passes;
+            cb_push_back(SKV4_CB_PASSES, 1);
+            cb_push_back(in, 4);
+            for (uint32_t i = 0; i < passes; ++i) {
+                cb_reserve_back(membership, 1);
+                const uint32_t mask = get_write_ptr(membership);
+                for (uint32_t j = 0; j < 2048; j += MEM_ZEROS_SIZE)
+                    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), mask+j, MEM_ZEROS_SIZE);
+                noc_async_read_barrier();
+                auto a = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mask);
+                for (uint32_t r = lo; r < hi; ++r) {
+                    if (pass[r] != i) continue;
+                    const uint32_t c = ids[r*16] - start - group;
+                    a[(c/16*2+r/16)*256 + (c%16)*16 + r%16] = 0x3f80;
+                }
+                cb_push_back(membership, 1);
+            }
+        }
+        cb_wait_front(out, 4);
+        // Each contiguous FP32 face row is a single 64-byte transfer.
+        const uint32_t packed = get_read_ptr(out);
+        for (uint32_t t = 0; t < 4; ++t) {
+            for (uint32_t f = 0; f < 4; ++f) {
+                const uint32_t off = (bank+t)*128 + (f%2)*64;
+                const uint32_t page = worker*count + group + (f/2)*16;
+                for (uint32_t r = 0; r < 16; ++r)
+                    noc_async_write(packed+t*4096+f*1024+r*64, get_noc_addr(page+r, sums, off), 64);
+            }
+        }
+        noc_async_write_barrier();
+        cb_pop_front(out, 4);
+    }
+}
+for (uint32_t c = 0; c < count; ++c)
+    noc_async_write(base+c*64, get_noc_addr(worker*count+c, counts), 64);
+noc_async_write_barrier();
+"""
+
+COMPUTE = HEADER + r"""
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/matmul.h"
+#include "api/compute/cb_api.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "api/dataflow/circular_buffer.h"
+
+void kernel_main() {
+    constexpr uint32_t a = SKV4_CB_MEMBERS, b = SKV4_CB_KEYS, c = SKV4_CB_SUMS;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(a, b, c);
+    matmul_init(a, b);
+    const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
+    const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+    const uint32_t groups = get_arg_val<uint32_t>(BUILD_RT_GROUPS);
+    for (uint32_t half = 0; half < groups*2; ++half) {
+        cb_reserve_back(c, 4);
+        tile_regs_acquire();
+        for (uint32_t i = first/32; i < (last+31)/32; ++i) {
+            cb_wait_front(SKV4_CB_PASSES, 1);
+            const uint32_t passes = read_tile_value(SKV4_CB_PASSES, 0, 0);
+            cb_pop_front(SKV4_CB_PASSES, 1);
+            cb_wait_front(b, 4);
+            for (uint32_t j = 0; j < passes; ++j) {
+                cb_wait_front(a, 1);
+                for (uint32_t t = 0; t < 4; ++t) matmul_tiles(a, b, 0, t, t);
+                cb_pop_front(a, 1);
+            }
+            cb_pop_front(b, 4);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < 4; ++t) pack_tile(t, c);
+        tile_regs_release();
+        cb_push_back(c, 4);
+    }
+}
+"""
