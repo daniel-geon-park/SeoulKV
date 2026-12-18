@@ -32,9 +32,35 @@ const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t buf = base + count * 64;
 auto cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
 constexpr uint32_t membership = SKV4_CB_MEMBERS, in = SKV4_CB_KEYS, out = SKV4_CB_SUMS;
 for (uint32_t c = 0; c < count; ++c) cnt[c*16] = 0;
+#if COARSE_PACKED_IDS
+// One 64-byte page per tile. The first half holds IDs. Build a tag in
+// the second half with a group number and a 5-bit collision pass.
+const uint32_t tiles = (last+31)/32 - first/32;
+auto tags = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(buf);
+auto lengths = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + tiles*64);
+for (uint32_t t = 0; t < tiles; ++t)
+    noc_async_read(get_noc_addr(first/32+t, labels), buf+t*64, 64);
+noc_async_read_barrier();
+for (uint32_t t = 0; t < tiles; ++t) {
+    const uint32_t begin = (first/32+t)*32;
+    const uint32_t lo = first > begin ? first-begin : 0;
+    const uint32_t hi = last < begin+32 ? last-begin : 32;
+    uint8_t repeats[128] = {};
+    uint32_t longest[4] = {};
+    for (uint32_t r = lo; r < hi; ++r) {
+        const uint32_t c = tags[t*64+r];
+        const uint32_t pass = repeats[c]++;
+        tags[t*64+32+r] = (c / 32) * 32 + pass;
+        if (longest[c/32] <= pass) longest[c/32] = pass+1;
+        ++cnt[c*16];
+    }
+    for (uint32_t g = 0; g < 4; ++g) lengths[4*t+g] = longest[g];
+}
+#else
+auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+#endif
 for (uint32_t group = 0; group < count; group += 32) {
     // Four FP32 Dst tiles cover 128 coordinates. The two halves use the
     // same membership, but only the first half contributes to row counts.
@@ -43,13 +69,19 @@ for (uint32_t group = 0; group < count; group += 32) {
             const uint32_t lo = first > b*32 ? first - b*32 : 0;
             const uint32_t hi = last < b*32+32 ? last - b*32 : 32;
             cb_reserve_back(in, 4);
+#if !COARSE_PACKED_IDS
             for (uint32_t r = lo; r < hi; ++r)
                 noc_async_read(get_noc_addr(b*32+r, labels), buf+r*64, 64);
+#endif
             for (uint32_t t = 0; t < 4; ++t)
                 noc_async_read(get_noc_addr(b*8+bank+t, keys), get_write_ptr(in)+t*2048, 2048);
             noc_async_read_barrier();
             // The matrix engine rounds colliding terms within a dot product.
             // Give every center at most one key per pass, in row order.
+#if COARSE_PACKED_IDS
+            const uint32_t tile = b - first/32;
+            const uint32_t passes = lengths[4*tile + group/32];
+#else
             uint32_t pass[32], repeats[32] = {}, passes = 0;
             for (uint32_t r = lo; r < hi; ++r) {
                 const uint32_t c = ids[r*16] - start - group;
@@ -61,6 +93,7 @@ for (uint32_t group = 0; group < count; group += 32) {
                 if (passes < repeats[c]) passes = repeats[c];
                 if (bank == 0) ++cnt[(group+c)*16];
             }
+#endif
             cb_reserve_back(SKV4_CB_PASSES, 1);
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_PASSES))[0] = passes;
             cb_push_back(SKV4_CB_PASSES, 1);
@@ -73,8 +106,13 @@ for (uint32_t group = 0; group < count; group += 32) {
                 noc_async_read_barrier();
                 auto a = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mask);
                 for (uint32_t r = lo; r < hi; ++r) {
+#if COARSE_PACKED_IDS
+                    if (tags[tile*64+32+r] != group+i) continue;
+                    const uint32_t c = tags[tile*64+r] & 31u;
+#else
                     if (pass[r] != i) continue;
                     const uint32_t c = ids[r*16] - start - group;
+#endif
                     a[(c/16*2+r/16)*256 + (c%16)*16 + r%16] = 0x3f80;
                 }
                 cb_push_back(membership, 1);

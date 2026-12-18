@@ -135,11 +135,17 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
     return out
 
 
-def _update_programs(tt, device, x, labels, previous, out, epsilon):
+def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_ids=False):
     """Bind partial and final reductions to a shared, per-call scratch allocation."""
     padded = int(previous.shape[-2])
     work = jobs(device, int(x.shape[-2]))
     workers = len(work)
+    # Shard ends need not be tile aligned. Each tile has one label page
+    # and four private pass counts, shared between the two coordinate halves.
+    tiles = max((j["last"] + 31) // 32 - j["first"] // 32 for j in work)
+    if packed_ids and (padded > 128 or tiles > 64):
+        raise ValueError("Packed Coarse assignment exceeds the worker route capacity")
+    route_bytes = tiles * (64 + 4 * 4) if packed_ids else 32 * 64
     grid = device.compute_with_storage_grid_size()
     scratch_rows = workers * min(128, padded)
     sums = allocate(tt, device, scratch_rows, 256, tt.float32)
@@ -157,7 +163,8 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon):
             pages=dict(keys=2048, labels=64, sums=1024, counts=64),
             scalars=dict(count=count, cfirst=start),
             jobs=[dict(j, worker=w, groups=count // 32) for w, j in enumerate(work)],
-            scratch=(count + 32) * 64,
+            scratch=count * 64 + route_bytes,
+            preamble=f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
             compute=coarse_reduce.COMPUTE,
             compute_cbs=coarse_reduce.buffers(tt),
             compute_uses_jobs=True,
@@ -221,10 +228,17 @@ def spherical(
         leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only)
         return c, labels
 
-    assignment = leaf_scoring.score_program(tt, device, [group], ranges, top_one=True)
+    # Bound private route storage to 5 KiB per worker. Partitioning always
+    # consumes the full-width per-key result of the last assignment.
+    packed_ids = partition_only and nc <= 128 and blocks <= grid.x * grid.y * 63
+    assignment = leaf_scoring.score_program(
+        tt, device, [group], ranges, top_one=True, packed_ids=packed_ids
+    )
     # The previous row is only read for an empty centroid, by its sole writer.
     # Other centroids depend exclusively on sums from the finished assignment.
-    updates = _update_programs(tt, device, key_tiles, labels, c, c, epsilon)
+    updates = _update_programs(
+        tt, device, key_tiles, labels, c, c, epsilon, packed_ids=packed_ids
+    )
     padded = int(c.shape[-2])
     operands = dict(rows=c, tiles=center_tiles)
     tile_args = dict(
@@ -247,8 +261,8 @@ def spherical(
     )
     final_assignment = (
         assignment
-        if partition_only
-        else leaf_scoring.score_program(tt, device, [group], ranges)
+        if partition_only and not packed_ids
+        else leaf_scoring.score_program(tt, device, [group], ranges, top_one=partition_only)
     )
     repeat_rounds(
         tt,

@@ -310,7 +310,8 @@ void kernel_main() {
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const bool track = LEAF_ARG(LEAF_TRACK_CHANGES);
     // Use a separate scratch page for old IDs. Zero padding once per worker.
-    for (uint32_t w = 0; w < rows*16; ++w) labels[w] = 0;
+    constexpr uint32_t words = COARSE_PACKED_IDS ? page / sizeof(uint32_t) : rows*16;
+    for (uint32_t w = 0; w < words; ++w) labels[w] = 0;
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         if (track) {
@@ -320,6 +321,14 @@ void kernel_main() {
         }
         cb_wait_front(SKV4_CB_SCORE, 1);
         auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
+#if COARSE_PACKED_IDS
+        // Internal Lloyd assignments only. One page covers all 32 input rows.
+        auto ids = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base);
+        for (uint32_t r = 0; r < count; ++r)
+            ids[r] = tile[(r/16)*512 + (r%16)*16] & 0xffu;
+        cb_pop_front(SKV4_CB_SCORE, 1);
+        noc_async_write(base, get_noc_addr(b, output), page);
+#else
         for (uint32_t r = 0; r < count; ++r) {
             const uint32_t row = (r/16)*512 + (r%16)*16;
             labels[r*16] = tile[row] & 0xffffu;
@@ -337,6 +346,7 @@ void kernel_main() {
         }
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, get_noc_addr(key_row+b*rows+r, output), page);
+#endif
         noc_async_write_barrier();
     }
 }
@@ -358,7 +368,19 @@ class ScoreGroup:
     route_page: int = 0
 
 
-def score_program(tt, device, groups, ranges, *, top_one=False, packet=None):
+def score_program(
+    tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False
+):
+    if packed_ids and (
+        not top_one
+        or packet is not None
+        or len(groups) != 1
+        or groups[0].leaves > 128
+        or groups[0].key_row
+        or groups[0].track_changes
+        or groups[0].routes is not None
+    ):
+        raise ValueError("Packed IDs require one untracked Coarse group with <=128 centers")
     grid = device.compute_with_storage_grid_size()
     ranges = list(ranges)
     layout_key = (tt, grid.x, grid.y, 0, len(ranges))
@@ -399,6 +421,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False, packet=None):
         return tt.KernelDescriptor(
             kernel_source=(
                 f"#define LEAF_TOP_ONE {int(top_one)}\n"
+                f"#define COARSE_PACKED_IDS {int(packed_ids)}\n"
                 + job_access(packet is not None)
                 + HEADER
                 + source
