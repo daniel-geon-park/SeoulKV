@@ -237,6 +237,39 @@ def row_ranges(device, sizes):
             yield bucket, first, min(first + chunk, size)
 
 
+def score_ranges(buckets, workers, *, top_one):
+    """Balance contiguous key tiles by the number of comparisons on BRISC."""
+    if len(buckets) > workers:
+        raise ValueError("each leaf bucket requires at least one worker")
+    if not buckets:
+        return
+
+    # SFPU reduces each complete 64-column pair. The writer handles the
+    # tail directly. Allow ten comparisons' worth of fixed work per row.
+    costs = []
+    for bucket in buckets:
+        pairs, tail = divmod(bucket.leaves, 64)
+        cost = (16 if top_one else 32) * pairs + tail + 10
+        costs.append(((bucket.size + 31) // 32, cost))
+
+    # Find the smallest per-worker budget that fits the grid. At a given
+    # budget each worker can take at most budget // cost rows of tiles.
+    low = max(cost for _, cost in costs)
+    high = max(rows * cost for rows, cost in costs)
+    while low < high:
+        limit = (low + high) // 2
+        needed = sum(1 + (rows - 1) // (limit // cost) for rows, cost in costs)
+        if needed <= workers:
+            high = limit
+        else:
+            low = limit + 1
+
+    for i, (rows, cost) in enumerate(costs):
+        parts = 1 + (rows - 1) // (low // cost)
+        for part in range(parts):
+            yield i, rows * part // parts, rows * (part + 1) // parts
+
+
 def extract_keys(tt, device, bucketed, slices):
     sizes = [size for _, _, size, _ in slices]
     outputs = [allocate(tt, device, size, 256, tt.bfloat16) for size in sizes]
@@ -337,7 +370,8 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
                 bucket.track_changes,
             )
         )
-    ranges = row_ranges(device, [(b.size + 31) // 32 for b in native])
+    grid = device.compute_with_storage_grid_size()
+    ranges = score_ranges(native, grid.x * grid.y, top_one=refining)
     return leaf_scoring.score(
         tt, device, groups, ranges, top_one=refining, defer_sync=defer_sync
     )
