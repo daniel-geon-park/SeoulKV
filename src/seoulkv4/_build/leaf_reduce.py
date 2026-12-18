@@ -89,6 +89,36 @@ COMPUTE = r"""
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+inline void ordered_norms() {
+    // The 4 faces contain squares of 4 separate 256-coordinate rows.
+    // Transpose 8-lane subvectors so each register carries all four
+    // centers. Dst tile 0 is free after the last scatter in a quartet.
+    #pragma GCC unroll 8
+    for (uint32_t j = 0; j < 8; ++j) {
+        sfpi::vFloat a = sfpi::dst_reg[32+j], b = sfpi::dst_reg[40+j];
+        sfpi::vFloat c = sfpi::dst_reg[48+j], d = sfpi::dst_reg[56+j];
+        sfpi::subvec_transp(a, b, c, d);
+        const uint32_t base = (j/2)*8 + (j&1);
+        sfpi::dst_reg[base] = a;
+        sfpi::dst_reg[base+2] = b;
+        sfpi::dst_reg[base+4] = c;
+        sfpi::dst_reg[base+6] = d;
+    }
+    // Rotate the partial sums, not the input. Lane 0 follows coordinates
+    // 0,1,...,255 in order and returns to its starting lane every 16 terms.
+    sfpi::vFloat sum = 0.f;
+    for (uint32_t row = 0; row < 16; ++row) {
+        sfpi::vFloat even = sfpi::dst_reg[2*row], odd = sfpi::dst_reg[2*row+1];
+        #pragma GCC unroll 8
+        for (uint32_t i = 0; i < 8; ++i) {
+            sum = sum + even;
+            sum = sum + odd;
+            sum = sfpi::subvec_shflror1(sum);
+        }
+    }
+    sfpi::dst_reg[32] = sum;
+}
+
 inline void scatter(uint32_t codes, uint32_t reset) {
     // Dst tile 0 holds up to four packed keys. Tile 1 holds shard sums,
     // tile 2 the totals. One 256-coordinate row occupies a whole face.
@@ -131,6 +161,7 @@ inline void scatter(uint32_t codes, uint32_t reset) {
                 sfpi::dst_reg[32+8*f+j] = mean * mean;
             }
         }
+        ordered_norms();
     }
 }
 

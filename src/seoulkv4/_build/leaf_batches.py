@@ -107,7 +107,7 @@ for (uint32_t g = 0; g < 8; ++g) {
 }
 send(0);
 if (!groups) { send(0); return; }
-// Every group yields two tiles, sums (or exact means) then squares.
+// Every group yields two tiles, sums (or exact means) then ordered norms.
 cb_wait_front(sum_cb, 2*groups);
 cb_reserve_back(tag_cb, 1);
 auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
@@ -124,12 +124,10 @@ for (uint32_t c = 0; c < width; ++c) {
     const uint32_t dest = loc[c/4]*4 + c%4;
     auto mean = means + dest*dim;
     float norm = 0;
-    // Keep the coordinate order of the scalar norm in both cases.
     if (dyadic(members)) {
-        for (uint32_t d = 0; d < dim; ++d) {
-            mean[d] = src[d];
-            norm += src[4*dim+d];
-        }
+        noc_async_read(get_noc_addr(reinterpret_cast<uint32_t>(src)),
+                       reinterpret_cast<uint32_t>(mean), dim*sizeof(float));
+        norm = sums[(loc[c/4]*8+4)*dim + (c%4)*16];
     } else {
         for (uint32_t d = 0; d < dim; ++d) {
             mean[d] = src[d] / float(members);
@@ -140,6 +138,7 @@ for (uint32_t c = 0; c < width; ++c) {
     inv.f = invnorm(norm, 1e-12f);
     scales[1 + dest] = inv.u;
 }
+noc_async_read_barrier();
 cb_push_back(mean_cb, groups);
 cb_push_back(tag_cb, 1);
 cb_wait_front(out_cb, groups);
