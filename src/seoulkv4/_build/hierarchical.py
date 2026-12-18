@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import leaf_batches
+from . import leaf_batches, leaf_schedule
 
 from .planner import BucketPlan, plan_buckets
 
@@ -73,14 +73,20 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
     slices.sort(key=lambda item: item[2])
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
-    slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
-    for start in range(0, len(slices), batch_size):
+    batches = leaf_schedule.batches(slices) if grid.x * grid.y == 110 and n == 130688 else None
+    if batches is None:
+        batches = [slices[i:i+batch_size] for i in range(0, len(slices), batch_size)]
+    # Pad only the workspace sizing table. Inactive slots allocate no jobs.
+    layout = [s for batch in batches for s in batch + [(0, 0, 0, 0)] * (batch_size - len(batch))]
+    layout = layout[:(len(batches)-1)*batch_size + len(batches[-1])]
+    slots = leaf_batches.workspace(tt, device, layout, batch_size, pool=pool)
+    for batch in batches:
         buckets = leaf_batches.fit(
             tt,
             device,
             bucketed,
             initial,
-            slices[start : start + batch_size],
+            batch,
             slots=slots,
             iterations=local_iters,
             defer_sync=True,
