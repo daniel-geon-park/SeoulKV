@@ -75,9 +75,35 @@ inline sfpi::vBool higher(sfpi::vUInt lhs, sfpi::vUInt rhs) {
     return (hi > rh) || ((hi == rh) && ((lhs & 0xffffu) > (rhs & 0xffffu)));
 }
 
-inline void best_pair() {
-    // Each lane has four centroid IDs at offsets 0, 16, 32 and 48.
-    // Retain the first two in the writer's exact FP32 bit order, including signed zero.
+// Dst vectors contain the even or odd columns of four rows. Suppress
+// the last incomplete face and any missing faces before comparing lanes.
+inline void mask_tail(uint32_t live) {
+    const sfpi::vUInt invalid = 0xff800000u;
+    for (uint32_t band = live / 16; band < (live > 64 ? 8u : 4u); ++band) {
+        const uint32_t col = band * 16;
+        for (uint32_t half = 0; half < 2; ++half) {
+            const uint32_t base = (band / 2) * 32 + (band % 2) * 8 + half * 16;
+            if (col >= live) {
+                #pragma GCC unroll 8
+                for (uint32_t v = 0; v < 8; ++v)
+                    sfpi::dst_reg[base + v].mode<sfpi::DataLayout::U32>() = invalid;
+            } else {
+                #pragma GCC unroll 2
+                for (uint32_t parity = 0; parity < 2; ++parity) {
+                    v_if ((sfpi::vConstTileId & 15) + int32_t(col + parity) >= int32_t(live)) {
+                        #pragma GCC unroll 4
+                        for (uint32_t v = 0; v < 8; v += 2)
+                            sfpi::dst_reg[base + v + parity].mode<sfpi::DataLayout::U32>() = invalid;
+                    } v_endif;
+                }
+            }
+        }
+    }
+}
+
+inline void best_group(uint32_t columns) {
+    // A lane competes over offsets 0, 16, ... 48 (or 112 for four tiles).
+    // Visit IDs in order, retaining the writer's FP32 ordering including signed zero.
     for (uint32_t face = 0; face < 2; ++face) {
         #pragma GCC unroll 8
         for (uint32_t v = 0; v < 8; ++v) {
@@ -91,6 +117,14 @@ inline void best_pair() {
             for (uint32_t j = 0; j < 2; ++j) {
                 sfpi::vUInt x = ordered_score(sfpi::dst_reg[32+i+8*j].mode<sfpi::DataLayout::U32>());
                 v_if (higher(x, a)) { a = x; ai = 32 + 16*j; } v_endif;
+            }
+            if (columns > 64) {
+                #pragma GCC unroll 4
+                for (uint32_t j = 0; j < 4; ++j) {
+                    const uint32_t addr = 64 + i + (j/2)*32 + (j%2)*8;
+                    sfpi::vUInt x = ordered_score(sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>());
+                    v_if (higher(x, a)) { a = x; ai = 64 + 16*j; } v_endif;
+                }
             }
             sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = score_bits(a);
             sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
@@ -130,8 +164,11 @@ void kernel_main() {
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
         cb_wait_front(keys, 8);
         for (uint32_t c = 0; c < columns;) {
-            const uint32_t ntiles = c*32 + 64 <= leaves ? 2 : 1;
-            // Fixed two-page records also handle an unpaired tail at a CB wrap.
+            const uint32_t remaining = leaves - c * 32;
+            const uint32_t group = LEAF_TOP_ONE && remaining > 64 ? 128 : 64;
+            const uint32_t ntiles = remaining >= group ? group/32 : (remaining+31)/32;
+            // Each group publishes one page for top-1 or two for top-2,
+            // even at the tail, so records never straddle a CB wrap.
             cb_reserve_back(score, LEAF_SCORE_PAGES);
             tile_regs_acquire();
             for (uint32_t t = 0; t < ntiles; ++t) {
@@ -139,8 +176,11 @@ void kernel_main() {
                 for (uint32_t k = 0; k < 8; ++k) matmul_tiles(keys, centers, k, k, t);
                 cb_pop_front(centers, 8);
             }
-            if (ntiles == 2) {
-                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,best_pair,0,VectorMode::None));
+            if (remaining > (LEAF_TOP_ONE ? 16u : 32u)) {
+                if (remaining < group) {
+                    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
+                }
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,best_group,0,VectorMode::None,group));
                 reconfig_data_format<SrcOrder::Reverse>(keys, centers);
             }
             tile_regs_commit();
@@ -180,10 +220,11 @@ void kernel_main() {
             labels[r*16+2] = old;
         }
         for (uint32_t first = 0; first < live;) {
-            const uint32_t ntiles = first + 64 <= live ? 2 : 1;
+            constexpr uint32_t lanes = LEAF_TOP_ONE ? 16 : 32;
+            const bool reduced = live - first > lanes;
             cb_wait_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
             auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
-            const uint32_t cols = (LEAF_TOP_ONE && ntiles == 2) ? 16 : (live-first < 32 ? live-first : 32);
+            const uint32_t cols = reduced ? lanes : live - first;
             for (uint32_t r = 0; r < count; ++r) {
                 uint32_t a = best[r], s = second[r], ai = labels[r*16], si = labels[r*16+1];
                 const uint32_t row = (r/16)*512 + (r%16)*16;
@@ -193,11 +234,11 @@ void kernel_main() {
                     const uint32_t value = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
 #if LEAF_TOP_ONE
                     if (value < a) continue;
-                    const uint32_t id = ntiles == 2 ? first + c + (tile[offset+256] & 63u) : first + c;
+                    const uint32_t id = reduced ? first + c + (tile[offset+256] & 127u) : first + c;
                     if (value > a || id < ai) { a = value; ai = id; }
 #else
                     if (value < s) continue;
-                    const uint32_t id = ntiles == 2
+                    const uint32_t id = reduced
                         ? first + c%16 + (tile[1024 + offset] & 63u) : first + c;
                     if (value > a || (value == a && id < ai)) { s=a; si=ai; a=value; ai=id; }
                     else if (value > s || (value == s && id < si)) { s=value; si=id; }
@@ -206,7 +247,7 @@ void kernel_main() {
                 best[r]=a; second[r]=s; labels[r*16]=ai; labels[r*16+1]=si;
             }
             cb_pop_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
-            first += 32 * ntiles;
+            first += LEAF_TOP_ONE ? 128 : 64;
         }
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, get_noc_addr(b*rows+r, output), page);

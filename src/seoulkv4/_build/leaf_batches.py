@@ -278,12 +278,13 @@ def score_ranges(buckets, workers, *, top_one):
     if not buckets:
         return
 
-    # SFPU reduces each complete 64-column pair. The writer handles the
-    # tail directly. Allow ten comparisons' worth of fixed work per row.
+    # SFPU leaves at most one or two winners per lane, including the tail.
+    # Allow ten comparisons' worth of fixed work per row.
     costs = []
     for bucket in buckets:
-        pairs, tail = divmod(bucket.leaves, 64)
-        cost = (16 if top_one else 32) * pairs + tail + 10
+        groups, tail = divmod(bucket.leaves, 128 if top_one else 64)
+        width = 16 if top_one else 32
+        cost = width * groups + min(width, tail) + 10
         costs.append(((bucket.size + 31) // 32, cost))
 
     # Find the smallest per-worker budget that fits the grid. At a given
