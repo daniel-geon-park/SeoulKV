@@ -14,15 +14,26 @@ UPDATE = (
     leaf_reduce.DATAFLOW
     + r"""
 // Each data mover owns one block of 32 centroids within a bucket.
-constexpr uint32_t dim = 256, width = 32, batch_rows = 16;
+constexpr uint32_t width = 32, batch_rows = 16;
 const auto x = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
 const auto owner_routes = TensorAccessor(routes_args, get_arg_val<uint32_t>(BUILD_RT_ROUTE_BASE), 64);
 const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
-auto send = [&](uint32_t word) {
+auto send = [&](uint32_t word, const tt_l1_ptr uint32_t* members = nullptr) {
     cb_reserve_back(tag_cb, 1);
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb)) = word;
+    auto tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
+    tag[0] = word;
+    if (word & quartet_end) {
+        // The original optimized RISC code rounded 1/m once, then
+        // multiplied every coordinate by that FP32 reciprocal.
+        for (uint32_t i = 0; i < 4; ++i) {
+            FloatWord scale;
+            const uint32_t m = members[i];
+            scale.f = m ? 1.f / float(m) : 0.f;
+            tag[1+i] = scale.u;
+        }
+    }
     cb_push_back(tag_cb, 1);
 };
 // The same queue carries a scatter terminator, then a rescale header.
@@ -93,50 +104,31 @@ for (uint32_t g = 0; g < 8; ++g) {
         }
         noc_async_read_barrier();
         cb_push_back(input_cb, 1);
-        if (r == n) {
-            // The four 3-bit exponents above the row tags encode the
-            // count when it is a power of two. Other sums pass through.
-            word |= quartet_end;
-            for (uint32_t f = 0; f < 4; ++f) {
-                const uint32_t m = counts[g*4+f];
-                if (dyadic(m)) word |= uint32_t(__builtin_ctz(m)) << (16+3*f);
-            }
-        }
-        send(word);
+        if (r == n) send(word | quartet_end, counts + 4*g);
+        else send(word);
     }
 }
 send(0);
 if (!groups) { send(0); return; }
-// Every group yields two tiles, sums (or exact means) then ordered norms.
+// Every group yields two tiles, means then ordered norms.
 cb_wait_front(sum_cb, 2*groups);
 cb_reserve_back(tag_cb, 1);
 auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
 const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
 scales[0] = groups | (pack_tiles ? rebuild_tiles : 0);
-for (uint32_t i = 1; i <= 4*groups; ++i) scales[i] = 0;
 cb_reserve_back(mean_cb, groups);
-auto means = reinterpret_cast<tt_l1_ptr float*>(get_write_ptr(mean_cb));
-auto sums = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(sum_cb));
-for (uint32_t c = 0; c < width; ++c) {
-    const uint32_t members = counts[c];
-    if (!members) continue;  // Empty and unchanged centroids stay in place.
-    const auto src = sums + (loc[c/4]*8 + c%4)*dim;
-    const uint32_t dest = loc[c/4]*4 + c%4;
-    auto mean = means + dest*dim;
-    float norm = 0;
-    if (dyadic(members)) {
-        noc_async_read(get_noc_addr(reinterpret_cast<uint32_t>(src)),
-                       reinterpret_cast<uint32_t>(mean), dim*sizeof(float));
-        norm = sums[(loc[c/4]*8+4)*dim + (c%4)*16];
-    } else {
-        for (uint32_t d = 0; d < dim; ++d) {
-            mean[d] = src[d] / float(members);
-            norm += mean[d] * mean[d];
-        }
+const uint32_t means = get_write_ptr(mean_cb);
+const uint32_t sums = get_read_ptr(sum_cb);
+for (uint32_t group = 0; group < groups; ++group) {
+    // Copy all four means as raw bits to the UInt32 UNPACK stream.
+    noc_async_read(get_noc_addr(sums + group*8192), means + group*4096, 4096);
+    const auto norms = reinterpret_cast<const volatile tt_l1_ptr float*>(
+        sums + group*8192 + 4096);
+    for (uint32_t f = 0; f < 4; ++f) {
+        FloatWord inv;
+        inv.f = invnorm(norms[16*f], 1e-12f);
+        scales[1 + 4*group+f] = inv.u;
     }
-    FloatWord inv;
-    inv.f = invnorm(norm, 1e-12f);
-    scales[1 + dest] = inv.u;
 }
 noc_async_read_barrier();
 cb_push_back(mean_cb, groups);

@@ -66,7 +66,6 @@ constexpr uint32_t mean_cb = writer ? SKV4_CB_WRITER_MEANS : SKV4_CB_READER_MEAN
 constexpr uint32_t out_cb = writer ? SKV4_CB_WRITER_OUTPUT : SKV4_CB_READER_OUTPUT;
 constexpr uint32_t rows_cb = writer ? SKV4_CB_WRITER_ROWS : SKV4_CB_READER_ROWS;
 constexpr uint32_t tiles_cb = writer ? SKV4_CB_WRITER_TILES : SKV4_CB_READER_TILES;
-auto dyadic = [](uint32_t n) { return n && n <= 128 && !(n & (n-1)); };
 """
 )
 
@@ -119,7 +118,8 @@ inline void ordered_norms() {
     sfpi::dst_reg[32] = sum;
 }
 
-inline void scatter(uint32_t codes, uint32_t reset) {
+inline void scatter(uint32_t codes, uint32_t reset,
+                    uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     // Dst tile 0 holds up to four packed keys. Tile 1 holds shard sums,
     // tile 2 the totals. One 256-coordinate row occupies a whole face.
     const uint32_t tag = codes;
@@ -147,12 +147,9 @@ inline void scatter(uint32_t codes, uint32_t reset) {
         }
     }
     if (tag & quartet_end) {
-        // Power-of-two divisors have exact FP32 reciprocals. Keep other
-        // totals intact for the writer's original correctly rounded division.
+        const uint32_t reciprocal[] = {a, b, c, d};
         for (uint32_t f = 0; f < 4; ++f) {
-            const uint32_t shift = (tag >> (16+3*f)) & 7;
-            const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(
-                sfpi::vUInt(0x3f800000u - (shift << 23)));
+            const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(reciprocal[f]));
             #pragma GCC unroll 8
             for (uint32_t j = 0; j < 8; ++j) {
                 sfpi::vFloat sum = sfpi::dst_reg[64+8*f+j];
@@ -189,21 +186,30 @@ inline void consume() {
     for (;;) {
         cb_wait_front(tags, 1);
         uint32_t word = read_tile_value(tags, 0, 0);
-        cb_pop_front(tags, 1);
-        if (!word) return;
+        if (!word) {
+            cb_pop_front(tags, 1);
+            return;
+        }
         tile_regs_acquire();
         [[maybe_unused]] uint32_t reset = 1;
         for (;;) {
+            [[maybe_unused]] uint32_t a = 0, b = 0, c = 0, d = 0;
+            if (word & quartet_end) {
+                a = read_tile_value(tags, 0, 1);
+                b = read_tile_value(tags, 0, 2);
+                c = read_tile_value(tags, 0, 3);
+                d = read_tile_value(tags, 0, 4);
+            }
+            cb_pop_front(tags, 1);
             cb_wait_front(input, 1);
             copy_tile(input, 0, 0);
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
-                scatter, 0, VectorMode::None, word, reset));
+                scatter, 0, VectorMode::None, word, reset, a, b, c, d));
             cb_pop_front(input, 1);
             if (word & quartet_end) break;
             reset = 0;
             cb_wait_front(tags, 1);
             word = read_tile_value(tags, 0, 0);
-            cb_pop_front(tags, 1);
         }
         tile_regs_commit();
         cb_reserve_back(output, 2);
