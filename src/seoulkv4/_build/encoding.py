@@ -42,42 +42,29 @@ def row_storage(tt, device, source):
     return out
 
 
-PARTIAL_MAX = r"""
-const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
-const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), shard=get_arg_val<uint32_t>(BUILD_RT_SHARD);
-const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST), last=get_arg_val<uint32_t>(BUILD_RT_LAST);
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto maxima=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+1024);
-const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
-if (first < last) noc_async_read(get_noc_addr(head*context+first, keys), base, 512);
-for(uint32_t d=0;d<256;++d) maxima[d]=0;
-for(uint32_t i=first;i<last;++i) {
-    const uint32_t slot = (i-first) & 1;
-    noc_async_read_barrier();
-    if (i+1 < last) {
-        noc_async_read(get_noc_addr(head*context+i+1, keys), base+(slot^1)*512, 512);
-    }
-    auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+slot*512);
-    for(uint32_t d=0;d<256;++d) {
-        const uint32_t a=row[d]&0x7fff;
-        if(a<0x7f80u && a>maxima[d]) maxima[d]=a;
-    }
-}
-noc_async_write(base+1024,get_noc_addr(head*shards+shard,partials),1024);
-noc_async_write_barrier();
-"""
+def _coordinate_max(tt, keys, context):
+    """BF16 height reduction uses Blackhole GMPOOL for exact magnitudes."""
+    # Each width tile is independent. Four splits per head expose 128 work
+    # items at 128K. Avoid splitting across head boundaries for ragged inputs.
+    splits = 4 if context >= 128 and context % 128 == 0 else 1
+    rows = tt.reshape(keys, (4, splits, context // splits, 256))
+    tiles = tt.to_layout(rows, tt.TILE_LAYOUT, pad_value=0)
+    maxima = tt.max(tt.abs(tiles), dim=-2, keepdim=True)
+    flat = tt.to_layout(maxima, tt.ROW_MAJOR_LAYOUT)
+    return tt.reshape(flat, (4 * splits, 256)), splits
+
 
 SCALE = r"""
 const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), base=get_write_ptr(BUILD_SCRATCH);
-auto input=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+auto input=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
 auto output=reinterpret_cast<volatile tt_l1_ptr float*>(base+1024);
 auto packet=reinterpret_cast<volatile tt_l1_ptr float*>(base+2048);
 for(uint32_t d=0;d<256;++d) output[d]=0;
 const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
 for(uint32_t shard=0;shard<shards;++shard) {
-    noc_async_read(get_noc_addr(head*shards+shard,partials),base,1024);noc_async_read_barrier();
+    noc_async_read(get_noc_addr(head*shards+shard,partials),base,512);noc_async_read_barrier();
     for(uint32_t d=0;d<256;++d) {
-        const float v=from_bf16(uint16_t(input[d]));
+        const float v=from_bf16(input[d]);
         if(v>output[d]) output[d]=v;
     }
 }
@@ -182,10 +169,10 @@ def prepare(tt, device, k, v, *, r0, r1):
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
     grid = device.compute_with_storage_grid_size()
-    # Both passes use the same disjoint token ranges on the two RISCs.
+    # Encode disjoint token ranges on the two RISCs.
     shards = min(context, 2 * (grid.x * grid.y // 4))
     packets = 4 * shards
-    partials = allocate(tt, device, packets, 256, tt.uint32)
+    partials, splits = _coordinate_max(tt, k, context)
     status = allocate(tt, device, packets, 16, tt.uint32)
 
     work = [
@@ -199,17 +186,6 @@ def prepare(tt, device, k, v, *, r0, r1):
         for s in range(shards)
     ]
 
-    launch(
-        tt,
-        device,
-        PARTIAL_MAX,
-        dict(keys=k, partials=partials),
-        pages=dict(keys=512, partials=1024),
-        scalars=dict(context=context, shards=shards),
-        jobs=work[::2],
-        writer_jobs=work[1::2],
-        scratch=2 * 512 + 1024,
-    )
     scales = allocate(tt, device, 4, 256, tt.float32)
     query_scales = allocate(tt, device, 4, 32768, tt.uint8, l1=True)
     launch(
@@ -217,8 +193,8 @@ def prepare(tt, device, k, v, *, r0, r1):
         device,
         SCALE,
         dict(partials=partials, scales=scales, query_scales=query_scales),
-        pages=dict(partials=1024, scales=1024, query_scales=32768),
-        scalars=dict(shards=shards),
+        pages=dict(partials=512, scales=1024, query_scales=32768),
+        scalars=dict(shards=splits),
         jobs=[dict(head=h) for h in range(4)],
     )
     prefix = allocate(tt, device, 4 * context, 64, tt.uint8)
