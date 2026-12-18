@@ -20,7 +20,10 @@ def buffers(tt):
 
 
 HEADER = cpp_defines(CentroidCB)
-ROW = HEADER + f"#define ROW_READER {int(BuildCB.SCRATCH)}\n" + r"""
+ROW = (
+    HEADER
+    + f"#define ROW_READER {int(BuildCB.SCRATCH)}\n"
+    + r"""
 constexpr uint32_t in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
 const uint32_t first = 16 * get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = 16 * get_arg_val<uint32_t>(BUILD_RT_LAST);
@@ -53,8 +56,11 @@ for (uint32_t c = first; c < last; c += 8) {
 }
 #endif
 """
+)
 
-INCLUDES = HEADER + r"""
+INCLUDES = (
+    HEADER
+    + r"""
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"
@@ -76,6 +82,7 @@ using sfpi::vUInt;
     sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = value;
 }
 """
+)
 
 ROW_MATH = r"""
 // Eight rows of 128 BF16 pairs in tile 0. Encode positive magnitudes
@@ -138,6 +145,9 @@ ROW_MATH = r"""
 
 inline void quantize_rows() {
     row_max();
+    // Each output word carries four adjacent codes and a copy of the
+    // BF16 row peak. The group stage reconstructs rounded FP16 levels
+    // in registers without a per-coordinate table lookup.
     for (uint32_t r = 0; r < 8; ++r) {
         vUInt peak = word(32+r);
         vFloat a = sfpi::max(sfpi::as<vFloat>(sfpi::shft(peak, 16)), vFloat(1e-9f));
@@ -152,7 +162,10 @@ inline void quantize_rows() {
 #endif
 """
 
-ROW_COMPUTE = INCLUDES + ROW_MATH + r"""
+ROW_COMPUTE = (
+    INCLUDES
+    + ROW_MATH
+    + r"""
 void kernel_main() {
     constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
     const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
@@ -176,18 +189,19 @@ void kernel_main() {
     }
 }
 """
+)
 
-GROUP = HEADER + r"""
+GROUP = (
+    HEADER
+    + r"""
 const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 const uint32_t upper_groups = get_compile_time_arg_val(BUILD_CT_UPPER_GROUPS);
 constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-constexpr uint32_t order_off = 0, range_off = 128, up_off = 192;
-constexpr uint32_t rn_off = up_off + 2048;
+constexpr uint32_t order_off = 0, range_off = 128, rn_off = 192;
 constexpr uint32_t scale_off = rn_off + 64, table_off = scale_off + 64;
 auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + order_off);
 auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + range_off);
-auto up = reinterpret_cast<tt_l1_ptr uint32_t*>(base + up_off);
 auto rn = reinterpret_cast<tt_l1_ptr uint16_t*>(base + rn_off);
 auto scale = reinterpret_cast<tt_l1_ptr float*>(base + scale_off);
 auto table = reinterpret_cast<tt_l1_ptr float*>(base + table_off);
@@ -234,11 +248,9 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
             }
             cb_wait_front(out, 1);
             const uint32_t result = get_read_ptr(out);
-            auto sums = reinterpret_cast<const volatile tt_l1_ptr float*>(result + 2048);
+            auto norms = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(result + 2048);
             for (uint32_t j = 0; j < 16; ++j) {
-                const float sum = sums[64*(j/4) + 16*(j%4)];
-                float norm = sum == 0 ? 0 : sum * invnorm(sum, 1e-30f);
-                rn[r+j] = to_bf16(half_float(half_word(norm)));
+                rn[r+j] = norms[64*(j/4) + 16*(j%4)] >> 16;
                 noc_async_write(result + 64*j, get_noc_addr(32*g+r+j, lower), 64);
             }
             for (uint32_t k = 0; k < 4; ++k)
@@ -251,13 +263,13 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
         table[g%16] = half_float(half_word(a * 0.0625f));
     } else if (g < upper_groups) {
         // At most one padded half-page per head.
-        for (uint32_t d = 0; d < 512; ++d) up[d] = 0;
-        for (uint32_t d = 0; d < 32; ++d) rn[d] = 0;
+        static_assert(MEM_ZEROS_SIZE >= 512);
+        for (uint32_t d = 0; d < 2048; d += 512)
+            noc_async_write(MEM_ZEROS_BASE, get_noc_addr(g/2, upper) + 2048 + d, 512);
         scale[0] = 0;
-        noc_async_write(base + up_off, get_noc_addr(g/2, upper) + (g%2)*2048, 2048);
     }
     if (g < upper_groups) {
-        noc_async_write(base + rn_off, get_noc_addr(g, residual), 64);
+        noc_async_write(g*32 < nc ? base + rn_off : MEM_ZEROS_BASE, get_noc_addr(g, residual), 64);
         noc_async_write(base + scale_off, get_noc_addr(g, scales), 64);
     }
     // Four-byte writes have matching low address bits and one writer/scale.
@@ -265,8 +277,11 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
     noc_async_write_barrier();
 }
 """
+)
 
-GROUP_COMPUTE = INCLUDES + r"""
+GROUP_COMPUTE = (
+    INCLUDES
+    + r"""
 // Round an FP32 mid-rise level to IEEE binary16 and widen it again.
 // At magnitude 1/2 an FP32 ulp is the binary16 subnormal step.
 [[gnu::always_inline]] inline vFloat half_level(vFloat x) {
@@ -356,7 +371,13 @@ GROUP_COMPUTE = INCLUDES + r"""
             sum = sfpi::subvec_shflror1(sum);
         }
     }
-    sfpi::dst_reg[80+2*q] = sum;
+    // Only lane zero in each sub-vector has the canonical reduction order.
+    // Match invnorm, then round to IEEE half before rounding to BF16.
+    vUInt seed = vUInt(0x5f3759dfu) - sfpi::shft(sfpi::as<vUInt>(sum), -1);
+    vFloat y = sfpi::as<vFloat>(seed);
+    for (uint32_t j = 0; j < 4; ++j) y = y * (1.5f - 0.5f*sum*y*y);
+    vUInt raw = sfpi::as<vUInt>(half_level(sum * y));
+    store(80+2*q, raw + 0x7fffu + (sfpi::shft(raw, -16) & 1u));
 }
 
 // The four sub-vectors initially belong to coordinate stripes 0..3.
@@ -496,3 +517,4 @@ void kernel_main() {
     }
 }
 """
+)

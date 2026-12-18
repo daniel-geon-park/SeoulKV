@@ -79,16 +79,16 @@ if (first == 0) {
 GROUP = HALF + centroid_sfpu.GROUP
 
 
-def build(
-    tt, device, source, *, next_seeds=None, inverse=None, group_companion=None
-):
+def build(tt, device, source, *, next_seeds=None, inverse=None, group_companion=None):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
         raise ValueError("grouped centroid count must be32-aligned, <=65536")
     grid = device.compute_with_storage_grid_size()
     rows = allocate(tt, device, nc, 256, tt.uint8)
     ranges = allocate(tt, device, (nc + 63) // 64, 64, tt.uint32)
-    row_jobs = jobs(device, nc // 16, workers=grid.x * grid.y - int(next_seeds is not None))
+    row_jobs = jobs(
+        device, nc // 16, workers=grid.x * grid.y - int(next_seeds is not None)
+    )
     launch(
         tt,
         device,
@@ -115,11 +115,13 @@ def build(
             tt,
             device,
             SORT,
-            dict(ranges=ranges, permutation=permutation, inverse=inverse, status=status),
+            dict(
+                ranges=ranges, permutation=permutation, inverse=inverse, status=status
+            ),
             pages=dict(ranges=256, permutation=64, inverse=64, status=64),
             scalars=dict(nc=nc),
             jobs=[dict(first=i) for i in range(start, min(start + workers, shards))],
-            scratch=((nc + 63) // 64) * 256 + 0x7c10 * 4 + 1024 * 68,
+            scratch=((nc + 63) // 64) * 256 + 0x7C10 * 4 + 1024 * 68,
         )
     if read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
@@ -167,6 +169,6 @@ def build(
         compute_cbs=centroid_sfpu.buffers(tt),
         compute_uses_jobs=True,
         companion=group_companion,
-        scratch=192 + 2048 + 3 * 64,
+        scratch=192 + 3 * 64,
     )
     return coarse, fine, inverse, permutation
