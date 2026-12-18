@@ -1,6 +1,7 @@
 """Device grouped-centroid quantization and native Coarse/Fine layouts."""
 
 from seoulkv4._build import centroid_sfpu
+from .centroid_sort import stable_order
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
@@ -25,56 +26,6 @@ auto half_float=[](uint16_t x)->float {
 """
 
 ROW_QUANT = HALF + centroid_sfpu.ROW
-
-SORT = r"""
-// Positive half magnitudes have the same ordering as recovered FP32 scales.
-constexpr uint32_t bins = 0x7c01, page_rows = 64, max_rows_per_job = 1024;
-const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST) * max_rows_per_job;
-const uint32_t last = first + max_rows_per_job < nc ? first + max_rows_per_job : nc;
-const uint32_t pages = (nc + page_rows - 1) / page_rows;
-const uint32_t counts_addr = base + pages * 256;
-const uint32_t inverse_addr = counts_addr + 0x7c10 * 4;
-const uint32_t perm_addr = inverse_addr + max_rows_per_job * 4;
-auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(counts_addr);
-auto ranks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inverse_addr);
-uint32_t error = 0;
-for (uint32_t p = 0; p < pages; ++p)
-    noc_async_read(get_noc_addr(p, ranges), base + p * 256, 256);
-noc_async_read_barrier();
-for (uint32_t i = 0; i < bins; ++i) counts[i] = 0;
-for (uint32_t i = 0; i < nc; ++i) {
-    const uint32_t key = keys[i];
-    ++counts[key & 0x7fffu];
-    error |= key >> 15;
-}
-uint32_t offset = 0;
-for (uint32_t k = 0; k < bins; ++k) {
-    const uint32_t n = counts[k];
-    counts[k] = offset;
-    offset += n;
-}
-// Equal keys from lower input shards precede all keys owned by this worker.
-for (uint32_t i = 0; i < first; ++i) ++counts[keys[i] & 0x7fffu];
-for (uint32_t i = first; i < last; ++i) {
-    const uint32_t rank = counts[keys[i] & 0x7fffu]++;
-    ranks[i-first] = rank;
-    const uint32_t addr = perm_addr + (i-first)*64 + (rank%16)*4;
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) = i;
-    noc_async_write(addr, get_noc_addr(rank/16, permutation)+(rank%16)*4, 4);
-}
-for (uint32_t i = first; i < last; i += 16)
-    noc_async_write(inverse_addr + (i-first)*4, get_noc_addr(i/16, inverse), 64);
-noc_async_write_barrier();
-if (first == 0) {
-    auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inverse_addr);
-    for (uint32_t k = 0; k < 16; ++k) packet[k] = k == 0 ? error : 0;
-    noc_async_write(inverse_addr, get_noc_addr(0, status), 64);
-    noc_async_write_barrier();
-}
-"""
 
 GROUP = HALF + centroid_sfpu.GROUP
 
@@ -115,21 +66,15 @@ def build(
     if inverse is None:
         inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
-    shards = (nc + 1023) // 1024
-    workers = grid.x * grid.y
-    for start in range(0, shards, workers):
-        launch(
-            tt,
-            device,
-            SORT,
-            dict(
-                ranges=ranges, permutation=permutation, inverse=inverse, status=status
-            ),
-            pages=dict(ranges=256, permutation=64, inverse=64, status=64),
-            scalars=dict(nc=nc),
-            jobs=[dict(first=i) for i in range(start, min(start + workers, shards))],
-            scratch=((nc + 63) // 64) * 256 + 0x7C10 * 4 + 1024 * 68,
-        )
+    stable_order(
+        tt,
+        device,
+        nc=nc,
+        ranges=ranges,
+        inverse=inverse,
+        permutation=permutation,
+        status=status,
+    )
     if read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
     upper_groups = (nc + 63) // 64 * 2
