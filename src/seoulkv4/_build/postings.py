@@ -145,7 +145,29 @@ packet[4]=page+1;packet[5]=total;packet[6]=sum_block;
 noc_async_write(temp,get_noc_addr(0,status),64);noc_async_write_barrier();
 """
 
-SCATTER = r"""
+PAGE_BYTES = 16384
+# 128K has ~1,240 live pages per head on the reference input. Leave
+# headroom without making unused workspace pages part of an index.
+PAGE_LIMIT = 1536
+
+GUARD = r"""
+#ifdef BUILD_RT_STATUS
+// The planner has finished before this program. Every worker checks
+// the same immutable header before dereferencing any dynamic offsets.
+{
+    const uint32_t addr = get_write_ptr(BUILD_SCRATCH);
+    noc_async_read(get_noc_addr(0, status), addr, 64);
+    noc_async_read_barrier();
+    const auto* words = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(addr);
+    if (words[0] || words[3] != get_compile_time_arg_val(BUILD_CT_FIXED_BYTES) ||
+        words[4] > get_compile_time_arg_val(BUILD_CT_LIMIT)) return;
+}
+#endif
+"""
+
+SCATTER = (
+    GUARD
+    + r"""
 const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),r0=get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto cursor=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
@@ -165,6 +187,7 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
     }
 }
 """
+)
 
 ZERO = r"""
 const uint32_t page_bytes=get_compile_time_arg_val(BUILD_CT_PAGE_BYTES),base=get_write_ptr(BUILD_SCRATCH);
@@ -178,7 +201,9 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
 noc_async_write_barrier();
 """
 
-COPY = r"""
+COPY = (
+    GUARD
+    + r"""
 const uint32_t page_bytes=get_compile_time_arg_val(BUILD_CT_PAGE_BYTES),context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t head=get_compile_time_arg_val(BUILD_CT_HEAD),base=get_write_ptr(BUILD_SCRATCH);
 auto desc=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
@@ -203,6 +228,7 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
     }
 }
 """
+)
 
 
 @dataclass(frozen=True)
@@ -310,19 +336,37 @@ def build(
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
-    stat = queue.control(status, 16) if queue else read_control(tt, status, 16)
-    if stat[0]:
-        raise ValueError("invalid spill-2 membership or count total")
-    _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]
+    if queue is None:
+        stat = read_control(tt, status, 16)
+        stats = manifest(nc, stat)
+        page_bytes, npages, total = stat[3:6]
+        guard, guard_pages, limits = {}, {}, {}
+    else:
+        page_bytes, npages, total = PAGE_BYTES, PAGE_LIMIT, 2 * n
+        stats = queue.postings(status, nc, total)
+        guard, guard_pages = dict(status=status), dict(status=64)
+        limits = dict(fixed_bytes=page_bytes, limit=npages)
     entries = allocate(tt, device, total, 16, tt.uint32)
     launch(
         tt,
         device,
         SCATTER,
-        dict(remapped=remapped, cursors=cursors, offsets=offsets, entries=entries),
-        pages=dict(remapped=64, cursors=nc * 4, offsets=(nc + 16) * 4, entries=64),
+        dict(
+            remapped=remapped,
+            cursors=cursors,
+            offsets=offsets,
+            entries=entries,
+            **guard,
+        ),
+        pages=dict(
+            remapped=64,
+            cursors=nc * 4,
+            offsets=(nc + 16) * 4,
+            entries=64,
+            **guard_pages,
+        ),
         queue=queue,
-        scalars=dict(nc=nc, r0=r0),
+        scalars=dict(nc=nc, r0=r0, **limits),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         scratch=786432,
     )
@@ -335,7 +379,7 @@ def build(
         pages=dict(pages=page_bytes),
         queue=queue,
         scalars=dict(page_bytes=page_bytes),
-        jobs=jobs(device, npages),
+        jobs=jobs(device, npages, workers=grid.x * grid.y if queue else None),
     )
     launch(
         tt,
@@ -347,6 +391,7 @@ def build(
             entries=entries,
             prefix=prefix,
             pages=pages,
+            **guard,
         ),
         pages=dict(
             descriptors=64,
@@ -354,12 +399,20 @@ def build(
             entries=64,
             prefix=64,
             pages=page_bytes,
+            **guard_pages,
         ),
         queue=queue,
-        scalars=dict(page_bytes=page_bytes, context=context, head=head),
+        scalars=dict(page_bytes=page_bytes, context=context, head=head, **limits),
         jobs=jobs(device, nc),
     )
-    stats = dict(
+    return dict(descriptors=descriptors, pages=pages), bounds, stats
+
+
+def manifest(nc, stat):
+    if stat[0]:
+        raise ValueError("invalid spill-2 membership or count total")
+    _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]
+    return dict(
         clusters=nc,
         memberships=total,
         max_count=max_count,
@@ -375,4 +428,3 @@ def build(
         allocated_t2_bytes=npages * page_bytes,
         posting_metadata_bytes=8,
     )
-    return dict(descriptors=descriptors, pages=pages), bounds, stats

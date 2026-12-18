@@ -2,7 +2,7 @@
 
 from functools import partial
 
-from . import dm, tiling
+from . import dm, postings, tiling
 
 
 class CapacityMiss(Exception):
@@ -15,6 +15,13 @@ class LayerSequence:
         self.device = device
         self.commands = []
         self.packets = []
+        self.manifests = []
+
+    def postings(self, status, nc, total):
+        self.status("postings", status)
+        live = {}
+        self.manifests.append((nc, total, live))
+        return live
 
     def status(self, kind, tensor):
         self.packets.append((kind, tensor))
@@ -59,12 +66,24 @@ class LayerSequence:
     def validate(self):
         values = dm.read_control(self.tt, self.report, self.words)
         offset = 0
+        manifests = iter(self.manifests)
         for kind, tensor in self.packets:
             if kind == "placement":
                 if values[offset] or values[offset + 4] != 128:
                     raise ValueError("invalid Leaf partition")
                 if values[offset + 3] != 1:
                     raise CapacityMiss("unbounded Leaf placement")
+            elif kind == "postings":
+                nc, total, live = next(manifests)
+                stats = postings.manifest(nc, values[offset : offset + 16])
+                if stats["memberships"] != total or not stats["pages"]:
+                    raise ValueError("invalid posting dimensions")
+                if (
+                    stats["page_bytes"] != postings.PAGE_BYTES
+                    or stats["pages"] > postings.PAGE_LIMIT
+                ):
+                    raise CapacityMiss("oversized posting blocks")
+                live.update(stats)
             elif values[offset]:
                 raise ValueError(f"nonfinite {kind}")
             offset += int(tensor.shape[-1])
@@ -76,19 +95,6 @@ class LayerSequence:
 
     def submit(self, program):
         self.add(self.tt.generic_op, *program)
-
-    def control(self, tensor, words):
-        # Until a data-dependent decision has a static device implementation,
-        # do not dispatch its consumers with a different input profile.
-        read = partial(dm.read_control, self.tt, tensor, words)
-        initial = tuple(read())
-
-        def validate():
-            if tuple(read()) != initial:
-                raise ValueError("changed layer schedule or status")
-
-        self.commands.append(validate)
-        return initial
 
     def execute(self):
         try:
