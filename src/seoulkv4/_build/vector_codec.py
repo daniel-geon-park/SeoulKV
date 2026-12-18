@@ -2,6 +2,7 @@
 
 from enum import IntEnum
 
+from seoulkv4._build.dm import BuildCB
 from seoulkv4._kernels.common.cb_layout import cpp_defines
 
 
@@ -15,13 +16,18 @@ def buffers(tt):
     return [
         (CodecCB.PARAMETERS, tt.uint32, 4096, 1),
         (CodecCB.INPUT, tt.uint32, 4096, 2),
+        # Publish one quartet at a time. A second pending pair of pages
+        # dropped the last 128 V bytes intermittently on Blackhole v0.77.
         (CodecCB.OUTPUT, tt.uint32, 4096, 2),
     ]
 
 
 HEADER = cpp_defines(CodecCB)
 
-ENCODE = HEADER + r"""
+ENCODE = (
+    HEADER
+    + f"#define CODEC_READER {int(BuildCB.SCRATCH)}\n"
+    + r"""
 const uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t r1 = get_compile_time_arg_val(BUILD_CT_R1);
@@ -30,6 +36,7 @@ const uint32_t shard = get_arg_val<uint32_t>(BUILD_RT_SHARD);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+#if BUILD_SCRATCH == CODEC_READER
 noc_async_read(get_noc_addr(head, scales), base, 1024);
 noc_async_read_barrier();
 auto scale = reinterpret_cast<volatile tt_l1_ptr float*>(base);
@@ -39,7 +46,8 @@ for (uint32_t d = 0; d < 256; ++d) {
     // Lane g consumes coordinates 4*g + {0,1,2,3}. SFPU vector addresses
     // alternate even and odd columns of the same four 16-word face rows.
     const uint32_t g = d / 4;
-    const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8) + 64 * ((d / 2) % 2) + d % 2;
+    const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8)
+                       + 64 * ((d / 2) % 2) + d % 2;
     const float a = scale[d];
     // If 2*a overflows, the original divide returns zero or NaN (code zero).
     const bool overflow = a >= 0x1p127f;
@@ -50,11 +58,6 @@ for (uint32_t d = 0; d < 256; ++d) {
 }
 cb_push_back(SKV4_CB_PARAMETERS, 1);
 
-auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(base);
-auto mid = reinterpret_cast<tt_l1_ptr uint8_t*>(base + 64);
-auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(base + 128);
-auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(base + 256);
-uint32_t invalid = 0;
 for (uint32_t start = first; start < last; start += 4) {
     const uint32_t count = last - start < 4 ? last - start : 4;
     cb_reserve_back(SKV4_CB_INPUT, 1);
@@ -66,10 +69,23 @@ for (uint32_t start = first; start < last; start += 4) {
     }
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_INPUT, 1);
+}
+#else
+// The writer drains each quartet independently. Keep all four output
+// records live until one write barrier frees their staging space.
+uint32_t invalid = 0;
+for (uint32_t start = first; start < last; start += 4) {
+    const uint32_t count = last - start < 4 ? last - start : 4;
     cb_wait_front(SKV4_CB_OUTPUT, 2);
     const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
     for (uint32_t j = 0; j < count; ++j) {
-        auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(output + j*1024);
+        const uint32_t row_base = base + j*768;
+        auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(row_base);
+        auto mid = reinterpret_cast<tt_l1_ptr uint8_t*>(row_base + 64);
+        auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(row_base + 128);
+        auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(row_base + 256);
+        auto out = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(output + j*1024);
+        #pragma GCC unroll 4
         for (uint32_t g = 0; g < 64; ++g) {
             const uint32_t k = out[2*g], v = out[128 + 2*g], code = out[2*g+1];
             record[g] = v;
@@ -82,16 +98,16 @@ for (uint32_t start = first; start < last; start += 4) {
                        ((v & 0x7f7f7f7fu) + 0x01010101u);
         }
         const uint32_t row = head * context + start + j;
-        noc_async_write(base, get_noc_addr(row, prefix), 64);
-        noc_async_write(base + 64, get_noc_addr(row, residual2), 64);
-        noc_async_write(base + 128, get_noc_addr(row, residual4), 128);
-        noc_async_write(base + 256, get_noc_addr(row, kv8), 512);
+        noc_async_write(row_base, get_noc_addr(row, prefix), 64);
+        noc_async_write(row_base + 64, get_noc_addr(row, residual2), 64);
+        noc_async_write(row_base + 128, get_noc_addr(row, residual4), 128);
+        noc_async_write(row_base + 256, get_noc_addr(row, kv8), 512);
         const uint32_t i = start + j;
         if (i >= r0 && i < r1) {
             noc_async_write(output + 4096 + j*512, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
         }
-        noc_async_write_barrier();
     }
+    noc_async_write_barrier();
     cb_pop_front(SKV4_CB_OUTPUT, 2);
 }
 auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
@@ -99,9 +115,13 @@ flags[0] = (invalid & 0x80808080u) != 0;
 const uint32_t packet = head * get_compile_time_arg_val(BUILD_CT_SHARDS) + shard;
 noc_async_write(base, get_noc_addr(packet, status), 64);
 noc_async_write_barrier();
+#endif
 """
+)
 
-COMPUTE = HEADER + r"""
+COMPUTE = (
+    HEADER
+    + r"""
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"
@@ -241,8 +261,10 @@ namespace ckernel::sfpu {
             auto raw = load_word(8*row + j);
             sfpi::vFloat x = sfpi::as<sfpi::vFloat>(sfpi::shft(raw, 16));
             sfpi::vFloat y = sfpi::as<sfpi::vFloat>(raw & 0xffff0000u);
+            // The reciprocal is nonnegative. SFPMUL canonicalizes negative
+            // zero, so restore both signs from the original packed BF16s.
             sfpi::dst_reg[96 + 4*row + j].mode<sfpi::DataLayout::U32>() =
-                sfpi::shft(rounded(x * factor), -16) | rounded(y * factor);
+                sfpi::shft(rounded(x * factor), -16) | rounded(y * factor) | (raw & 0x80008000u);
         }
     }
 }
@@ -297,3 +319,4 @@ void kernel_main() {
     cb_pop_front(SKV4_CB_PARAMETERS, 1);
 }
 """
+)

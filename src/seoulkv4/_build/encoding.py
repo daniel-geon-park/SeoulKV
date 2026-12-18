@@ -165,10 +165,11 @@ def prepare(tt, device, k, v, *, r0, r1):
         ),
         scalars=dict(context=context, r0=r0, r1=r1, shards=shards),
         jobs=work,
+        writer_jobs=work,
         compute=vector_codec.COMPUTE,
         compute_cbs=vector_codec.buffers(tt),
         compute_uses_jobs=True,
-        scratch=2048,
+        scratch=3072,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
     launch(

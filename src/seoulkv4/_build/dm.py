@@ -2,6 +2,7 @@
 
 from enum import IntEnum
 from math import prod
+
 from seoulkv4._kernels.common.argument_abi import CompileABI, layout
 from seoulkv4._kernels.common.core_ranges import core_ranges
 
@@ -158,7 +159,9 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
         # the reader's exact runtime ABI, including the live block count.
         extra = {}
         if compute_uses_jobs:
-            if len(processors) != 1:
+            # A pipelined reader/writer can share the same job list. Independent
+            # RISC ranges cannot drive a single compute loop this way.
+            if writer_jobs is not None and writer_jobs is not jobs:
                 raise ValueError("compute requires a single set of row ranges")
             compute = rt.cpp_defines("BUILD_RT") + compute
             extra["runtime_args"] = args
