@@ -101,6 +101,82 @@ inline void mask_tail(uint32_t live) {
     }
 }
 
+#if LEAF_TOP_ONE
+// A subvector holds the eight even (or odd) columns of one key.
+// Compare both the score and the original ID as rotations change tie order.
+template <uint32_t distance>
+inline __attribute__((always_inline)) void reduce_row(uint32_t i) {
+    sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
+    sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+    sfpi::vUInt b = sfpi::dst_reg[64+i+(distance == 0)].mode<sfpi::DataLayout::U32>();
+    sfpi::vUInt bi = sfpi::dst_reg[72+i+(distance == 0)].mode<sfpi::DataLayout::U32>();
+    #pragma GCC unroll 4
+    for (uint32_t j = 0; j < distance; ++j) {
+        b = sfpi::subvec_shflror1(b);
+        bi = sfpi::subvec_shflror1(bi);
+    }
+    v_if (higher(b, a)) {
+        ai = bi;
+        a = b;
+    } v_elseif ((a == b) && (bi < ai)) {
+        ai = bi;
+    } v_endif;
+    sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
+    sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
+}
+
+// Keep tile 2 live across all centroid pairs. Tiles 0 and 1 are the
+// next pair of FP32 accumulators, so clear them before reusing Dst.
+inline void accumulate_winners(uint32_t first, uint32_t last) {
+    if (first == 0) {
+        #pragma GCC unroll 32
+        for (uint32_t v = 0; v < 32; ++v)
+            sfpi::dst_reg[64+v] = 0.f;
+    }
+        #pragma GCC unroll 2
+    for (uint32_t half = 0; half < 2; ++half) {
+        #pragma GCC unroll 8
+        for (uint32_t v = 0; v < 8; ++v) {
+            const uint32_t i = half * 16 + v;
+            sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
+            sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+            // IDs within a lane arrive in ascending order.
+            #pragma GCC unroll 4
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t addr = i + 32*(j/2) + 8*(j%2);
+                sfpi::vUInt x = ordered_score(sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>());
+                v_if (higher(x, a)) {
+                    a = x;
+                    ai = sfpi::vUInt(first) + 16*j;
+                } v_endif;
+                sfpi::dst_reg[addr] = 0.f;
+            }
+            sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
+            sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
+        }
+    }
+    if (last) {
+        #pragma GCC unroll 2
+        for (uint32_t half = 0; half < 2; ++half) {
+            #pragma GCC unroll 4
+            for (uint32_t v = 0; v < 8; v += 2) {
+                const uint32_t i = half*16 + v;
+                sfpi::vUInt lane = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u;
+                sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+                sfpi::vUInt bi = sfpi::dst_reg[73+i].mode<sfpi::DataLayout::U32>();
+                sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai + lane;
+                sfpi::dst_reg[73+i].mode<sfpi::DataLayout::U32>() = bi + lane + 1u;
+                reduce_row<0>(i);
+                reduce_row<1>(i);
+                reduce_row<2>(i);
+                reduce_row<4>(i);
+                sfpi::vUInt id = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+                sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | id;
+            }
+        }
+    }
+}
+#else
 inline void best_group(uint32_t columns) {
     // A lane competes over offsets 0, 16, ... 48 (or 112 for four tiles).
     // Visit IDs in order, retaining the writer's FP32 ordering including signed zero.
@@ -110,25 +186,6 @@ inline void best_group(uint32_t columns) {
             const uint32_t i = 16 * face + v;
             sfpi::vUInt a = ordered_score(sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>());
             sfpi::vUInt b = ordered_score(sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>());
-#if LEAF_TOP_ONE
-            sfpi::vUInt ai = 0;
-            v_if (higher(b, a)) { a = b; ai = 16; } v_endif;
-            #pragma GCC unroll 2
-            for (uint32_t j = 0; j < 2; ++j) {
-                sfpi::vUInt x = ordered_score(sfpi::dst_reg[32+i+8*j].mode<sfpi::DataLayout::U32>());
-                v_if (higher(x, a)) { a = x; ai = 32 + 16*j; } v_endif;
-            }
-            if (columns > 64) {
-                #pragma GCC unroll 4
-                for (uint32_t j = 0; j < 4; ++j) {
-                    const uint32_t addr = 64 + i + (j/2)*32 + (j%2)*8;
-                    sfpi::vUInt x = ordered_score(sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>());
-                    v_if (higher(x, a)) { a = x; ai = 64 + 16*j; } v_endif;
-                }
-            }
-            sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = score_bits(a);
-            sfpi::dst_reg[i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
-#else
             sfpi::vUInt ai = 0, bi = 16;
             v_if (higher(b, a)) {
                 sfpi::vUInt tmp = a;
@@ -148,10 +205,10 @@ inline void best_group(uint32_t columns) {
             // Embed IDs in finite FP32 mantissas to carry them through the score packer.
             sfpi::dst_reg[32+i].mode<sfpi::DataLayout::U32>() = 0x3f800000u | ai;
             sfpi::dst_reg[32+i+8].mode<sfpi::DataLayout::U32>() = 0x3f800000u | bi;
-#endif
         }
     }
 }
+#endif
 }
 #endif
 void kernel_main() {
@@ -163,20 +220,34 @@ void kernel_main() {
     MATH(SFPU_UNARY_INIT(unused));
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
         cb_wait_front(keys, 8);
+#if LEAF_TOP_ONE
+        cb_reserve_back(score, 1);
+        tile_regs_acquire();
+#endif
         for (uint32_t c = 0; c < columns;) {
             const uint32_t remaining = leaves - c * 32;
-            const uint32_t group = LEAF_TOP_ONE && remaining > 64 ? 128 : 64;
+            constexpr uint32_t group = 64;
             const uint32_t ntiles = remaining >= group ? group/32 : (remaining+31)/32;
             // Each group publishes one page for top-1 or two for top-2,
             // even at the tail, so records never straddle a CB wrap.
+#if !LEAF_TOP_ONE
             cb_reserve_back(score, LEAF_SCORE_PAGES);
             tile_regs_acquire();
+#endif
             for (uint32_t t = 0; t < ntiles; ++t) {
                 cb_wait_front(centers, 8);
                 for (uint32_t k = 0; k < 8; ++k) matmul_tiles(keys, centers, k, k, t);
                 cb_pop_front(centers, 8);
             }
-            if (remaining > (LEAF_TOP_ONE ? 16u : 32u)) {
+#if LEAF_TOP_ONE
+            if (remaining < group) {
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
+            }
+            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+                accumulate_winners,0,VectorMode::None,c*32,remaining <= group));
+            reconfig_data_format<SrcOrder::Reverse>(keys, centers);
+#else
+            if (remaining > 32) {
                 if (remaining < group) {
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
                 }
@@ -188,8 +259,16 @@ void kernel_main() {
             for (uint32_t t = 0; t < (LEAF_TOP_ONE ? 1u : ntiles); ++t) pack_tile(t, score);
             tile_regs_release();
             cb_push_back(score, LEAF_SCORE_PAGES);
+#endif
             c += ntiles;
         }
+#if LEAF_TOP_ONE
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, score);
+        tile_regs_release();
+        cb_push_back(score, 1);
+#endif
         cb_pop_front(keys, 8);
     }
 }
@@ -206,19 +285,26 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const bool track = get_arg_val<uint32_t>(LEAF_TRACK_CHANGES);
+    // Use a separate scratch page for old IDs. Zero padding once per worker.
+    for (uint32_t w = 0; w < rows*16; ++w) labels[w] = 0;
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
-        uint32_t best[rows] = {}, second[rows] = {};
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         if (track) {
             for (uint32_t r = 0; r < count; ++r)
-                noc_async_read(get_noc_addr(b*rows+r, output), base+r*page, page);
+                noc_async_read(get_noc_addr(b*rows+r, output), base+(rows+r)*page, page);
             noc_async_read_barrier();
         }
+#if LEAF_TOP_ONE
+        cb_wait_front(SKV4_CB_SCORE, 1);
+        auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
         for (uint32_t r = 0; r < count; ++r) {
-            const uint32_t old = track ? labels[r*16] : 0;
-            for (uint32_t w = 0; w < 16; ++w) labels[r*16+w] = 0;
-            labels[r*16+2] = old;
+            labels[r*16] = tile[(r/16)*512+(r%16)*16] & 0xffffu;
+            if (track) labels[r*16+2] = labels[(rows+r)*16];
         }
+        cb_pop_front(SKV4_CB_SCORE, 1);
+#else
+        uint32_t best[rows] = {}, second[rows] = {};
+        for (uint32_t r = 0; r < count; ++r) labels[16*r] = labels[16*r+1] = 0;
         for (uint32_t first = 0; first < live;) {
             constexpr uint32_t lanes = LEAF_TOP_ONE ? 16 : 32;
             const bool reduced = live - first > lanes;
@@ -249,6 +335,7 @@ void kernel_main() {
             cb_pop_front(SKV4_CB_SCORE, LEAF_SCORE_PAGES);
             first += LEAF_TOP_ONE ? 128 : 64;
         }
+#endif
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, get_noc_addr(b*rows+r, output), page);
         noc_async_write_barrier();
@@ -334,7 +421,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
             (CB.KEYS, tt.bfloat16, 2048, 8),
             (CB.CENTERS, tt.bfloat16, 2048, 16),
             (CB.SCORE, tt.float32, 4096, 4),
-            (CB.LABELS, tt.uint32, 2048, 1),
+            (CB.LABELS, tt.uint32, 2048, 2),
         )
     ]
     inputs = [first.key_tiles, first.center_tiles, first.labels]
