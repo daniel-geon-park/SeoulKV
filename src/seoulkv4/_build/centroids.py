@@ -250,7 +250,7 @@ def build_maps(tt, device):
     return maps
 
 
-def build(tt, device, source, maps):
+def build(tt, device, source, maps, *, next_seeds=None):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
         raise ValueError("grouped centroid count must be32-aligned, <=65536")
@@ -264,7 +264,8 @@ def build(tt, device, source, maps):
         dict(source=source, rows=rows, ranges=ranges),
         pages=dict(source=512, rows=192, ranges=256),
         scalars={},
-        jobs=jobs(device, nc // 16, workers=grid.x * grid.y),
+        jobs=jobs(device, nc // 16, workers=grid.x * grid.y - int(next_seeds is not None)),
+        companion=next_seeds,
     )
     permutation = allocate(tt, device, nc // 16, 16, tt.uint32)
     inverse = allocate(tt, device, nc // 16, 16, tt.uint32)

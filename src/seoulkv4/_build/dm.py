@@ -40,6 +40,7 @@ def dataflow_program(
     scratch=65536,
     preamble="",
     writer_jobs=None,
+    worker_offset=0,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
     names = tuple(tensors)
@@ -98,9 +99,9 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     )
     grid = device.compute_with_storage_grid_size()
     points = [(x, y) for y in range(grid.y) for x in range(grid.x)]
-    if len(jobs) > len(points):
+    if worker_offset < 0 or worker_offset + len(jobs) > len(points):
         raise ValueError("build jobs exceed usable worker grid")
-    points = points[: len(jobs)]
+    points = points[worker_offset : worker_offset + len(jobs)]
     cores = core_ranges(tt, points)
     processors = [(jobs, BuildCB.SCRATCH, tt.ReaderConfigDescriptor())]
     if writer_jobs is not None:
@@ -151,8 +152,18 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     return io, program
 
 
-def launch(tt, device, body, tensors, *, defer_sync=False, **options):
+def launch(tt, device, body, tensors, *, defer_sync=False, companion=None, **options):
     io, program = dataflow_program(tt, device, body, tensors, **options)
+    if companion is not None:
+        # Both programs own separate worker ranges. The two kernels use
+        # independent scratch buffers and require no inter-core handshake.
+        other_io, other = companion
+        io.extend(other_io)
+        program = tt.ProgramDescriptor(
+            kernels=[*program.kernels, *other.kernels],
+            cbs=[*program.cbs, *other.cbs],
+            semaphores=[],
+        )
     tt.generic_op(io, program)
     # A deferred caller owns every operand until its enclosing queue fence.
     if not defer_sync:

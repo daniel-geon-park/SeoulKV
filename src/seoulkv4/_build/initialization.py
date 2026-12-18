@@ -1,6 +1,6 @@
 """Device seed schedules for coarse and bucket-local spherical Lloyd."""
 
-from .dm import allocate, launch
+from .dm import allocate, dataflow_program
 from .planner import TOPK
 
 # State lives in the circular buffer. Keep the RNG and STL selection arrays
@@ -176,7 +176,7 @@ for (uint32_t start = 0; start < buckets; start += 16) {
 )
 
 
-def make_ids(tt, device, *, keys, leaves, seed, plan=None):
+def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
     ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
     permutation = allocate(tt, device, (keys + 15) // 16, 16, tt.uint32)
     tensors = dict(indices=ids, scratch_perm=permutation)
@@ -192,7 +192,7 @@ def make_ids(tt, device, *, keys, leaves, seed, plan=None):
         pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
         job["buckets"] = len(plan.ends)
         body = LOCAL
-    launch(
+    program = dataflow_program(
         tt,
         device,
         body,
@@ -200,7 +200,17 @@ def make_ids(tt, device, *, keys, leaves, seed, plan=None):
         pages=pages,
         scalars=scalars,
         jobs=[job],
+        worker_offset=worker_offset,
         preamble=SEED_TYPES,
         scratch=6400 + 32768 * (8 if plan else 4),
     )
+    return ids, program
+
+
+def make_ids(tt, device, *, keys, leaves, seed, plan=None):
+    ids, program = seed_program(
+        tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan
+    )
+    tt.generic_op(*program)
+    tt.synchronize_device(device)
     return ids

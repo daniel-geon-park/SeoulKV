@@ -1,8 +1,10 @@
 """Device hierarchical spherical k-means with bounded bucket workspaces."""
 
+from dataclasses import dataclass
+
 from . import leaf_batches
 
-from .planner import plan_buckets
+from .planner import BucketPlan, plan_buckets
 
 from seoulkv4._build import kmeans
 from seoulkv4._build.dm import allocate
@@ -10,7 +12,15 @@ from seoulkv4._build.partition import partition, emit_buckets
 from seoulkv4._build.initialization import make_ids
 
 
-def build_cell(
+@dataclass
+class Partition:
+    keys: object
+    tokens: object
+    plan: BucketPlan
+    coarse_pairs: int
+
+
+def prepare_cell(
     tt,
     device,
     x,
@@ -20,23 +30,37 @@ def build_cell(
     r0,
     coarse_clusters=128,
     coarse_iters=4,
-    local_iters=10,
+    coarse_ids=None,
     coarse_labels=None,
 ):
     n = int(x.shape[-2])
     k0 = min(max(2, coarse_clusters), nc, n)
     if coarse_labels is None:
         _, coarse_labels = kmeans.spherical(
-            tt, device, x, k0, iterations=coarse_iters, seed=seed, partition_only=True
+            tt, device, x, k0, iterations=coarse_iters, seed=seed,
+            initial_ids=coarse_ids, partition_only=True,
         )
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
     plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)
+    return Partition(bucketed, tokens, plan, n * k0 * (coarse_iters + 1))
+
+
+def build_cell(tt, device, x, nc, *, seed, r0, local_iters=10, **options):
+    part = prepare_cell(tt, device, x, nc, seed=seed, r0=r0, **options)
+    initial = make_ids(
+        tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed, plan=part.plan
+    )
+    return fit_cell(tt, device, part, initial, nc, r0=r0, local_iters=local_iters)
+
+
+def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10):
+    bucketed, tokens, plan = part.keys, part.tokens, part.plan
+    n = int(bucketed.shape[-2])
     previous = ((0, 0),) + plan.ends[:-1]
     sizes = [
         (end - key, stop - leaf)
         for (key, leaf), (end, stop) in zip(previous, plan.ends)
     ]
-    initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=plan)
     centroids = allocate(tt, device, nc, 256, tt.bfloat16)
     memberships = allocate(tt, device, n, 16, tt.uint32)
     offset = leaf = 0
@@ -82,8 +106,8 @@ def build_cell(
         memberships=memberships,
         stats=dict(
             algorithm="hierarchical-tt",
-            coarse_clusters=k0,
-            coarse_score_pairs=n * k0 * (coarse_iters + 1),
+            coarse_clusters=len(plan.ends),
+            coarse_score_pairs=part.coarse_pairs,
             local_score_pairs=plan.pairs * (local_iters + 1),
         ),
         counts=[size for size, _ in sizes],
