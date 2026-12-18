@@ -42,6 +42,33 @@ def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
     return probes
 
 
+def _build_options(context, sink, local, nprobe, lam, seed):
+    if not 6400 <= context <= 524288 or context % 4:
+        raise ValueError("unsupported context for the fixed SeoulKV4 profile")
+    if type(sink) is not int or type(local) is not int:
+        raise ValueError("sink and local must be integer token counts")
+    zones = AttentionZones(context, sink, local)
+    retrieval_tokens = zones.local_begin - sink
+    if retrieval_tokens < _KernelOptions.skv4_stage15_m:
+        raise ValueError(
+            f"retrieval zone needs at least {_KernelOptions.skv4_stage15_m} keys "
+            "for the fixed Stage-1.5 profile"
+        )
+    nc = centroid_count(retrieval_tokens)
+    if nc > 65536:
+        raise ValueError("centroid count exceeds the Fine selector's 16-bit positions")
+    probes = _probe_counts(nprobe, nc)
+    if (
+        isinstance(lam, bool)
+        or not isinstance(lam, Real)
+        or not (math.isfinite(lam) and lam >= 0)
+    ):
+        raise ValueError("lam must be finite and nonnegative")
+    if type(seed) is not int or not 0 <= seed <= 2**63 - 1:
+        raise ValueError("seed must be a nonnegative signed 64-bit integer")
+    return zones, nc, probes
+
+
 class SeoulKV4Index:
     """Own every static retrieval summary and FP8 K/V record for one cache."""
 
@@ -220,31 +247,7 @@ class SeoulKV4Index:
             if build_device is not None:
                 raise ValueError("TTNN input chooses its MeshDevice; omit build_device")
         context = int(k.shape[1])
-        if not 6400 <= context <= 524288 or context % 4:
-            raise ValueError("unsupported context for the fixed SeoulKV4 profile")
-        if type(sink) is not int or type(local) is not int:
-            raise ValueError("sink and local must be integer token counts")
-        zones = AttentionZones(context, sink, local)
-        retrieval_tokens = zones.local_begin - sink
-        if retrieval_tokens < _KernelOptions.skv4_stage15_m:
-            raise ValueError(
-                f"retrieval zone needs at least {_KernelOptions.skv4_stage15_m} keys "
-                "for the fixed Stage-1.5 profile"
-            )
-        nc = centroid_count(retrieval_tokens)
-        if nc > 65536:
-            raise ValueError(
-                "centroid count exceeds the Fine selector's 16-bit positions"
-            )
-        probes = _probe_counts(nprobe, nc)
-        if (
-            isinstance(lam, bool)
-            or not isinstance(lam, Real)
-            or not (math.isfinite(lam) and lam >= 0)
-        ):
-            raise ValueError("lam must be finite and nonnegative")
-        if type(seed) is not int or not 0 <= seed <= 2**63 - 1:
-            raise ValueError("seed must be a nonnegative signed 64-bit integer")
+        zones, nc, probes = _build_options(context, sink, local, nprobe, lam, seed)
         if not host:
             from seoulkv4._build.pipeline import build
 
@@ -343,7 +346,9 @@ class SeoulKV4Index:
         if self._device is not None and self._device.id() != device.id():
             raise ValueError("index is materialized on another MeshDevice")
         if self._append_owner or (append and self._borrowers):
-            raise RuntimeError("an appendable engine needs exclusive access to this index")
+            raise RuntimeError(
+                "an appendable engine needs exclusive access to this index"
+            )
         self._append_owner = append
         self._borrowers += 1
 

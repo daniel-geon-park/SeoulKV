@@ -260,6 +260,43 @@ tensor of shape `[1, 1, 16, 256]`. The CPU tensor can be kept independently.
 The device outputs borrow reusable storage and remain valid only until the
 next run or close. Read back or copy the output before then if needed.
 
+## Reusable layer builder
+
+`SeoulKV4IndexBuilder(device=..., sink=128, local=256, nprobe=256,
+lam=0.0625, seed=0)` borrows an open 110-worker Blackhole MeshDevice.
+Enable the TTNN program cache. Supply interleaved row-major or tiled device
+BF16 K/V with shape `[4, T, 256]`. Keep T and the device fixed. This profile
+requires 65,536 to 131,072 retrieval tokens after excluding the sink and
+local windows. Use `SeoulKV4Index.build` for other shapes.
+
+1. Call `builder.build(k0, v0)` to prepare and return the first independent
+   index. Alternatively, `builder.prepare(k0, v0)` warms the same programs
+   without publishing a result. Either operation binds the shape once.
+2. Optionally call `builder.capture()` once. Reserve at least 4 MiB of free
+   contiguous trace space when opening the mesh. With no capture the same
+   programs are enqueued individually. This path ignores `SKV4_LEAF_TRACE`.
+3. Each subsequent `builder.build(k, v)` stages new inputs at fixed device
+   addresses. One trace covers encoding, all four coarse fits, all Leaf
+   batches, centroid packing, posting construction and status collection.
+   The host reads one 1,088-byte report after execution. The builder copies
+   only live outputs to independent device tensors, including the actual
+   posting page counts. Return values are ordinary `SeoulKV4Index` instances.
+   Nonfinite K/V raises `ValueError`. A capacity miss discards the bounded
+   result and repeats the build with the general TT-Metal builder.
+4. `builder.last_build` gives the latest successful mode and timings in
+   seconds. Modes are `prepare`, `prepared`, `trace` and `fallback`. The first
+   build charges staging to preparation. A fallback reports the total and
+   reason. Use an external synchronized wall timer for public benchmarks.
+5. Use one caller on CQ 0 outside any other capture. Keep input tensors alive
+   until the call returns. Close the builder before the device, either with
+   `with` or `close()`. Each returned index has its own lifetime and consumes
+   additional memory. Close each after releasing all of its borrowers.
+
+The v0.77 allocator warns on allocations while a trace exists. Keep the
+builder's captured buffers alive throughout replay and avoid manually
+deallocating them. Device inputs and independent published indexes may
+change between calls. Cross-queue synchronization remains caller-managed.
+
 ## Trace scope
 
 Keep `SeoulKV4Index.build()` outside caller-managed capture. On 110-worker
@@ -297,7 +334,8 @@ remains the caller's responsibility.
 
 ```text
 src/seoulkv4/
-  __init__.py      # Public exports; TTNN is loaded on the first run.
+  __init__.py      # Public exports.
+  builder.py       # Reusable device workspace and full-layer trace.
   api.py           # Workspace lifecycle and execution.
   config.py        # Runtime settings.
   index.py         # Build, save, and load static indexes.

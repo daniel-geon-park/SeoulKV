@@ -58,6 +58,21 @@ released when the synchronous call returns. The index already owns the
 native buffers for decode.
 Sharded build inputs and multi-board construction are unsupported.
 
+For repeated 128K builds on a single Blackhole device, reuse a
+[`SeoulKV4IndexBuilder`](docs/POC_API.md#reusable-layer-builder).
+The first call prepares the workspace and returns a usable index. Capture is
+optional. The resulting indexes stay valid after closing the builder.
+
+```python
+from seoulkv4 import SeoulKV4IndexBuilder
+
+with SeoulKV4IndexBuilder(device=device) as builder:
+    first = builder.build(k0, v0)  # interleaved TTNN BF16 [4, T, 256]
+    builder.capture()              # reserve trace space when opening the device
+    second = builder.build(k1, v1)
+# Close first and second after their respective decode engines finish.
+```
+
 Set one `nprobe` for all heads or pass four values. Native selectors require
 multiples of 16 between 16 and 512, bounded by the centroid count. The default
 is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;

@@ -62,7 +62,13 @@ class LayerSequence:
             scratch=offset,
             queue=self,
         )
-        self.validate()
+        # A warm-up may itself exceed capacity. Keep the complete command
+        # list so future layers can still reuse it. Never publish this result.
+        self.initial_miss = None
+        try:
+            self.validate()
+        except CapacityMiss as exc:
+            self.initial_miss = str(exc)
 
     def validate(self):
         values = dm.read_control(self.tt, self.report, self.words)
