@@ -44,6 +44,7 @@ def dataflow_program(
     writer_only=False,
     compute=None,
     compute_cbs=(),
+    compute_uses_jobs=False,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
     names = tuple(tensors)
@@ -153,10 +154,18 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
             )
         )
     if compute is not None:
-        # The compute stream receives all work through the local CBs.
+        # Streaming reducers use CB tags only. Fixed-range transforms share
+        # the reader's exact runtime ABI, including the live block count.
+        extra = {}
+        if compute_uses_jobs:
+            if len(processors) != 1:
+                raise ValueError("compute requires a single set of row ranges")
+            compute = rt.cpp_defines("BUILD_RT") + compute
+            extra["runtime_args"] = args
         kernels.append(
             tt.KernelDescriptor(
                 kernel_source=compute,
+                **extra,
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
                 config=tt.ComputeConfigDescriptor(

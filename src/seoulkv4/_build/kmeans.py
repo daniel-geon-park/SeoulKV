@@ -5,6 +5,7 @@ import struct
 from . import leaf_scoring
 from .initialization import make_ids
 from .dm import allocate, dataflow_program, launch, repeat_rounds
+from . import tiling
 from .tiling import TILE_OPERANDS
 
 GATHER_ROWS = r"""
@@ -298,7 +299,10 @@ def spherical(
         jobs=jobs(
             device, padded // 32, workers=grid.x * grid.y, extra=lambda _: tile_args
         ),
-        scratch=32768,
+        scratch=64,
+        compute=tiling.COMPUTE,
+        compute_cbs=tiling.buffers(tt),
+        compute_uses_jobs=True,
     )
     final_assignment = (
         assignment

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from . import kmeans, leaf_reduce, leaf_scoring
 from .dm import allocate, launch, repeat_rounds
+from . import tiling
 from .tiling import TILE_OPERANDS
 
 # The bounded update keeps two uint16 arrays of this many rows in L1.
@@ -444,7 +445,10 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
             pages=dict(rows=512, tiles=2048),
             scalars={},
             jobs=jobs,
-            scratch=32768,
+            scratch=64,
+            compute=tiling.COMPUTE,
+            compute_cbs=tiling.buffers(tt),
+            compute_uses_jobs=True,
             defer_sync=defer_sync,
         )
 
