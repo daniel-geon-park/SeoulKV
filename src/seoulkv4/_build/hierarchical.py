@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import leaf_batches, leaf_schedule, leaf_work, leaf_replay
+from . import leaf_batches, leaf_work, leaf_replay
 
 from .planner import BucketPlan, plan_buckets
 
@@ -32,6 +32,7 @@ def prepare_cell(
     coarse_iters=4,
     coarse_ids=None,
     coarse_labels=None,
+    compact=False,
 ):
     n = int(x.shape[-2])
     k0 = min(max(2, coarse_clusters), nc, n)
@@ -47,7 +48,9 @@ def prepare_cell(
             partition_only=True,
         )
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
-    plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)
+    plan = plan_buckets(
+        tt, device, counts, buckets=k0, keys=n, centroids=nc, compact=compact
+    )
     return Partition(bucketed, tokens, plan, n * k0 * (coarse_iters + 1))
 
 
@@ -96,8 +99,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         work = leaf_work.generate(tt, device, plan.placement, operands)
         local = pool["local"]
         programs = leaf_replay.body(tt, device, local, operands, r0, local_iters)
-        leaf_replay.run(tt, device, programs, local, [work],
-                        capture=local_iters==10 and leaf_replay.can_trace(tt,device))
+        leaf_replay.run(tt, device, programs, local, [work], capture=False)
     else:
         eager(
             tt,
@@ -113,14 +115,14 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
             local_iters,
             pool,
         )
-    if offset != n or leaf != nc:
+    if plan.ends and (offset != n or leaf != nc):
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
     return dict(
         centroids=centroids,
         memberships=memberships,
         stats=dict(
             algorithm="hierarchical-tt",
-            coarse_clusters=len(plan.ends),
+            coarse_clusters=plan.bucket_count or len(plan.ends),
             coarse_score_pairs=part.coarse_pairs,
             local_score_pairs=plan.pairs * (local_iters + 1),
         ),

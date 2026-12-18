@@ -43,6 +43,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             r0=sink,
             coarse_clusters=coarse_count,
             coarse_ids=coarse_ids,
+            compact=True,
         )
         times[f"head{head}_clustering"] = perf_counter() - at
         return part
@@ -52,22 +53,25 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     # profile, feed already prepared parts into the usual per-head pipeline.
     pending = [part]
     bulk = None
-    if part.plan.placement is not None and leaf_replay.can_trace(tt,device):
-        for head in range(1,4):
+    if part.plan.placement is not None and leaf_replay.can_trace(tt, device):
+        for head in range(1, 4):
             pending.append(prepare_head(head))
             if pending[-1].plan.placement is None:
                 break
         else:
             at = perf_counter()
-            ids = [make_ids(tt,device,keys=n,leaves=nc,seed=seed,plan=p.plan) for p in pending]
-            bulk = leaf_replay.fit_layer(tt,device,pending,ids,nc,sink)
-            times["leaf_layer"] = perf_counter()-at
+            ids = [
+                make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=p.plan)
+                for p in pending
+            ]
+            bulk = leaf_replay.fit_layer(tt, device, pending, ids, nc, sink)
+            times["leaf_layer"] = perf_counter() - at
             del ids, part, pending
 
     leaf_pool = {}
     if bulk is None:
         part = pending.pop(0)
-        initial = make_ids(tt,device,keys=n,leaves=nc,seed=seed,plan=part.plan)
+        initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan)
     for head in range(4):
         if bulk is None:
             at = perf_counter()

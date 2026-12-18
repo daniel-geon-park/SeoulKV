@@ -202,6 +202,8 @@ for (uint32_t start = 0; start < last_bucket; start += 16) {
 
 def seed_workers(device, plan):
     """Reserve one worker per 16-bucket batch when shuffles fit private L1."""
+    if plan.max_rows > 32768:
+        return 1
     previous = 0
     for end, _ in plan.ends:
         if end - previous > 32768:
@@ -209,7 +211,9 @@ def seed_workers(device, plan):
             return 1
         previous = end
     grid = device.compute_with_storage_grid_size()
-    return min((len(plan.ends) + 15) // 16, max(1, grid.x * grid.y - 1))
+    return min(
+        ((plan.bucket_count or len(plan.ends)) + 15) // 16, max(1, grid.x * grid.y - 1)
+    )
 
 
 def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
@@ -226,7 +230,7 @@ def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
     else:
         tensors["schedule"] = plan.tensor
         pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
-        buckets = len(plan.ends)
+        buckets = plan.bucket_count or len(plan.ends)
         workers = seed_workers(device, plan)
         batches = (buckets + 15) // 16
         jobs = [

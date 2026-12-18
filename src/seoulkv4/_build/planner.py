@@ -109,6 +109,19 @@ packet[2] = uint32_t(pairs >> 32);
 """
     + leaf_schedule.PLACE
     + r"""
+#ifdef BUILD_RT_STATUS
+// Keep all cumulative ends on device. The seed kernel reads them in their
+// original order. The host needs only aggregate bounds for the fast path.
+auto* header = reinterpret_cast<uint32_t*>(base + 16384);
+std::fill_n(header, 32, 0u);
+for (uint32_t j=0; j<4; ++j) header[j] = packet[j];
+header[4] = buckets;
+header[5] = end_key;
+header[6] = end_leaf;
+for (uint32_t j=0; j<buckets; ++j)
+    if (counts[j] > header[7]) header[7] = counts[j];
+noc_async_write(reinterpret_cast<uint32_t>(header), get_noc_addr(0, status), 128);
+#endif
 noc_async_write(uint32_t(reinterpret_cast<uintptr_t>(packet)),
                 get_noc_addr(0, schedule), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
 noc_async_write_barrier();
@@ -122,9 +135,11 @@ class BucketPlan:
     ends: tuple
     pairs: int
     placement: object = None
+    bucket_count: int = 0
+    max_rows: int = 0
 
 
-def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
+def plan_buckets(tt, device, counts, *, buckets, keys, centroids, compact=False):
     if not 0 < buckets <= 128:
         raise ValueError("device planner supports 1..128 buckets")
     words = 16 + ((2 * buckets + 15) // 16) * 16
@@ -141,6 +156,9 @@ def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
             tt, device, leaf_schedule.BATCHES, leaf_schedule.SLOTS * 8, tt.uint32
         )
         pages["placement"] = leaf_schedule.SLOTS * 32
+        if compact:
+            tensors["status"] = allocate(tt, device, 1, 32, tt.uint32)
+            pages["status"] = 128
     launch(
         tt,
         device,
@@ -151,6 +169,23 @@ def plan_buckets(tt, device, counts, *, buckets, keys, centroids):
         jobs=[dict(buckets=buckets, keys=keys, centroids=centroids)],
         preamble=TOPK + leaf_schedule.HEADER,
     )
+    if "status" in tensors:
+        status = read_control(tt, tensors["status"], 32)
+        if status[0] or tuple(status[4:7]) != (buckets, keys, centroids):
+            raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
+        if status[3]:
+            if status[3] != 1 or not 0 < status[7] <= leaf_schedule.MAX_ROWS:
+                raise ValueError("invalid scheduled Leaf limits")
+            return BucketPlan(
+                schedule,
+                (),
+                status[1] | status[2] << 32,
+                tensors["placement"],
+                buckets,
+                status[7],
+            )
+        # Ineligible heads still need the complete ends to run the
+        # general eager implementation, including its oversized fallback.
     packet = read_control(tt, schedule, words)
     if packet[0]:
         raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
