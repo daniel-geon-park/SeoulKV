@@ -1,6 +1,8 @@
 """Device spill-2 CSR, mate records and next-fit cluster prefix blocks."""
 
-from seoulkv4._build.dm import allocate, launch, read_control
+from dataclasses import dataclass
+
+from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
 HISTO = r"""
@@ -175,15 +177,22 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
 """
 
 
-def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
+@dataclass(frozen=True)
+class Histogram:
+    partials: object
+    errors: object
+    remapped: object
+
+
+def histogram_program(tt, device, memberships, inverse, nc):
+    """Prepare BRISC histogram work that can run alongside NCRISC centroid packing."""
     n = int(memberships.shape[-2])
     work = jobs(device, n)
     nw = len(work)
     partials = allocate(tt, device, nw, nc, tt.uint32)
-    cursors = allocate(tt, device, nw, nc, tt.uint32)
     errors = allocate(tt, device, nw, 16, tt.uint32)
     remapped = allocate(tt, device, n, 16, tt.uint32)
-    launch(
+    program = dataflow_program(
         tt,
         device,
         HISTO,
@@ -197,8 +206,28 @@ def build(tt, device, memberships, inverse, prefix, *, nc, r0, context, head):
         pages=dict(memberships=64, inverse=64, partials=nc * 4, remapped=64, errors=64),
         scalars=dict(nc=nc),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        scratch=786432,
+        # Three 64-byte input pages and one uint32 counter per centroid.
+        # The other RISC also needs its own scratch in the combined program.
+        scratch=3 * 64 + nc * 4,
+        writer_only=True,
     )
+    return Histogram(partials, errors, remapped), program
+
+
+def build(
+    tt, device, memberships, inverse, prefix, *, nc, r0, context, head, histogram=None
+):
+    if histogram is None:
+        histogram, program = histogram_program(tt, device, memberships, inverse, nc)
+        tt.generic_op(*program)
+        tt.synchronize_device(device)
+    partials = histogram.partials
+    remapped = histogram.remapped
+    errors = histogram.errors
+    n = int(memberships.shape[-2])
+    work = jobs(device, n)
+    nw = len(work)
+    cursors = allocate(tt, device, nw, nc, tt.uint32)
     totals = allocate(tt, device, 1, nc, tt.uint32)
     slabs = (nc + 127) // 128
     grid = device.compute_with_storage_grid_size()

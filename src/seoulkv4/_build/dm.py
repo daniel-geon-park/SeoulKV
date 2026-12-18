@@ -41,6 +41,7 @@ def dataflow_program(
     preamble="",
     writer_jobs=None,
     worker_offset=0,
+    writer_only=False,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
     names = tuple(tensors)
@@ -104,7 +105,11 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     points = points[worker_offset : worker_offset + len(jobs)]
     cores = core_ranges(tt, points)
     processors = [(jobs, BuildCB.SCRATCH, tt.ReaderConfigDescriptor())]
-    if writer_jobs is not None:
+    if writer_only:
+        if writer_jobs is not None:
+            raise ValueError("writer_only and paired writer_jobs are mutually exclusive")
+        processors = [(jobs, BuildCB.WRITER_SCRATCH, tt.WriterConfigDescriptor())]
+    elif writer_jobs is not None:
         if len(writer_jobs) != len(jobs):
             raise ValueError("paired jobs must cover the same workers")
         processors.append(
@@ -155,7 +160,7 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
 def launch(tt, device, body, tensors, *, defer_sync=False, companion=None, **options):
     io, program = dataflow_program(tt, device, body, tensors, **options)
     if companion is not None:
-        # Both programs own separate worker ranges. The two kernels use
+        # The caller assigns disjoint workers or separate RISCs. Both kernels use
         # independent scratch buffers and require no inter-core handshake.
         other_io, other = companion
         io.extend(other_io)

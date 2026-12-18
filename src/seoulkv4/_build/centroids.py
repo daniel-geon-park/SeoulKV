@@ -250,7 +250,9 @@ def build_maps(tt, device):
     return maps
 
 
-def build(tt, device, source, maps, *, next_seeds=None):
+def build(
+    tt, device, source, maps, *, next_seeds=None, inverse=None, group_companion=None
+):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
         raise ValueError("grouped centroid count must be32-aligned, <=65536")
@@ -268,7 +270,8 @@ def build(tt, device, source, maps, *, next_seeds=None):
         companion=next_seeds,
     )
     permutation = allocate(tt, device, nc // 16, 16, tt.uint32)
-    inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
+    if inverse is None:
+        inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
     shards = (nc + 1023) // 1024
     workers = grid.x * grid.y
@@ -325,6 +328,7 @@ def build(tt, device, source, maps, *, next_seeds=None):
         ),
         scalars=dict(nc=nc, upper_groups=upper_groups),
         jobs=jobs(device, groups, workers=grid.x * grid.y),
+        companion=group_companion,
         scratch=65536,
     )
     return coarse, fine, inverse, permutation

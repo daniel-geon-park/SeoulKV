@@ -5,6 +5,7 @@ from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
 from .accumulator import clear_build_accumulators
 from .initialization import make_ids, seed_program
+from .dm import allocate
 from seoulkv4._spec import CellSpec, IndexSpec
 
 
@@ -60,10 +61,16 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             )
         at = perf_counter()
         logger.info("head %s: centroid packing", head)
-        co, fi, inverse, _ = centroids.build(
-            tt, device, clustered["centroids"], maps, next_seeds=next_seeds
+        # SORT publishes the inverse permutation before GROUP and HISTO start.
+        inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
+        histogram, histogram_program = postings.histogram_program(
+            tt, device, clustered["memberships"], inverse, nc
         )
-        del next_seeds
+        co, fi, inverse, _ = centroids.build(
+            tt, device, clustered["centroids"], maps, next_seeds=next_seeds,
+            inverse=inverse, group_companion=histogram_program,
+        )
+        del next_seeds, histogram_program
         logger.info("head %s: spill-2 posting packing", head)
         packed, bound, st = postings.build(
             tt,
@@ -75,6 +82,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             r0=sink,
             context=context,
             head=head,
+            histogram=histogram,
         )
         times[f"head{head}_packing"] = perf_counter() - at
         coarse.append(co)
@@ -85,7 +93,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         specs.append(
             CellSpec(context, sink, context - local, nc, probes[head], float(lam))
         )
-        del clustered, inverse
+        del clustered, inverse, histogram
     buffers = dict(
         coarse=coarse,
         fine=fine,
