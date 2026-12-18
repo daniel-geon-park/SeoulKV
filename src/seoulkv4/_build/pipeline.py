@@ -24,7 +24,6 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     specs = []
     stats = []
     clear_build_accumulators(tt, device, encoded["normalized"])
-    maps = centroids.build_maps(tt, device)
     # All heads use the same seeded token positions, each in its own K tensor.
     coarse_count = min(128, nc, n)
     coarse_ids = make_ids(tt, device, keys=n, leaves=coarse_count, seed=seed)
@@ -67,7 +66,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             tt, device, clustered["memberships"], inverse, nc
         )
         co, fi, inverse, _ = centroids.build(
-            tt, device, clustered["centroids"], maps, next_seeds=next_seeds,
+            tt, device, clustered["centroids"], next_seeds=next_seeds,
             inverse=inverse, group_companion=histogram_program,
         )
         del next_seeds, histogram_program

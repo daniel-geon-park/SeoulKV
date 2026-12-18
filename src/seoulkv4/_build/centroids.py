@@ -79,40 +79,8 @@ if (first == 0) {
 GROUP = HALF + centroid_sfpu.GROUP
 
 
-MAPS = r"""
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-auto out = reinterpret_cast<uint32_t*>(base);
-// A packed physical field index is a bit permutation of the source
-// [row, coordinate] index. Fine uses the same word order for one row.
-constexpr uint8_t upper_bits[] = {1,4,5,6,7,8,9,10,11,0,12,2,3};
-constexpr uint8_t lower_bits[] = {1,4,5,6,7,0,2,3};
-auto permute = [](uint32_t i, const uint8_t* bits, uint32_t length) {
-    uint32_t source = 0;
-    for (uint32_t bit = 0; bit < length; ++bit)
-        source |= ((i >> bit) & 1u) << bits[bit];
-    return source;
-};
-for (uint32_t i = 0; i < 8192; ++i) out[i] = permute(i, upper_bits, 13);
-noc_async_write(base, get_noc_addr(0, native_map), 32768);
-noc_async_write_barrier();
-for (uint32_t i = 0; i < 256; ++i) out[i] = permute(i, lower_bits, 8);
-noc_async_write(base, get_noc_addr(0, fine_map), 1024);
-noc_async_write_barrier();
-"""
-
-
-def build_maps(tt, device):
-    maps = {
-        "native_map": allocate(tt, device, 1, 8192, tt.uint32),
-        "fine_map": allocate(tt, device, 1, 256, tt.uint32),
-    }
-    launch(tt, device, MAPS, maps, pages=dict(native_map=32768, fine_map=1024),
-           scalars={}, jobs=[dict(first=0, last=1)])
-    return maps
-
-
 def build(
-    tt, device, source, maps, *, next_seeds=None, inverse=None, group_companion=None
+    tt, device, source, *, next_seeds=None, inverse=None, group_companion=None
 ):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
@@ -169,7 +137,6 @@ def build(
         rows=rows,
         ranges=ranges,
         permutation=permutation,
-        **maps,
         **coarse,
         lower=fine["lower"],
         tables=fine["tables"],
@@ -185,8 +152,6 @@ def build(
             rows=256,
             ranges=256,
             permutation=64,
-            native_map=32768,
-            fine_map=1024,
             upper=4096,
             scales=64,
             residual=64,
@@ -202,6 +167,6 @@ def build(
         compute_cbs=centroid_sfpu.buffers(tt),
         compute_uses_jobs=True,
         companion=group_companion,
-        scratch=65536,
+        scratch=192 + 4096 + 3 * 64,
     )
     return coarse, fine, inverse, permutation
