@@ -55,23 +55,23 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
 
 EMIT_ROWS = r"""
 #ifdef BUILD_RT_KEY_ROW
-const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
-const uint32_t center_row = get_arg_val<uint32_t>(BUILD_RT_CENTER_ROW);
+const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
 #else
 constexpr uint32_t key_row = 0, center_row = 0;
 #endif
-const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET),leaf=get_arg_val<uint32_t>(BUILD_RT_LEAF);
+const uint32_t offset=LEAF_ARG(BUILD_RT_OFFSET),leaf=LEAF_ARG(BUILD_RT_LEAF);
 const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
-for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
+for(uint32_t r=LEAF_ARG(BUILD_RT_FIRST);r<LEAF_ARG(BUILD_RT_LAST);++r) {
     noc_async_read(get_noc_addr(key_row+r,source_labels),base,64);
     noc_async_read(get_noc_addr(offset+r,tokens),base+64,64);noc_async_read_barrier();
     label[0]+=leaf;label[1]+=leaf;
     noc_async_write(base,get_noc_addr(token[0]-r0,memberships),64);noc_async_write_barrier();
 }
-for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_CFIRST);c<get_arg_val<uint32_t>(BUILD_RT_CLAST);++c) {
+for(uint32_t c=LEAF_ARG(BUILD_RT_CFIRST);c<LEAF_ARG(BUILD_RT_CLAST);++c) {
     noc_async_read(get_noc_addr(center_row+c,source_centroids),base+128,512);noc_async_read_barrier();
     noc_async_write(base+128,get_noc_addr(leaf+c,centroids),512);noc_async_write_barrier();
 }
@@ -84,8 +84,8 @@ EMIT = (
 )
 EMIT_BUCKETS = (
     r"""
-const auto source_labels = TensorAccessor(labels_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
-const auto source_centroids = TensorAccessor(local_centroids_args, get_arg_val<uint32_t>(BUILD_RT_CENT_BASE), 512);
+const auto source_labels = TensorAccessor(labels_args, LEAF_ARG(BUILD_RT_LABEL_BASE), 64);
+const auto source_centroids = TensorAccessor(local_centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 512);
 """
     + EMIT_ROWS
 )

@@ -30,6 +30,25 @@ def read_control(tt, tensor, words):
     return memoryview(tensor.cpu().to_numpy()).cast("B").cast("I")
 
 
+def job_access(indirect):
+    # All five processors can read worker-local L1 through tt_l1_ptr. The
+    # activation program publishes a complete packet before this program.
+    if indirect:
+        return (
+            layout("job").cpp_defines("LEAF_PACKET")
+            + "#define LEAF_ARG(i) (reinterpret_cast<const volatile tt_l1_ptr uint32_t*>("
+            "get_arg_val<uint32_t>(LEAF_PACKET_JOB))[i])\n"
+        )
+    return "#define LEAF_ARG(i) get_arg_val<uint32_t>(i)\n"
+
+
+def packet_args(tt, points, address):
+    args = tt.RuntimeArgs()
+    for point in points:
+        args.append(point, [address])
+    return args
+
+
 @lru_cache(maxsize=128)
 def _source(body, preamble, names, page_sizes, scalars, fields):
     """Cache only the static ABI and source. Addresses and scalar values stay live."""
@@ -46,7 +65,7 @@ def _source(body, preamble, names, page_sizes, scalars, fields):
         accessors.append(f"constexpr auto {name}_args = TensorAccessorArgs<{start}>();")
         previous = name + "_args"
     handles = "\n".join(
-        f"const auto {n} = TensorAccessor({n}_args, get_arg_val<uint32_t>(BUILD_RT_{n.upper()}), {size});"
+        f"const auto {n} = TensorAccessor({n}_args, LEAF_ARG(BUILD_RT_{n.upper()}), {size});"
         for n, size in zip(names, page_sizes, strict=True)
     )
     source = (
@@ -137,9 +156,19 @@ def dataflow_program(
     compute=None,
     compute_cbs=(),
     compute_uses_jobs=False,
+    packet=None,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
-    fields = tuple(jobs[0])
+    if packet is None:
+        fields = tuple(jobs[0])
+    else:
+        if list(tensors) != packet.names[: len(tensors)] or jobs is not None:
+            raise ValueError("inconsistent indirect Leaf ABI")
+        fields = tuple(packet.names[len(tensors) :])
+        jobs = range(packet.workers)
+        if packet.paired:
+            writer_jobs = jobs
+    access = job_access(packet is not None)
     rt, ct, sources = _source(
         body,
         preamble,
@@ -170,7 +199,9 @@ def dataflow_program(
     kernels, buffers = [], []
     args = None
     for work, cb, config in processors:
-        if work is not jobs or args is None:
+        if packet is not None:
+            args = packet_args(tt, points, packet.address(int(cb)))
+        elif work is not jobs or args is None:
             args = tt.RuntimeArgs()
             for coord, job in zip(points, work, strict=True):
                 # Native append converts every word to uint32. Preserve the
@@ -183,7 +214,7 @@ def dataflow_program(
                 args.append(coord, words)
         kernels.append(
             tt.KernelDescriptor(
-                kernel_source=sources[cb],
+                kernel_source=access + sources[cb],
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
                 compile_time_args=compile_args,
@@ -201,7 +232,7 @@ def dataflow_program(
             # RISC ranges cannot drive a single compute loop this way.
             if writer_jobs is not None and writer_jobs is not jobs:
                 raise ValueError("compute requires a single set of row ranges")
-            compute = rt.cpp_defines("BUILD_RT") + compute
+            compute = access + rt.cpp_defines("BUILD_RT") + compute
             extra["runtime_args"] = args
         kernels.append(
             tt.KernelDescriptor(

@@ -12,18 +12,18 @@ GATHER_ROWS = r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+64);
-const uint32_t live=get_arg_val<uint32_t>(BUILD_RT_LIVE);
-const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST),last=get_arg_val<uint32_t>(BUILD_RT_LAST);
+const uint32_t live=LEAF_ARG(BUILD_RT_LIVE);
+const uint32_t first=LEAF_ARG(BUILD_RT_FIRST),last=LEAF_ARG(BUILD_RT_LAST);
 #ifdef BUILD_RT_KEY_ROW
-const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
-const uint32_t center_row = get_arg_val<uint32_t>(BUILD_RT_CENTER_ROW);
+const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
 #else
 constexpr uint32_t key_row = 0, center_row = 0;
 #endif
 uint32_t cached=0xffffffffu;
 for(uint32_t i=first;i<last;++i) {
     if(i<live) {
-        const uint32_t pos = get_arg_val<uint32_t>(BUILD_RT_ID_OFFSET) + i;
+        const uint32_t pos = LEAF_ARG(BUILD_RT_ID_OFFSET) + i;
         if(pos/16!=cached) {noc_async_read(get_noc_addr(pos/16,indices),base,64);noc_async_read_barrier();cached=pos/16;}
         noc_async_read(get_noc_addr(key_row+ids[pos%16],source),base+64,512);noc_async_read_barrier();
     } else for(uint32_t d=0;d<256;++d) row[d]=0;

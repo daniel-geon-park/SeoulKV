@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import leaf_routes
-from .dm import cb_descriptors, worker_layout
+from .dm import cb_descriptors, worker_layout, job_access, packet_args
 from seoulkv4._kernels.common.argument_abi import layout
 from seoulkv4._kernels.common.cb_layout import cpp_defines
 
@@ -18,8 +18,18 @@ class CB(IntEnum):
 
 
 ARGS = layout(
-    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes", "routes",
-    "key_row", "center_row", "route_page",
+    "keys",
+    "centers",
+    "output",
+    "first",
+    "last",
+    "rows",
+    "leaves",
+    "track_changes",
+    "routes",
+    "key_row",
+    "center_row",
+    "route_page",
 )
 HEADER = cpp_defines(CB) + ARGS.cpp_defines("LEAF")
 READER = r"""
@@ -28,12 +38,12 @@ void kernel_main() {
     constexpr auto ka = TensorAccessorArgs<0>();
     constexpr auto ca = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
     constexpr uint32_t page = 2048, depth = 8;
-    const auto keys = TensorAccessor(ka, get_arg_val<uint32_t>(LEAF_KEYS), page);
-    const auto centers = TensorAccessor(ca, get_arg_val<uint32_t>(LEAF_CENTERS), page);
-    const uint32_t key_start = get_arg_val<uint32_t>(LEAF_KEY_ROW) / 32;
-    const uint32_t center_start = get_arg_val<uint32_t>(LEAF_CENTER_ROW) / 32;
-    const uint32_t columns = (get_arg_val<uint32_t>(LEAF_LEAVES) + 31) / 32;
-    for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
+    const auto keys = TensorAccessor(ka, LEAF_ARG(LEAF_KEYS), page);
+    const auto centers = TensorAccessor(ca, LEAF_ARG(LEAF_CENTERS), page);
+    const uint32_t key_start = LEAF_ARG(LEAF_KEY_ROW) / 32;
+    const uint32_t center_start = LEAF_ARG(LEAF_CENTER_ROW) / 32;
+    const uint32_t columns = (LEAF_ARG(LEAF_LEAVES) + 31) / 32;
+    for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         cb_reserve_back(SKV4_CB_KEYS, depth);
         for (uint32_t k = 0; k < depth; ++k)
             noc_async_read(get_noc_addr((key_start+b)*depth+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
@@ -247,10 +257,10 @@ void kernel_main() {
     constexpr uint32_t keys = SKV4_CB_KEYS, centers = SKV4_CB_CENTERS, score = SKV4_CB_SCORE;
     compute_kernel_hw_startup<SrcOrder::Reverse>(keys, centers, score);
     matmul_init(keys, centers, 1);
-    const uint32_t leaves = get_arg_val<uint32_t>(LEAF_LEAVES);
+    const uint32_t leaves = LEAF_ARG(LEAF_LEAVES);
     const uint32_t columns = (leaves + 31) / 32;
     MATH(SFPU_UNARY_INIT(unused));
-    for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
+    for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         cb_wait_front(keys, 8);
         cb_reserve_back(score, 1);
         tile_regs_acquire();
@@ -281,24 +291,27 @@ void kernel_main() {
 }
 """
 
-WRITER = '#include "api/dataflow/dataflow_api.h"\n' + leaf_routes.HEADER + r"""
+WRITER = (
+    '#include "api/dataflow/dataflow_api.h"\n'
+    + leaf_routes.HEADER
+    + r"""
 void kernel_main() {
     constexpr uint32_t rows = 32, page = 64;
     constexpr auto oa = TensorAccessorArgs<0>();
-    const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(LEAF_OUTPUT), page);
-    const uint32_t key_row = get_arg_val<uint32_t>(LEAF_KEY_ROW);
-    const uint32_t route_page = get_arg_val<uint32_t>(LEAF_ROUTE_PAGE);
-    const uint32_t n = get_arg_val<uint32_t>(LEAF_ROWS);
-    const uint32_t live = get_arg_val<uint32_t>(LEAF_LEAVES);
-    const uint32_t route_base = get_arg_val<uint32_t>(LEAF_ROUTES);
+    const auto output = TensorAccessor(oa, LEAF_ARG(LEAF_OUTPUT), page);
+    const uint32_t key_row = LEAF_ARG(LEAF_KEY_ROW);
+    const uint32_t route_page = LEAF_ARG(LEAF_ROUTE_PAGE);
+    const uint32_t n = LEAF_ARG(LEAF_ROWS);
+    const uint32_t live = LEAF_ARG(LEAF_LEAVES);
+    const uint32_t route_base = LEAF_ARG(LEAF_ROUTES);
     const auto routes = TensorAccessor(oa, route_base, page);
     const uint32_t groups = (live + 31) / 32;
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-    const bool track = get_arg_val<uint32_t>(LEAF_TRACK_CHANGES);
+    const bool track = LEAF_ARG(LEAF_TRACK_CHANGES);
     // Use a separate scratch page for old IDs. Zero padding once per worker.
     for (uint32_t w = 0; w < rows*16; ++w) labels[w] = 0;
-    for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
+    for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         if (track) {
             for (uint32_t r = 0; r < count; ++r)
@@ -328,6 +341,7 @@ void kernel_main() {
     }
 }
 """
+)
 
 
 @dataclass(frozen=True)
@@ -344,34 +358,39 @@ class ScoreGroup:
     route_page: int = 0
 
 
-def score_program(tt, device, groups, ranges, *, top_one=False):
+def score_program(tt, device, groups, ranges, *, top_one=False, packet=None):
     grid = device.compute_with_storage_grid_size()
     ranges = list(ranges)
     layout_key = (tt, grid.x, grid.y, 0, len(ranges))
     points, cores = worker_layout(*layout_key)
-    args = tt.RuntimeArgs()
-    # Adjacent workers share a bucket. Bind its addresses once, then copy
-    # the two changing bounds into each worker's own runtime argument vector.
-    first_word, last_word = ARGS.offset("first"), ARGS.offset("last")
-    rows = [
-        ARGS.pack(
-            keys=b.key_tiles.buffer_address(),
-            centers=b.center_tiles.buffer_address(),
-            output=b.labels.buffer_address(),
-            first=0,
-            last=0,
-            rows=b.size,
-            key_row=b.key_row, center_row=b.center_row, route_page=b.route_page,
-            leaves=b.leaves,
-            track_changes=int(b.track_changes),
-            routes=b.routes.buffer_address() if b.routes is not None else 0,
-        )
-        for b in groups
-    ]
-    for coord, (i, first, last) in zip(points, ranges, strict=True):
-        row = rows[i]
-        row[first_word], row[last_word] = first, last
-        args.append(coord, row)
+    if packet is not None:
+        args = packet_args(tt, points, packet.address())
+    else:
+        args = tt.RuntimeArgs()
+        # Adjacent workers share a bucket. Bind its addresses once, then copy
+        # the two changing bounds into each worker's own runtime argument vector.
+        first_word, last_word = ARGS.offset("first"), ARGS.offset("last")
+        rows = [
+            ARGS.pack(
+                keys=b.key_tiles.buffer_address(),
+                centers=b.center_tiles.buffer_address(),
+                output=b.labels.buffer_address(),
+                first=0,
+                last=0,
+                rows=b.size,
+                key_row=b.key_row,
+                center_row=b.center_row,
+                route_page=b.route_page,
+                leaves=b.leaves,
+                track_changes=int(b.track_changes),
+                routes=b.routes.buffer_address() if b.routes is not None else 0,
+            )
+            for b in groups
+        ]
+        for coord, (i, first, last) in zip(points, ranges, strict=True):
+            row = rows[i]
+            row[first_word], row[last_word] = first, last
+            args.append(coord, row)
 
     def kernel(source, config, tensors):
         compile_args = []
@@ -380,7 +399,9 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
         return tt.KernelDescriptor(
             kernel_source=(
                 f"#define LEAF_TOP_ONE {int(top_one)}\n"
-                + HEADER + source
+                + job_access(packet is not None)
+                + HEADER
+                + source
             ),
             source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=cores,
@@ -405,7 +426,11 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
         ),
         kernel(WRITER, tt.WriterConfigDescriptor(), (first.labels,)),
     ]
-    max_groups = max(((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1)
+    max_groups = max(
+        ((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1
+    )
+    if packet is not None:
+        max_groups = packet.route_capacity if top_one else 1
     cbs = cb_descriptors(
         *layout_key,
         (

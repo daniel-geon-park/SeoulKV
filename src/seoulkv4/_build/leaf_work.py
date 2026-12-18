@@ -1,5 +1,6 @@
 """Materialize a trace-independent packet of eight Leaf jobs on each worker."""
 
+from dataclasses import dataclass
 from enum import IntEnum
 
 from . import dm, leaf_schedule as s
@@ -227,3 +228,22 @@ def activate(tt, device, work, local, batch):
         scratch=64,
         defer_sync=True,
     )
+
+
+@dataclass(frozen=True)
+class Packet:
+    local: object
+    op: Op
+    workers = s.WORKERS
+    route_capacity = s.MAX_CENTERS
+
+    @property
+    def names(self):
+        return FIELDS[self.op]
+
+    @property
+    def paired(self):
+        return self.op == Op.READER
+
+    def address(self, writer=0):
+        return self.local.buffer_address() + (self.op + writer) * WORDS * 4

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import leaf_batches, leaf_schedule, leaf_work
+from . import leaf_batches, leaf_schedule, leaf_work, leaf_replay
 
 from .planner import BucketPlan, plan_buckets
 
@@ -37,8 +37,14 @@ def prepare_cell(
     k0 = min(max(2, coarse_clusters), nc, n)
     if coarse_labels is None:
         _, coarse_labels = kmeans.spherical(
-            tt, device, x, k0, iterations=coarse_iters, seed=seed,
-            initial_ids=coarse_ids, partition_only=True,
+            tt,
+            device,
+            x,
+            k0,
+            iterations=coarse_iters,
+            seed=seed,
+            initial_ids=coarse_ids,
+            partition_only=True,
         )
     bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
     plan = plan_buckets(tt, device, counts, buckets=k0, keys=n, centroids=nc)
@@ -73,25 +79,78 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
     slices.sort(key=lambda item: item[2])
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
-    batches = leaf_schedule.batches(slices) if plan.placement is not None else None
-    shared = None
-    if batches is None:
-        batches = [slices[i:i+batch_size] for i in range(0, len(slices), batch_size)]
-        slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
-    else:
+    if plan.placement is not None:
         if pool is None:
             pool = {}
         if "arena" not in pool:
             pool["arena"] = leaf_batches.arena(tt, device)
-        shared = pool["arena"]
-        operands = dict(source=bucketed, seeds=initial, tokens=tokens, result=centroids,
-                        memberships=memberships, **shared)
-        work = leaf_work.generate(tt,device,plan.placement,operands)
-        local = leaf_work.local_packets(tt,device)
-    for bi,batch in enumerate(batches):
-        if shared is not None:
-            leaf_work.activate(tt,device,work,local,bi)
-            slots = leaf_batches.arena_slots(shared, batch)
+            pool["local"] = leaf_work.local_packets(tt, device)
+        operands = dict(
+            source=bucketed,
+            seeds=initial,
+            tokens=tokens,
+            result=centroids,
+            memberships=memberships,
+            **pool["arena"],
+        )
+        work = leaf_work.generate(tt, device, plan.placement, operands)
+        local = pool["local"]
+        programs = leaf_replay.body(tt, device, local, operands, r0, local_iters)
+        try:
+            for bi in range(leaf_schedule.BATCHES):
+                leaf_work.activate(tt, device, work, local, bi)
+                for program in programs:
+                    tt.generic_op(*program)
+        finally:
+            tt.synchronize_device(device)
+    else:
+        eager(
+            tt,
+            device,
+            bucketed,
+            initial,
+            tokens,
+            centroids,
+            memberships,
+            slices,
+            batch_size,
+            r0,
+            local_iters,
+            pool,
+        )
+    if offset != n or leaf != nc:
+        raise RuntimeError("device hierarchy did not cover all keys/leaves")
+    return dict(
+        centroids=centroids,
+        memberships=memberships,
+        stats=dict(
+            algorithm="hierarchical-tt",
+            coarse_clusters=len(plan.ends),
+            coarse_score_pairs=part.coarse_pairs,
+            local_score_pairs=plan.pairs * (local_iters + 1),
+        ),
+        counts=[size for size, _ in sizes],
+        leaves=[count for _, count in sizes],
+    )
+
+
+def eager(
+    tt,
+    device,
+    bucketed,
+    initial,
+    tokens,
+    centroids,
+    memberships,
+    slices,
+    batch_size,
+    r0,
+    local_iters,
+    pool,
+):
+    slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
+    for start in range(0, len(slices), batch_size):
+        batch = slices[start : start + batch_size]
         buckets = leaf_batches.fit(
             tt,
             device,
@@ -118,17 +177,3 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
             # Most per-bucket buffers are passed by address only.
             tt.synchronize_device(device)
         del buckets
-    if offset != n or leaf != nc:
-        raise RuntimeError("device hierarchy did not cover all keys/leaves")
-    return dict(
-        centroids=centroids,
-        memberships=memberships,
-        stats=dict(
-            algorithm="hierarchical-tt",
-            coarse_clusters=len(plan.ends),
-            coarse_score_pairs=part.coarse_pairs,
-            local_score_pairs=plan.pairs * (local_iters + 1),
-        ),
-        counts=[size for size, _ in sizes],
-        leaves=[count for _, count in sizes],
-    )

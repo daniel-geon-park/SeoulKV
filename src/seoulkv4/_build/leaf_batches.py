@@ -15,11 +15,11 @@ UPDATE = (
     + r"""
 // Each data mover owns one block of 32 centroids within a bucket.
 constexpr uint32_t width = 32, batch_rows = 16;
-const auto x = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
-const auto owner_routes = TensorAccessor(routes_args, get_arg_val<uint32_t>(BUILD_RT_ROUTE_BASE), 64);
-const auto tiled = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_TILE_BASE), 2048);
-const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_OUT_BASE), 512);
-const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS);
+const auto x = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 512);
+const auto owner_routes = TensorAccessor(routes_args, LEAF_ARG(BUILD_RT_ROUTE_BASE), 64);
+const auto tiled = TensorAccessor(tiles_args, LEAF_ARG(BUILD_RT_TILE_BASE), 2048);
+const auto dst = TensorAccessor(output_args, LEAF_ARG(BUILD_RT_OUT_BASE), 512);
+const uint32_t n = LEAF_ARG(BUILD_RT_ROWS);
 auto send = [&](uint32_t word, const tt_l1_ptr uint32_t* members = nullptr) {
     cb_reserve_back(tag_cb, 1);
     auto tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
@@ -43,11 +43,11 @@ auto empty_stream = [&]() {
     send(0);
 };
 if (!n) { empty_stream(); return; }
-const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
-const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
-const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
-const uint32_t center_row = get_arg_val<uint32_t>(BUILD_RT_CENTER_ROW);
-const uint32_t route_page = get_arg_val<uint32_t>(BUILD_RT_ROUTE_PAGE);
+const uint32_t shards = LEAF_ARG(BUILD_RT_SHARDS);
+const uint32_t first = LEAF_ARG(BUILD_RT_CFIRST);
+const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
+const uint32_t route_page = LEAF_ARG(BUILD_RT_ROUTE_PAGE);
 const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
 auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr);
 const uint32_t row_addr = reinterpret_cast<uint32_t>(counts + width);
@@ -56,7 +56,7 @@ auto links = owners + n;
 const uint32_t route_addr = row_addr + ((4*n+63)/64)*64;
 const auto packets = reinterpret_cast<const volatile tt_l1_ptr LeafRoute*>(route_addr);
 const uint32_t blocks = (n+31)/32;
-const uint32_t stride = get_arg_val<uint32_t>(BUILD_RT_GROUPS);
+const uint32_t stride = LEAF_ARG(BUILD_RT_GROUPS);
 uint32_t dirty = 0;
 for (uint32_t b = 0; b < blocks; b += batch_rows) {
     const uint32_t end = b+batch_rows < blocks ? b+batch_rows : blocks;
@@ -117,7 +117,7 @@ if (!groups) { send(0); return; }
 cb_wait_front(sum_cb, 2*groups);
 cb_reserve_back(tag_cb, 1);
 auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
-const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
+const bool pack_tiles = LEAF_ARG(BUILD_RT_TILE_BASE) != 0;
 scales[0] = groups | (pack_tiles ? rebuild_tiles : 0);
 cb_reserve_back(mean_cb, groups);
 const uint32_t means = get_write_ptr(mean_cb);
@@ -207,7 +207,9 @@ def _buffers(tt, device, size, leaves):
         keys=keys,
         centers=centers,
         labels=allocate(tt, device, size, 16, tt.uint32),
-        routes=leaf_routes.workspace(tt, device, size, leaves) if size <= MAX_NATIVE_ROWS else None,
+        routes=leaf_routes.workspace(tt, device, size, leaves)
+        if size <= MAX_NATIVE_ROWS
+        else None,
         key_tiles=_tiles(tt, device, keys) if size <= MAX_NATIVE_ROWS else None,
         center_tiles=_tiles(tt, device, centers) if size <= MAX_NATIVE_ROWS else None,
     )
@@ -219,7 +221,9 @@ def arena(tt, device):
     keys = allocate(tt, device, rows, 256, tt.bfloat16)
     centers = allocate(tt, device, leaf_schedule.CENTERS * 32, 256, tt.bfloat16)
     return dict(
-        keys=keys, centers=centers, key_tiles=_tiles(tt, device, keys),
+        keys=keys,
+        centers=centers,
+        key_tiles=_tiles(tt, device, keys),
         center_tiles=_tiles(tt, device, centers),
         labels=allocate(tt, device, rows, 16, tt.uint32),
         routes=allocate(tt, device, leaf_schedule.ROUTES, 16, tt.uint32),
@@ -230,12 +234,18 @@ def arena_slots(buffers, batch):
     key = center = route = 0
     slots = []
     for _, _, rows, leaves in batch:
-        slots.append(dict(buffers, key_row=32*key, center_row=32*center, route_page=route))
+        slots.append(
+            dict(buffers, key_row=32 * key, center_row=32 * center, route_page=route)
+        )
         r, g = leaf_schedule.groups(rows), leaf_schedule.groups(leaves)
         key += r
         center += g
-        route += r*g
-    assert key <= leaf_schedule.KEYS and center <= leaf_schedule.CENTERS and route <= leaf_schedule.ROUTES
+        route += r * g
+    assert (
+        key <= leaf_schedule.KEYS
+        and center <= leaf_schedule.CENTERS
+        and route <= leaf_schedule.ROUTES
+    )
     return slots
 
 
@@ -297,7 +307,9 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
         routes = bucket.routes if bucket.routed_labels is bucket.labels else None
         if routes is None:
             if defer_sync:
-                raise ValueError("deferred update requires assignment and its live routing buffer")
+                raise ValueError(
+                    "deferred update requires assignment and its live routing buffer"
+                )
             routes = leaf_routes.from_labels(tt, device, bucket)
         sources.append(routes)
         padded = bucket.padded_leaves
@@ -313,7 +325,9 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             shards=shards,
             cfirst=0,
             groups=padded // 32,
-            key_row=bucket.key_row, center_row=bucket.center_row, route_page=bucket.route_page,
+            key_row=bucket.key_row,
+            center_row=bucket.center_row,
+            route_page=bucket.route_page,
         )
         work.extend(dict(job, cfirst=first) for first in range(0, padded, 32))
     first = buckets[0]
@@ -353,10 +367,8 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
             # Counts, two uint16 row lists, and one
             # 64-byte membership page per block of 32 keys.
-            scratch=128 + max(
-                64 * ((j["rows"] + 15) // 16 + (j["rows"] + 31) // 32)
-                for j in wave
-            ),
+            scratch=128
+            + max(64 * ((j["rows"] + 15) // 16 + (j["rows"] + 31) // 32) for j in wave),
         )
 
         programs.append((list(witnesses.values()), program))
@@ -366,17 +378,17 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
 COPY_ROWS = r"""
 constexpr uint32_t row_bytes = 512, depth = 16;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t offset = get_arg_val<uint32_t>(BUILD_RT_OFFSET);
-const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
-const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_DEST), row_bytes);
-const auto ids = TensorAccessor(label_rows_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
+const uint32_t offset = LEAF_ARG(BUILD_RT_OFFSET);
+const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+const auto dst = TensorAccessor(output_args, LEAF_ARG(BUILD_RT_DEST), row_bytes);
+const auto ids = TensorAccessor(label_rows_args, LEAF_ARG(BUILD_RT_LABEL_BASE), 64);
 const uint32_t init = base + depth * row_bytes;
 auto old = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init);
 for (uint32_t w = 0; w < 16; ++w) old[w] = 0;
 // Every assigned centroid must be dirty on the first Lloyd update.
 old[0] = 0xffffffffu;
-const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
-for (uint32_t row = get_arg_val<uint32_t>(BUILD_RT_FIRST); row < last; row += depth) {
+const uint32_t last = LEAF_ARG(BUILD_RT_LAST);
+for (uint32_t row = LEAF_ARG(BUILD_RT_FIRST); row < last; row += depth) {
     const uint32_t count = last-row < depth ? last-row : depth;
     for (uint32_t i = 0; i < count; ++i)
         noc_async_read(get_noc_addr(offset+row+i, keys), base+i*row_bytes, row_bytes);
@@ -471,7 +483,14 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
             bucket.center_tiles = _tiles(tt, device, bucket.centers)
         # Tensor capacity can exceed the live range in a reused slot.
         operands.append((bucket.keys, bucket.key_tiles, bucket.size, bucket.key_row))
-        operands.append((bucket.centers, bucket.center_tiles, bucket.padded_leaves, bucket.center_row))
+        operands.append(
+            (
+                bucket.centers,
+                bucket.center_tiles,
+                bucket.padded_leaves,
+                bucket.center_row,
+            )
+        )
         bucket.tiled = True
     # Two operands per bucket may exceed the grid on smaller test devices.
     grid = device.compute_with_storage_grid_size()
@@ -527,7 +546,9 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
         if bucket.labels is None:
             bucket.labels = allocate(tt, device, bucket.size, 16, tt.uint32)
         if refining and bucket.routes is None:
-            bucket.routes = leaf_routes.workspace(tt, device, bucket.size, bucket.leaves)
+            bucket.routes = leaf_routes.workspace(
+                tt, device, bucket.size, bucket.leaves
+            )
         bucket.routed_labels = bucket.labels if refining else None
         groups.append(
             leaf_scoring.ScoreGroup(
@@ -538,7 +559,9 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
                 bucket.leaves,
                 bucket.track_changes,
                 bucket.routes if refining else None,
-                bucket.key_row, bucket.center_row, bucket.route_page,
+                bucket.key_row,
+                bucket.center_row,
+                bucket.route_page,
             )
         )
     grid = device.compute_with_storage_grid_size()
@@ -550,8 +573,8 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
 
 GATHER_BUCKETS = (
     r"""
-const auto source = TensorAccessor(keys_args, get_arg_val<uint32_t>(BUILD_RT_KEY_BASE), 512);
-const auto dest = TensorAccessor(centroids_args, get_arg_val<uint32_t>(BUILD_RT_CENT_BASE), 512);
+const auto source = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 512);
+const auto dest = TensorAccessor(centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 512);
 """
     + kmeans.GATHER_ROWS
 )
@@ -566,11 +589,10 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
             id_offset=buckets[i].leaf,
             key_base=buckets[i].keys.buffer_address(),
             cent_base=buckets[i].centers.buffer_address(),
-            key_row=buckets[i].key_row, center_row=buckets[i].center_row,
+            key_row=buckets[i].key_row,
+            center_row=buckets[i].center_row,
         )
-        for i, first, last in row_ranges(
-            device, [b.padded_leaves for b in buckets]
-        )
+        for i, first, last in row_ranges(device, [b.padded_leaves for b in buckets])
     ]
     launch(
         tt,
