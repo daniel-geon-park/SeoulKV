@@ -17,22 +17,30 @@ class StreamCB(IntEnum):
     WRITER_MEANS = 9
     READER_OUTPUT = 10
     WRITER_OUTPUT = 11
+    READER_ROWS = 12
+    READER_TILES = 13
+    WRITER_ROWS = 14
+    WRITER_TILES = 15
 
 
 def buffers(tt, paired):
     # A RISC submits all eight quartets before waiting for results.
     # Provision all output pages to avoid a circular wait.
     cb = StreamCB
-    for keys, tags, sums, means, out in (
-        (cb.READER_KEYS, cb.READER_TAGS, cb.READER_SUMS, cb.READER_MEANS, cb.READER_OUTPUT),
-        (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_SUMS, cb.WRITER_MEANS, cb.WRITER_OUTPUT),
+    for keys, tags, sums, means, out, rows, tiles in (
+        (cb.READER_KEYS, cb.READER_TAGS, cb.READER_SUMS, cb.READER_MEANS, cb.READER_OUTPUT,
+         cb.READER_ROWS, cb.READER_TILES),
+        (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_SUMS, cb.WRITER_MEANS, cb.WRITER_OUTPUT,
+         cb.WRITER_ROWS, cb.WRITER_TILES),
     ):
         yield keys, tt.bfloat16, 2048, 4
         yield tags, tt.uint32, 4096, 4
         yield sums, tt.float32, 4096, 16
         # Preserve all FP32 mean bits across UNPACK.
         yield means, tt.uint32, 4096, 8
-        yield out, tt.float32, 4096, 8
+        yield out, tt.bfloat16, 2048, 8
+        yield rows, tt.bfloat16, 2048, 8
+        yield tiles, tt.bfloat16, 2048, 8
         if not paired:
             break
 
@@ -40,6 +48,7 @@ def buffers(tt, paired):
 HEADER = (
     cpp_defines(StreamCB)
     + r"""
+constexpr uint32_t rebuild_tiles = 1u << 16;
 constexpr uint32_t valid_row = 8, shard_end = 4, quartet_end = 1u << 31;
 """
 )
@@ -55,6 +64,8 @@ constexpr uint32_t tag_cb = writer ? SKV4_CB_WRITER_TAGS : SKV4_CB_READER_TAGS;
 constexpr uint32_t sum_cb = writer ? SKV4_CB_WRITER_SUMS : SKV4_CB_READER_SUMS;
 constexpr uint32_t mean_cb = writer ? SKV4_CB_WRITER_MEANS : SKV4_CB_READER_MEANS;
 constexpr uint32_t out_cb = writer ? SKV4_CB_WRITER_OUTPUT : SKV4_CB_READER_OUTPUT;
+constexpr uint32_t rows_cb = writer ? SKV4_CB_WRITER_ROWS : SKV4_CB_READER_ROWS;
+constexpr uint32_t tiles_cb = writer ? SKV4_CB_WRITER_TILES : SKV4_CB_READER_TILES;
 auto dyadic = [](uint32_t n) { return n && n <= 128 && !(n & (n-1)); };
 """
 )
@@ -70,6 +81,8 @@ COMPUTE = r"""
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tilize.h"
 #include "api/compute/reg_api.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
@@ -128,12 +141,11 @@ inline void normalize_rows(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
         #pragma GCC unroll 8
         for (uint32_t j = 0; j < 8; ++j) {
             sfpi::vFloat x = sfpi::dst_reg[8*f+j];
-            // Match to_bf16 for finite normalized coordinates. Carry the
-            // rounded BF16 bits in a normal FP32 word's low half through PACK.
+            // Round once using the same nearest-even rule as to_bf16.
+            // Give PACK an exactly BF16-representable FP32 input.
             sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x * scale);
             u = u + 0x7fffu + (sfpi::shft(u, -16) & 1u);
-            sfpi::dst_reg[8*f+j].mode<sfpi::DataLayout::U32>() =
-                0x3f800000u | sfpi::shft(u, -16);
+            sfpi::dst_reg[8*f+j].mode<sfpi::DataLayout::U32>() = u & 0xffff0000u;
         }
     }
 }
@@ -173,9 +185,10 @@ inline void consume() {
 }
 
 template<uint32_t input, uint32_t tags, uint32_t output>
-inline void rescale() {
+inline bool rescale() {
     cb_wait_front(tags, 1);
-    const uint32_t groups = read_tile_value(tags, 0, 0);
+    const uint32_t command = read_tile_value(tags, 0, 0);
+    const uint32_t groups = command & 0xffffu;
     for (uint32_t i = 0; i < groups; ++i) {
         // read_tile_value uses mailboxes shared by all three TRISCs.
         [[maybe_unused]] const uint32_t a = read_tile_value(tags, 0, 4*i+1);
@@ -196,6 +209,19 @@ inline void rescale() {
         cb_push_back(output, 1);
     }
     cb_pop_front(tags, 1);
+    return command & rebuild_tiles;
+}
+
+template <uint32_t rows, uint32_t tiles>
+inline void tile_centers() {
+    constexpr uint32_t width = 8;
+    tilize_init_short_with_dt(SKV4_CB_READER_MEANS, rows, width, tiles);
+    cb_wait_front(rows, width);
+    cb_reserve_back(tiles, width);
+    tilize_block(rows, width, tiles);
+    cb_pop_front(rows, width);
+    cb_push_back(tiles, width);
+    tilize_uninit(rows, tiles);
 }
 
 void kernel_main() {
@@ -206,9 +232,14 @@ void kernel_main() {
     consume<SKV4_CB_WRITER_KEYS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_SUMS>();
 #endif
     copy_tile_to_dst_init_short_with_dt(SKV4_CB_READER_KEYS, SKV4_CB_READER_MEANS);
-    rescale<SKV4_CB_READER_MEANS, SKV4_CB_READER_TAGS, SKV4_CB_READER_OUTPUT>();
+    pack_reconfig_data_format(SKV4_CB_READER_OUTPUT);
+    const bool reader_tiles = rescale<SKV4_CB_READER_MEANS, SKV4_CB_READER_TAGS, SKV4_CB_READER_OUTPUT>();
 #if LEAF_PAIRED
-    rescale<SKV4_CB_WRITER_MEANS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_OUTPUT>();
+    const bool writer_tiles = rescale<SKV4_CB_WRITER_MEANS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_OUTPUT>();
+#endif
+    if (reader_tiles) tile_centers<SKV4_CB_READER_ROWS, SKV4_CB_READER_TILES>();
+#if LEAF_PAIRED
+    if (writer_tiles) tile_centers<SKV4_CB_WRITER_ROWS, SKV4_CB_WRITER_TILES>();
 #endif
 }
 """

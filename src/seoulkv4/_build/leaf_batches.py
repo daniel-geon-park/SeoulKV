@@ -35,12 +35,11 @@ if (!n) { empty_stream(); return; }
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
 const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
-auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr + 8*2048);
+auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr);
 const uint32_t row_addr = reinterpret_cast<uint32_t>(counts + width);
-auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(row_addr);
-auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr + 512);
+auto owners = reinterpret_cast<tt_l1_ptr uint16_t*>(row_addr);
 auto links = owners + n;
-const uint32_t route_addr = row_addr + 512 + ((4*n+63)/64)*64;
+const uint32_t route_addr = row_addr + ((4*n+63)/64)*64;
 const auto packets = reinterpret_cast<const volatile tt_l1_ptr LeafRoute*>(route_addr);
 const uint32_t blocks = (n+31)/32;
 const uint32_t stride = get_arg_val<uint32_t>(BUILD_RT_GROUPS);
@@ -112,19 +111,12 @@ if (!groups) { send(0); return; }
 cb_wait_front(sum_cb, 2*groups);
 cb_reserve_back(tag_cb, 1);
 auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
-scales[0] = groups;
+const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
+scales[0] = groups | (pack_tiles ? rebuild_tiles : 0);
 for (uint32_t i = 1; i <= 4*groups; ++i) scales[i] = 0;
 cb_reserve_back(mean_cb, groups);
 auto means = reinterpret_cast<tt_l1_ptr float*>(get_write_ptr(mean_cb));
 auto sums = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(sum_cb));
-const bool pack_tiles = get_arg_val<uint32_t>(BUILD_RT_TILE_BASE) != 0;
-if (pack_tiles) {
-    for (uint32_t t = 0; t < 8; ++t)
-        noc_async_read(get_noc_addr(first / 32 * 8 + t, tiled), tile_addr + t*2048, 2048);
-    noc_async_read_barrier();
-}
-auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_addr);
-auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
 for (uint32_t c = 0; c < width; ++c) {
     const uint32_t members = counts[c];
     if (!members) continue;  // Empty and unchanged centroids stay in place.
@@ -151,28 +143,35 @@ for (uint32_t c = 0; c < width; ++c) {
 cb_push_back(mean_cb, groups);
 cb_push_back(tag_cb, 1);
 cb_wait_front(out_cb, groups);
-auto results = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(out_cb));
+// One SFPU face is already one packed 512-byte BF16 row. Rebuild the
+// tile block from live rows and unchanged rows without scalar face edits.
+const uint32_t packed = get_read_ptr(out_cb);
+if (pack_tiles) cb_reserve_back(rows_cb, 8);
 for (uint32_t c = 0; c < width; ++c) {
-    if (!counts[c]) continue;
-    const auto res = results + (loc[c/4]*4 + c%4)*dim;
-    for (uint32_t d = 0; d < dim; ++d)
-        row[d] = uint16_t(res[d]);
-    if (pack_tiles) {
-        for (uint32_t face = 0; face < dim / 16; ++face) {
-            const uint32_t pos = (face/2)*512 + (c/16)*256 + (face%2)*128 + (c%16)*8;
-            for (uint32_t w = 0; w < 8; ++w) tile[pos+w] = words[face*8+w];
-        }
+    uint64_t src;
+    if (counts[c]) {
+        const uint32_t addr = packed + (loc[c/4]*4 + c%4)*512;
+        noc_async_write(addr, get_noc_addr(first + c, dst), 512);
+        src = get_noc_addr(addr);
+    } else {
+        src = get_noc_addr(first + c, dst);
     }
-    noc_async_write(row_addr, get_noc_addr(first + c, dst), 512);
-    noc_async_write_barrier();
+    if (pack_tiles) noc_async_read(src, get_write_ptr(rows_cb) + c*512, 512);
 }
 if (pack_tiles) {
+    noc_async_read_barrier();
+    cb_push_back(rows_cb, 8);
+}
+noc_async_write_barrier();
+cb_pop_front(out_cb, groups);
+if (pack_tiles) {
+    cb_wait_front(tiles_cb, 8);
     for (uint32_t t = 0; t < 8; ++t)
-        noc_async_write(tile_addr+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
+        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
     noc_async_write_barrier();
+    cb_pop_front(tiles_cb, 8);
 }
 cb_pop_front(sum_cb, 2*groups);
-cb_pop_front(out_cb, groups);
 """
 )
 
@@ -313,9 +312,9 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             preamble=leaf_routes.HEADER,
             compute=leaf_reduce.compute(bool(writers)),
             compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
-            # Tiles, counts, a BF16 row, two uint16 row lists, and one
+            # Counts, two uint16 row lists, and one
             # 64-byte membership page per block of 32 keys.
-            scratch=8 * 2048 + 128 + 512 + max(
+            scratch=128 + max(
                 64 * ((j["rows"] + 15) // 16 + (j["rows"] + 31) // 32)
                 for j in wave
             ),
