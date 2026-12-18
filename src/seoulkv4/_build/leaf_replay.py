@@ -148,7 +148,7 @@ def run(tt, device, programs, local, tables, *, capture):
                 tt.release_trace(device, trace)
 
 
-def fit_layer(tt, device, parts, initial, nc, r0):
+def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
     """Advance the same fixed set of programs across every batch and head."""
     from .leaf_work import local_packets, generate
 
@@ -170,8 +170,26 @@ def fit_layer(tt, device, parts, initial, nc, r0):
             memberships=out["memberships"],
             **buffers,
         )
-        tables.append(generate(tt, device, part.plan.placement, operands))
+        tables.append(
+            generate(
+                tt,
+                device,
+                part.plan.placement,
+                operands,
+                **({"queue": queue} if queue else {}),
+            )
+        )
     programs = body(tt, device, local, operands, r0, 10)
+    if queue is not None:
+        cursor = local_packets(tt, device, words=16)
+        first = advance(tt, device, local, tables, cursor, True)
+        rest = advance(tt, device, local, tables, cursor, False)
+        for batch in range(len(tables) * s.BATCHES):
+            queue.submit(first if batch == 0 else rest)
+            for program in programs:
+                queue.submit(program)
+        queue.fence()
+        return heads
     # Eager wins on wall time with one build per workspace. Capturing this
     # same body trades a small upload delay for fewer host submissions.
     capture = os.environ.get("SKV4_LEAF_TRACE") == "1" and can_trace(tt, device)

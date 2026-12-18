@@ -243,7 +243,18 @@ def histogram_program(tt, device, memberships, inverse, nc):
 
 
 def build(
-    tt, device, memberships, inverse, prefix, *, nc, r0, context, head, histogram=None
+    tt,
+    device,
+    memberships,
+    inverse,
+    prefix,
+    *,
+    nc,
+    r0,
+    context,
+    head,
+    histogram=None,
+    queue=None,
 ):
     if histogram is None:
         histogram, program = histogram_program(tt, device, memberships, inverse, nc)
@@ -265,6 +276,7 @@ def build(
         PREFIX_WORKERS,
         dict(partials=partials, cursors=cursors, totals=totals),
         pages=dict(partials=nc * 4, cursors=nc * 4, totals=nc * 4),
+        queue=queue,
         scalars=dict(nc=nc, workers=nw),
         jobs=jobs(device, slabs, workers=grid.x * grid.y),
         scratch=(nw + 1) * 512,
@@ -293,11 +305,12 @@ def build(
             bounds=64,
             status=64,
         ),
+        queue=queue,
         scalars=dict(nc=nc, workers=nw, n=n),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
-    stat = read_control(tt, status, 16)
+    stat = queue.control(status, 16) if queue else read_control(tt, status, 16)
     if stat[0]:
         raise ValueError("invalid spill-2 membership or count total")
     _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]
@@ -308,6 +321,7 @@ def build(
         SCATTER,
         dict(remapped=remapped, cursors=cursors, offsets=offsets, entries=entries),
         pages=dict(remapped=64, cursors=nc * 4, offsets=(nc + 16) * 4, entries=64),
+        queue=queue,
         scalars=dict(nc=nc, r0=r0),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         scratch=786432,
@@ -319,6 +333,7 @@ def build(
         ZERO,
         dict(pages=pages),
         pages=dict(pages=page_bytes),
+        queue=queue,
         scalars=dict(page_bytes=page_bytes),
         jobs=jobs(device, npages),
     )
@@ -333,7 +348,14 @@ def build(
             prefix=prefix,
             pages=pages,
         ),
-        pages=dict(descriptors=64, offsets=(nc + 16) * 4, entries=64, prefix=64, pages=page_bytes),
+        pages=dict(
+            descriptors=64,
+            offsets=(nc + 16) * 4,
+            entries=64,
+            prefix=64,
+            pages=page_bytes,
+        ),
+        queue=queue,
         scalars=dict(page_bytes=page_bytes, context=context, head=head),
         jobs=jobs(device, nc),
     )

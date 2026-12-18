@@ -10,13 +10,15 @@ from .dm import allocate
 from seoulkv4._spec import CellSpec, IndexSpec
 
 
-def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
+def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     context = int(k.shape[-2])
     n = context - sink - local
     logger = logging.getLogger(__name__)
     start = perf_counter()
     logger.info("device key encoding: T=%s", context)
-    encoded = encoding.prepare(tt, device, k, v, r0=sink, r1=context - local)
+    encoded = encoding.prepare(
+        tt, device, k, v, r0=sink, r1=context - local, queue=queue
+    )
     times = dict(encoding=perf_counter() - start)
     coarse = []
     fine = []
@@ -24,16 +26,22 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
     bounds = []
     specs = []
     stats = []
-    clear_build_accumulators(tt, device, encoded["normalized"])
+    clear_build_accumulators(tt, device, encoded["normalized"], queue=queue)
     # All heads use the same seeded token positions, each in its own K tensor.
     coarse_count = min(128, nc, n)
-    coarse_ids = make_ids(tt, device, keys=n, leaves=coarse_count, seed=seed)
+    coarse_ids = make_ids(
+        tt, device, keys=n, leaves=coarse_count, seed=seed, queue=queue
+    )
     grid = device.compute_with_storage_grid_size()
     workers = grid.x * grid.y
 
     def prepare_head(head):
         at = perf_counter()
-        x = tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, 256))
+        x = (
+            queue.head_rows(encoded["normalized"], head, n)
+            if queue
+            else tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, 256))
+        )
         part = hierarchical.prepare_cell(
             tt,
             device,
@@ -44,6 +52,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             coarse_clusters=coarse_count,
             coarse_ids=coarse_ids,
             compact=True,
+            queue=queue,
         )
         times[f"head{head}_clustering"] = perf_counter() - at
         return part
@@ -61,13 +70,19 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         else:
             at = perf_counter()
             ids = [
-                make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=p.plan)
+                make_ids(
+                    tt, device, keys=n, leaves=nc, seed=seed, plan=p.plan, queue=queue
+                )
                 for p in pending
             ]
-            bulk = leaf_replay.fit_layer(tt, device, pending, ids, nc, sink)
+            bulk = leaf_replay.fit_layer(
+                tt, device, pending, ids, nc, sink, queue=queue
+            )
             times["leaf_layer"] = perf_counter() - at
             del ids, part, pending
 
+    if queue is not None and bulk is None:
+        raise ValueError("reusable layer requires a bounded Leaf schedule")
     leaf_pool = {}
     if bulk is None:
         part = pending.pop(0)
@@ -116,6 +131,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             seed_cores=seed_cores,
             inverse=inverse,
             group_companion=histogram_program,
+            queue=queue,
         )
         del next_seeds, histogram_program
         logger.info("head %s: spill-2 posting packing", head)
@@ -130,6 +146,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
             context=context,
             head=head,
             histogram=histogram,
+            queue=queue,
         )
         times[f"head{head}_packing"] = perf_counter() - at
         coarse.append(co)

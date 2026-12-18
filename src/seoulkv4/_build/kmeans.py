@@ -109,7 +109,7 @@ def jobs(device, n, *, workers=None, extra=None):
     ]
 
 
-def gather(tt, device, x, indices, nc, *, offset=0):
+def gather(tt, device, x, indices, nc, *, offset=0, queue=None):
     padded = (nc + 31) // 32 * 32
     centroids = allocate(tt, device, padded, 256, tt.bfloat16)
     launch(
@@ -117,6 +117,7 @@ def gather(tt, device, x, indices, nc, *, offset=0):
         device,
         GATHER,
         dict(keys=x, indices=indices, centroids=centroids),
+        queue=queue,
         pages=dict(keys=512, indices=64, centroids=512),
         scalars={},
         jobs=jobs(device, padded, extra=lambda _: dict(live=nc, id_offset=offset)),
@@ -231,18 +232,23 @@ def spherical(
     id_offset=0,
     epsilon=1e-9,
     partition_only=False,
+    queue=None,
 ):
     if initial_ids is None:
         initial_ids = make_ids(tt, device, keys=int(x.shape[-2]), leaves=nc, seed=seed)
-    c = gather(tt, device, x, initial_ids, nc, offset=id_offset)
+    c = gather(tt, device, x, initial_ids, nc, offset=id_offset, queue=queue)
     n = int(x.shape[-2])
-    key_tiles = tt.to_layout(x, tt.TILE_LAYOUT, pad_value=0)
+    key_tiles = (
+        queue.tiles(x) if queue else tt.to_layout(x, tt.TILE_LAYOUT, pad_value=0)
+    )
     labels = allocate(tt, device, n, 16, tt.uint32)
     grid = device.compute_with_storage_grid_size()
     blocks = (n + 31) // 32
     work = jobs(device, blocks, workers=grid.x * grid.y)
     ranges = [(0, job["first"], job["last"]) for job in work]
-    center_tiles = tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
+    center_tiles = (
+        queue.tiles(c) if queue else tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
+    )
     group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
     if iterations == 0:
         leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only)
@@ -283,5 +289,6 @@ def spherical(
         [assignment, *updates, retile],
         iterations,
         last_program=final_assignment,
+        queue=queue,
     )
     return c, labels

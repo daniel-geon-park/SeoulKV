@@ -1,6 +1,6 @@
 """Initialize the first Lloyd matmul after arbitrary prior device work."""
 
-from .dm import BuildCB
+from .dm import BuildCB, submit
 
 CLEAR = r"""
 #include "api/compute/compute_kernel_api.h"
@@ -38,7 +38,7 @@ void kernel_main() {
 """
 
 
-def clear_build_accumulators(tt, device, witness):
+def clear_build_accumulators(tt, device, witness, *, queue=None):
     """Clear every worker once; different Lloyd shapes use different grids."""
     grid = device.compute_with_storage_grid_size()
     cores = tt.CoreRangeSet(
@@ -63,5 +63,4 @@ def clear_build_accumulators(tt, device, witness):
         ],
     )
     program = tt.ProgramDescriptor(kernels=[kernel], cbs=[format_cb], semaphores=[])
-    tt.generic_op([witness, witness], program)
-    tt.synchronize_device(device)
+    submit(tt, device, ([witness, witness], program), queue=queue)

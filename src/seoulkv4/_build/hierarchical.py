@@ -33,6 +33,7 @@ def prepare_cell(
     coarse_ids=None,
     coarse_labels=None,
     compact=False,
+    queue=None,
 ):
     n = int(x.shape[-2])
     k0 = min(max(2, coarse_clusters), nc, n)
@@ -46,10 +47,20 @@ def prepare_cell(
             seed=seed,
             initial_ids=coarse_ids,
             partition_only=True,
+            queue=queue,
         )
-    bucketed, tokens, counts = partition(tt, device, x, coarse_labels, k0=k0, r0=r0)
+    bucketed, tokens, counts = partition(
+        tt, device, x, coarse_labels, k0=k0, r0=r0, queue=queue
+    )
     plan = plan_buckets(
-        tt, device, counts, buckets=k0, keys=n, centroids=nc, compact=compact
+        tt,
+        device,
+        counts,
+        buckets=k0,
+        keys=n,
+        centroids=nc,
+        compact=compact,
+        queue=queue,
     )
     return Partition(bucketed, tokens, plan, n * k0 * (coarse_iters + 1))
 

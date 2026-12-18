@@ -139,7 +139,9 @@ class BucketPlan:
     max_rows: int = 0
 
 
-def plan_buckets(tt, device, counts, *, buckets, keys, centroids, compact=False):
+def plan_buckets(
+    tt, device, counts, *, buckets, keys, centroids, compact=False, queue=None
+):
     if not 0 < buckets <= 128:
         raise ValueError("device planner supports 1..128 buckets")
     words = 16 + ((2 * buckets + 15) // 16) * 16
@@ -164,13 +166,18 @@ def plan_buckets(tt, device, counts, *, buckets, keys, centroids, compact=False)
         device,
         PLAN,
         tensors,
+        queue=queue,
         pages=pages,
         scalars=dict(count_bytes=int(counts.shape[1]) * 4, schedule_bytes=words * 4),
         jobs=[dict(buckets=buckets, keys=keys, centroids=centroids)],
         preamble=TOPK + leaf_schedule.HEADER,
     )
     if "status" in tensors:
-        status = read_control(tt, tensors["status"], 32)
+        status = (
+            queue.control(tensors["status"], 32)
+            if queue
+            else read_control(tt, tensors["status"], 32)
+        )
         if status[0] or tuple(status[4:7]) != (buckets, keys, centroids):
             raise ValueError("insufficient leaves or invalid spill-2 bucket totals")
         if status[3]:

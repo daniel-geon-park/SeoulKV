@@ -1,6 +1,6 @@
 """Device seed schedules for coarse and bucket-local spherical Lloyd."""
 
-from .dm import allocate, dataflow_program
+from .dm import allocate, dataflow_program, submit
 from .planner import TOPK
 
 # State lives in the circular buffer. Keep the RNG and STL selection arrays
@@ -258,10 +258,9 @@ def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
     return ids, program
 
 
-def make_ids(tt, device, *, keys, leaves, seed, plan=None):
+def make_ids(tt, device, *, keys, leaves, seed, plan=None, queue=None):
     ids, program = seed_program(
         tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan
     )
-    tt.generic_op(*program)
-    tt.synchronize_device(device)
+    submit(tt, device, program, queue=queue)
     return ids

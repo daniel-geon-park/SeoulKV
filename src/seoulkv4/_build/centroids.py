@@ -39,6 +39,7 @@ def build(
     seed_cores=0,
     inverse=None,
     group_companion=None,
+    queue=None,
 ):
     nc = int(source.shape[-2])
     if nc % 32 or not 32 <= nc <= 65536:
@@ -52,6 +53,7 @@ def build(
         device,
         ROW_QUANT,
         dict(source=source, rows=rows, ranges=ranges),
+        queue=queue,
         pages=dict(source=512, rows=256, ranges=256),
         scalars={},
         jobs=row_jobs,
@@ -74,8 +76,9 @@ def build(
         inverse=inverse,
         permutation=permutation,
         status=status,
+        queue=queue,
     )
-    if read_control(tt, status, 16)[0]:
+    if (queue.control(status, 16) if queue else read_control(tt, status, 16))[0]:
         raise ValueError("nonfinite centroids")
     upper_groups = (nc + 63) // 64 * 2
     coarse = dict(
@@ -102,6 +105,7 @@ def build(
         device,
         GROUP,
         tensors,
+        queue=queue,
         pages=dict(
             rows=256,
             ranges=256,

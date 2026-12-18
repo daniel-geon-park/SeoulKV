@@ -129,7 +129,7 @@ void kernel_main() {
 )
 
 
-def stable_order(tt, device, *, nc, ranges, inverse, permutation, status):
+def stable_order(tt, device, *, nc, ranges, inverse, permutation, status, queue=None):
     """Sort by low then high byte, keeping each worker's input order stable."""
     grid = device.compute_with_storage_grid_size()
     workers = grid.x * grid.y
@@ -178,6 +178,11 @@ def stable_order(tt, device, *, nc, ranges, inverse, permutation, status):
                 compute_uses_jobs=True,
             )
         )
+    if queue is not None:
+        for args in programs:
+            queue.submit(args)
+        queue.fence()
+        return
     try:
         for args in programs:
             tt.generic_op(*args)

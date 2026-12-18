@@ -91,7 +91,7 @@ const auto source_centroids = TensorAccessor(local_centroids_args, LEAF_ARG(BUIL
 )
 
 
-def partition(tt, device, x, labels, *, k0, r0):
+def partition(tt, device, x, labels, *, k0, r0, queue=None):
     width = (k0 + 15) // 16 * 16
     work = jobs(device, int(x.shape[-2]))
     workers = len(work)
@@ -103,6 +103,7 @@ def partition(tt, device, x, labels, *, k0, r0):
         device,
         HISTOGRAM,
         dict(labels=labels, partials=partials),
+        queue=queue,
         pages=dict(labels=64, partials=width * 4),
         scalars=dict(width=width),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
@@ -112,6 +113,7 @@ def partition(tt, device, x, labels, *, k0, r0):
         device,
         PREFIX,
         dict(partials=partials, cursors=cursors, counts=counts),
+        queue=queue,
         pages=dict(partials=width * 4, cursors=width * 4, counts=width * 4),
         scalars=dict(width=width, workers=workers),
         jobs=[dict(first=0, last=1)],
@@ -125,6 +127,7 @@ def partition(tt, device, x, labels, *, k0, r0):
         device,
         SCATTER,
         dict(keys=x, labels=labels, cursors=cursors, output=output, tokens=tokens),
+        queue=queue,
         pages=dict(keys=512, labels=64, cursors=width * 4, output=512, tokens=64),
         scalars=dict(width=width, r0=r0),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
@@ -180,7 +183,8 @@ def emit_buckets(
                 clast=b.leaves * last // b.size,
                 label_base=b.labels.buffer_address(),
                 cent_base=b.centers.buffer_address(),
-                key_row=b.key_row, center_row=b.center_row,
+                key_row=b.key_row,
+                center_row=b.center_row,
             )
         )
     launch(

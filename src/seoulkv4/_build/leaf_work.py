@@ -177,6 +177,7 @@ for (uint32_t w=0; w<worker_count; ++w)
 noc_async_write_barrier();
 """
 
+
 def local_packets(tt, device, words=PACKET):
     grid = device.compute_with_storage_grid_size()
     _, cores = dm.worker_layout(tt, grid.x, grid.y, 0, s.WORKERS)
@@ -189,13 +190,14 @@ def local_packets(tt, device, words=PACKET):
     )
 
 
-def generate(tt, device, placement, operands):
+def generate(tt, device, placement, operands, *, queue=None):
     work = dm.allocate(tt, device, s.BATCHES * s.WORKERS, PACKET, tt.uint32)
     dm.launch(
         tt,
         device,
         GENERATE,
         dict(placement=placement, work=work, **operands),
+        queue=queue,
         pages=dict(placement=s.SLOTS * 32, work=4 * PACKET, **PAGES),
         scalars={},
         jobs=[dict(stage=int(op), batch=b) for b in range(s.BATCHES) for op in Op],

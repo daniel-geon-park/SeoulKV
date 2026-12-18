@@ -98,7 +98,7 @@ noc_async_write_barrier();
 """
 
 
-def prepare(tt, device, k, v, *, r0, r1):
+def prepare(tt, device, k, v, *, r0, r1, queue=None):
     """Device-only encoding. Original K/V remain caller-owned."""
     context = int(k.shape[-2])
     k = row_storage(tt, device, k)
@@ -106,7 +106,17 @@ def prepare(tt, device, k, v, *, r0, r1):
     grid = device.compute_with_storage_grid_size()
     shards = min(context, grid.x * grid.y // 4)
     packets = 4 * shards
-    partials, splits = _coordinate_max(tt, k, context)
+    if queue is None:
+        partials, splits = _coordinate_max(tt, k, context)
+    else:
+        splits = 4 if context >= 128 and context % 128 == 0 else 1
+        partials = allocate(tt, device, 4 * splits, 256, tt.bfloat16)
+
+        def refresh():
+            maxima, _ = _coordinate_max(tt, k, context)
+            tt.copy(maxima, partials)
+
+        queue.add(refresh)
     status = allocate(tt, device, packets, 16, tt.uint32)
 
     work = [
@@ -127,6 +137,7 @@ def prepare(tt, device, k, v, *, r0, r1):
         device,
         SCALE,
         dict(partials=partials, scales=scales, query_scales=query_scales),
+        queue=queue,
         pages=dict(partials=512, scales=1024, query_scales=32768),
         scalars=dict(shards=splits),
         jobs=[dict(head=h) for h in range(4)],
@@ -152,6 +163,7 @@ def prepare(tt, device, k, v, *, r0, r1):
         device,
         ENCODE,
         tensors,
+        queue=queue,
         pages=dict(
             keys=512,
             values=512,
@@ -177,11 +189,12 @@ def prepare(tt, device, k, v, *, r0, r1):
         device,
         REDUCE_ERRORS,
         dict(flags=status, result=result),
+        queue=queue,
         pages=dict(flags=64, result=64),
         scalars=dict(packets=packets),
         jobs=[dict(first=0, last=1)],
     )
-    if read_control(tt, result, 16)[0]:
+    if (queue.control(result, 16) if queue else read_control(tt, result, 16))[0]:
         raise ValueError("K/V must be finite")
     return dict(
         scales=scales,

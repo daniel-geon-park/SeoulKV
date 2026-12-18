@@ -258,7 +258,28 @@ def dataflow_program(
     return io, program
 
 
-def launch(tt, device, body, tensors, *, defer_sync=False, companion=None, **options):
+def submit(tt, device, program, *, queue=None, defer_sync=False):
+    if queue is not None:
+        queue.submit(program)
+        if not defer_sync:
+            queue.fence()
+        return
+    tt.generic_op(*program)
+    if not defer_sync:
+        tt.synchronize_device(device)
+
+
+def launch(
+    tt,
+    device,
+    body,
+    tensors,
+    *,
+    defer_sync=False,
+    companion=None,
+    queue=None,
+    **options,
+):
     io, program = dataflow_program(tt, device, body, tensors, **options)
     if companion is not None:
         # The caller assigns disjoint workers or separate RISCs. Both kernels use
@@ -270,15 +291,23 @@ def launch(tt, device, body, tensors, *, defer_sync=False, companion=None, **opt
             cbs=[*program.cbs, *other.cbs],
             semaphores=[],
         )
-    tt.generic_op(io, program)
-    # A deferred caller owns every operand until its enclosing queue fence.
-    if not defer_sync:
-        tt.synchronize_device(device)
+    submit(tt, device, (io, program), queue=queue, defer_sync=defer_sync)
     return program
 
 
-def repeat_rounds(tt, device, programs, count, *, last_program=None, defer_sync=False):
+def repeat_rounds(
+    tt, device, programs, count, *, last_program=None, defer_sync=False, queue=None
+):
     if count <= 0 and last_program is None:
+        return
+    if queue is not None:
+        for _ in range(count):
+            for program in programs:
+                queue.submit(program)
+        if last_program is not None:
+            queue.submit(last_program)
+        if not defer_sync:
+            queue.fence()
         return
     # One in-order command queue enforces Lloyd's score -> update dependency.
     # The caller retains the workspace and any bucket buffers referenced by address.
