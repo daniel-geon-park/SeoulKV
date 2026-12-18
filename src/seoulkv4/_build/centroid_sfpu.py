@@ -183,12 +183,11 @@ const uint32_t upper_groups = get_compile_time_arg_val(BUILD_CT_UPPER_GROUPS);
 constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 constexpr uint32_t order_off = 0, range_off = 128, up_off = 192;
-constexpr uint32_t lo_off = up_off + 2048, rn_off = lo_off + 2048;
+constexpr uint32_t rn_off = up_off + 2048;
 constexpr uint32_t scale_off = rn_off + 64, table_off = scale_off + 64;
 auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + order_off);
 auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + range_off);
 auto up = reinterpret_cast<tt_l1_ptr uint32_t*>(base + up_off);
-auto lo = reinterpret_cast<tt_l1_ptr uint32_t*>(base + lo_off);
 auto rn = reinterpret_cast<tt_l1_ptr uint16_t*>(base + rn_off);
 auto scale = reinterpret_cast<tt_l1_ptr float*>(base + scale_off);
 auto table = reinterpret_cast<tt_l1_ptr float*>(base + table_off);
@@ -218,43 +217,34 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
             return b.u + uint32_t(b.f / step < float(i));
         };
         const uint32_t t12 = boundary(12), t14 = boundary(14);
-        for (uint32_t r = 0; r < 32; r += 4) {
-            cb_reserve_back(in, 1);
-            const uint32_t ptr = get_write_ptr(in);
-            auto params = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr);
-            FloatWord shared;
-            shared.f = a;
-            params[0] = shared.u;
-            params[1] = t12;
-            params[2] = t14;
-            for (uint32_t j = 0; j < 4; ++j)
-                noc_async_read(get_noc_addr(order[r+j], rows), ptr+256+256*j, 256);
-            noc_async_read_barrier();
-            cb_push_back(in, 1);
+        for (uint32_t r = 0; r < 32; r += 16) {
+            for (uint32_t batch = 0; batch < 16; batch += 4) {
+                cb_reserve_back(in, 1);
+                const uint32_t ptr = get_write_ptr(in);
+                auto params = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr);
+                FloatWord shared;
+                shared.f = a;
+                params[0] = shared.u;
+                params[1] = t12;
+                params[2] = t14;
+                for (uint32_t j = 0; j < 4; ++j)
+                    noc_async_read(get_noc_addr(order[r+batch+j], rows), ptr+256+256*j, 256);
+                noc_async_read_barrier();
+                cb_push_back(in, 1);
+            }
             cb_wait_front(out, 1);
             const uint32_t result = get_read_ptr(out);
-            auto words = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(result);
-            auto sums = reinterpret_cast<const volatile tt_l1_ptr float*>(result + 1024);
-            for (uint32_t j = 0; j < 4; ++j) {
-                const float sum = sums[16*j];
+            auto sums = reinterpret_cast<const volatile tt_l1_ptr float*>(result + 2048);
+            for (uint32_t j = 0; j < 16; ++j) {
+                const float sum = sums[64*(j/4) + 16*(j%4)];
                 float norm = sum == 0 ? 0 : sum * invnorm(sum, 1e-30f);
                 rn[r+j] = to_bf16(half_float(half_word(norm)));
-                // Dst vectors for the low and high 128 coordinates
-                // interleave into adjacent words when packed as UInt32.
-                const uint32_t row = r+j;
-                for (uint32_t k = 0; k < 4; ++k) {
-                    for (uint32_t parity = 0; parity < 2; ++parity) {
-                        const uint32_t src = j*16 + 2*k + 8*parity;
-                        const uint32_t l = row*16 + 4*k + 2*parity;
-                        const uint32_t u = 64*(row/16) + 2*(row%16) + 32*parity + 128*k;
-                        lo[l] = words[src];
-                        lo[l+1] = words[src+1];
-                        up[u] = words[64+src];
-                        up[u+1] = words[64+src+1];
-                    }
-                }
-                noc_async_write(base + lo_off + 64*row, get_noc_addr(32*g+row, lower), 64);
+                noc_async_write(result + 64*j, get_noc_addr(32*g+r+j, lower), 64);
             }
+            for (uint32_t k = 0; k < 4; ++k)
+                noc_async_write(result + 1024 + k*256, get_noc_addr(g/2, upper)
+                    + (g%2)*2048 + 512*k + 16*r, 256);
+            noc_async_write_barrier();
             cb_pop_front(out, 1);
         }
         scale[0] = a * 0.25f;
@@ -264,9 +254,9 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
         for (uint32_t d = 0; d < 512; ++d) up[d] = 0;
         for (uint32_t d = 0; d < 32; ++d) rn[d] = 0;
         scale[0] = 0;
+        noc_async_write(base + up_off, get_noc_addr(g/2, upper) + (g%2)*2048, 2048);
     }
     if (g < upper_groups) {
-        noc_async_write(base + up_off, get_noc_addr(g/2, upper) + (g%2)*2048, 2048);
         noc_async_write(base + rn_off, get_noc_addr(g, residual), 64);
         noc_async_write(base + scale_off, get_noc_addr(g, scales), 64);
     }
@@ -294,7 +284,7 @@ GROUP_COMPUTE = INCLUDES + r"""
 // for the intermediate row levels or the group's recovered range.
 [[gnu::noinline, gnu::noclone]] void levels() {
     for (uint32_t i = 0; i < 8; ++i) {
-        store(64+i, vUInt(0u));
+        store(88+i, vUInt(0u));
         #pragma GCC unroll 4
         for (uint32_t col = 0; col < 4; ++col) {
             vUInt packed = word(2+i);
@@ -325,7 +315,7 @@ GROUP_COMPUTE = INCLUDES + r"""
         vFloat last = q + 1.f;
         v_if (shifted >= last * (a * 0.125f)) { q = last; } v_endif;
         vUInt bits = sfpi::as<vUInt>(q + 8388608.f) & 15u;
-        store(64+i/4, word(64+i/4) | sfpi::shft(bits, int32_t(8*(i%4))));
+        store(88+i/4, word(88+i/4) | sfpi::shft(bits, int32_t(8*(i%4))));
     }
 }
 
@@ -340,7 +330,7 @@ GROUP_COMPUTE = INCLUDES + r"""
     }
 }
 
-[[gnu::noinline, gnu::noclone]] void residual_sums() {
+[[gnu::noinline, gnu::noclone]] void residual_sums(uint32_t q) {
     // Each vector covers four adjacent 32-coordinate stripes. Transpose
     // the stripes so each eight-lane subvector owns a separate centroid.
     for (uint32_t i = 0; i < 8; ++i) {
@@ -366,14 +356,14 @@ GROUP_COMPUTE = INCLUDES + r"""
             sum = sfpi::subvec_shflror1(sum);
         }
     }
-    sfpi::dst_reg[72] = sum;
+    sfpi::dst_reg[80+2*q] = sum;
 }
 
 // The four sub-vectors initially belong to coordinate stripes 0..3.
 // Transpose them across the four rows. Now each sub-vector owns a row
 // and lanes k and k+4 supply fields 0..3, 4..7, ... of the same word.
 [[gnu::noinline, gnu::noclone]] void transpose_codes(uint32_t h) {
-    vUInt a = word(64+h), b = word(66+h), c = word(68+h), d = word(70+h);
+    vUInt a = word(88+h), b = word(90+h), c = word(92+h), d = word(94+h);
     sfpi::subvec_transp(a, b, c, d);
     store(0, a);
     store(1, b);
@@ -405,15 +395,71 @@ template <uint32_t shift>
     store(dst, z);
 }
 
-inline void group_rows(uint32_t s, uint32_t t12, uint32_t t14) {
+// A lower row's lane index must change from (parity, stripe) to
+// (stripe, parity). Source lanes are 0,4,1,5,2,6,3,7 in destination order.
+[[gnu::noinline, gnu::noclone]] void lower_order(uint32_t dst) {
+    vUInt x = word(dst), y = x;
+    auto lane = sfpi::vConstTileId & 15;
+    x = sfpi::subvec_shflror1(x);
+    v_if (lane == 4) { y = x; } v_endif;
+    x = sfpi::subvec_shflror1(x);
+    v_if (lane == 8) { y = x; } v_endif;
+    x = sfpi::subvec_shflror1(x);
+    v_if (lane == 12) { y = x; } v_endif;
+    x = sfpi::subvec_shflror1(sfpi::subvec_shflror1(x));
+    v_if (lane == 2) { y = x; } v_endif;
+    x = sfpi::subvec_shflror1(x);
+    v_if (lane == 6) { y = x; } v_endif;
+    x = sfpi::subvec_shflror1(x);
+    v_if (lane == 10) { y = x; } v_endif;
+    store(dst, y);
+}
+
+// A register pair and the two halves of an eight-lane sub-vector can
+// exchange one index bit without going through the data-movement RISCs.
+template <uint32_t distance>
+[[gnu::always_inline]] inline void exchange(vUInt& a, vUInt& b) {
+    vUInt lo = a, hi = b;
+    #pragma GCC unroll 8
+    for (uint32_t r = 0; r < 8-distance; ++r) lo = sfpi::subvec_shflror1(lo);
+    #pragma GCC unroll 8
+    for (uint32_t r = 0; r < distance; ++r) hi = sfpi::subvec_shflror1(hi);
+    v_if ((sfpi::vConstTileId & int32_t(2*distance)) != 0) { a = hi; }
+    v_else { b = lo; } v_endif;
+}
+
+[[gnu::noinline, gnu::noclone]] void upper_order(uint32_t base) {
+    // Register | sub-vector | lane indexing, high bit first.
+    // q is a quartet of rows, r the row within it, k a stripe and p parity.
+    vUInt a = word(base), b = word(base+2), c = word(base+4), d = word(base+6);
+    sfpi::subvec_transp(a, b, c, d);  // q|r|pk -> r|q|pk
+    exchange<1>(a,b);
+    exchange<1>(c,d);
+    exchange<2>(a,c);
+    exchange<2>(b,d);                // k|q|pr
+    sfpi::subvec_transp(a, b, c, d);  // q|k|pr
+    exchange<4>(a,b);
+    exchange<4>(c,d);
+    sfpi::subvec_transp(a, c, b, d);  // k|p,q1|q0,r
+    store(base, a);
+    store(base+2, c);
+    store(base+4, b);
+    store(base+6, d);
+}
+
+// Four Dst tiles: input/scratch, FP16-rounded levels, persistent output,
+// and squared errors. Tile 2 lives across all four input copies.
+inline void group_rows(uint32_t s, uint32_t t12, uint32_t t14, uint32_t q) {
     levels();
     rebin(s, t12, t14);
     squared_errors(s);
-    residual_sums();
+    residual_sums(q);
     for (uint32_t h = 0; h < 2; ++h) {
         transpose_codes(h);
-        plane<0>(64+h);
-        plane<2>(66+h);
+        plane<0>(64+2*q+h);
+        lower_order(64+2*q+h);
+        plane<2>(72+2*q+h);
+        if (q == 3) upper_order(72+h);
     }
 }
 }
@@ -431,14 +477,16 @@ void kernel_main() {
         [[maybe_unused]] const uint32_t a = read_tile_value(in, 0, 0);
         [[maybe_unused]] const uint32_t t12 = read_tile_value(in, 0, 1);
         [[maybe_unused]] const uint32_t t14 = read_tile_value(in, 0, 2);
-        for (uint32_t j = 0; j < 8; ++j) {
-            cb_wait_front(in, 1);
+        for (uint32_t j = 0; j < 2; ++j) {
             tile_regs_acquire();
-            copy_tile(in, 0, 0);
-            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
-                group_rows, 0, VectorMode::None, a, t12, t14));
+            for (uint32_t q = 0; q < 4; ++q) {
+                cb_wait_front(in, 1);
+                copy_tile(in, 0, 0);
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+                    group_rows, 0, VectorMode::None, a, t12, t14, q));
+                cb_pop_front(in, 1);
+            }
             tile_regs_commit();
-            cb_pop_front(in, 1);
             cb_reserve_back(out, 1);
             tile_regs_wait();
             pack_tile(2, out);

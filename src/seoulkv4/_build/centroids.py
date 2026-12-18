@@ -167,6 +167,6 @@ def build(
         compute_cbs=centroid_sfpu.buffers(tt),
         compute_uses_jobs=True,
         companion=group_companion,
-        scratch=192 + 4096 + 3 * 64,
+        scratch=192 + 2048 + 3 * 64,
     )
     return coarse, fine, inverse, permutation
