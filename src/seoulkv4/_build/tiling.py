@@ -22,12 +22,17 @@ static_assert(MEM_ZEROS_SIZE >= row_bytes);
 const auto src = TensorAccessor(rows_args, get_arg_val<uint32_t>(BUILD_RT_SRC), row_bytes);
 const auto dst = TensorAccessor(tiles_args, get_arg_val<uint32_t>(BUILD_RT_DST), tile_bytes);
 const uint32_t n = get_arg_val<uint32_t>(BUILD_RT_ROWS_COUNT);
+#ifdef BUILD_RT_ROW_BASE
+const uint32_t row_base = get_arg_val<uint32_t>(BUILD_RT_ROW_BASE);
+#else
+constexpr uint32_t row_base = 0;
+#endif
 for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_t>(BUILD_RT_LAST); ++b) {
     cb_reserve_back(SKV4_CB_ROWS, width);
     const uint32_t base = get_write_ptr(SKV4_CB_ROWS);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t row = b * 32 + r;
-        const uint64_t addr = row < n ? get_noc_addr(row, src) : get_noc_addr(MEM_ZEROS_BASE);
+        const uint64_t addr = row < n ? get_noc_addr(row_base + row, src) : get_noc_addr(MEM_ZEROS_BASE);
         noc_async_read(addr, base + r * row_bytes, row_bytes);
     }
     noc_async_read_barrier();
@@ -35,7 +40,7 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_
     cb_wait_front(SKV4_CB_TILES, width);
     const uint32_t packed = get_read_ptr(SKV4_CB_TILES);
     for (uint32_t t = 0; t < width; ++t)
-        noc_async_write(packed + t * tile_bytes, get_noc_addr(b * width + t, dst), tile_bytes);
+        noc_async_write(packed + t * tile_bytes, get_noc_addr((row_base / 32 + b) * width + t, dst), tile_bytes);
     noc_async_write_barrier();
     cb_pop_front(SKV4_CB_TILES, width);
 }

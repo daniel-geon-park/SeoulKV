@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from . import kmeans, leaf_reduce, leaf_routes, leaf_scoring
 from .dm import allocate, launch, repeat_rounds
-from . import tiling
+from . import tiling, leaf_schedule
 from .tiling import TILE_OPERANDS
 
 # The bounded update keeps two uint16 arrays of this many rows in L1.
@@ -45,6 +45,9 @@ auto empty_stream = [&]() {
 if (!n) { empty_stream(); return; }
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_CFIRST);
+const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
+const uint32_t center_row = get_arg_val<uint32_t>(BUILD_RT_CENTER_ROW);
+const uint32_t route_page = get_arg_val<uint32_t>(BUILD_RT_ROUTE_PAGE);
 const uint32_t tile_addr = get_write_ptr(BUILD_SCRATCH);
 auto counts = reinterpret_cast<tt_l1_ptr uint32_t*>(tile_addr);
 const uint32_t row_addr = reinterpret_cast<uint32_t>(counts + width);
@@ -58,7 +61,7 @@ uint32_t dirty = 0;
 for (uint32_t b = 0; b < blocks; b += batch_rows) {
     const uint32_t end = b+batch_rows < blocks ? b+batch_rows : blocks;
     for (uint32_t j = b; j < end; ++j)
-        noc_async_read(get_noc_addr(j*stride + first/width, owner_routes), route_addr + j*64, 64);
+        noc_async_read(get_noc_addr(route_page + j*stride + first/width, owner_routes), route_addr + j*64, 64);
     noc_async_read_barrier();
     for (uint32_t j = b; j < end; ++j) dirty |= packets[j].dirty;
 }
@@ -98,7 +101,7 @@ for (uint32_t g = 0; g < 8; ++g) {
         cb_reserve_back(input_cb, 1);
         const uint32_t ptr = get_write_ptr(input_cb);
         for (uint32_t i = 0; i < 4 && r < n; ++i) {
-            noc_async_read(get_noc_addr(r, x), ptr+i*512, 512);
+            noc_async_read(get_noc_addr(key_row + r, x), ptr+i*512, 512);
             word |= owners[r] << (4*i);
             r = links[r];
         }
@@ -142,10 +145,10 @@ for (uint32_t c = 0; c < width; ++c) {
     uint64_t src;
     if (counts[c]) {
         const uint32_t addr = packed + (loc[c/4]*4 + c%4)*512;
-        noc_async_write(addr, get_noc_addr(first + c, dst), 512);
+        noc_async_write(addr, get_noc_addr(center_row + first + c, dst), 512);
         src = get_noc_addr(addr);
     } else {
-        src = get_noc_addr(first + c, dst);
+        src = get_noc_addr(center_row + first + c, dst);
     }
     if (pack_tiles) noc_async_read(src, get_write_ptr(rows_cb) + c*512, 512);
 }
@@ -158,7 +161,7 @@ cb_pop_front(out_cb, groups);
 if (pack_tiles) {
     cb_wait_front(tiles_cb, 8);
     for (uint32_t t = 0; t < 8; ++t)
-        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr(first / 32 * 8 + t, tiled), 2048);
+        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr((center_row + first) / 32 * 8 + t, tiled), 2048);
     noc_async_write_barrier();
     cb_pop_front(tiles_cb, 8);
 }
@@ -182,6 +185,9 @@ class Bucket:
     tiled: bool = False
     routes: object = None
     routed_labels: object = None
+    key_row: int = 0
+    center_row: int = 0
+    route_page: int = 0
 
     @property
     def padded_leaves(self):
@@ -205,6 +211,32 @@ def _buffers(tt, device, size, leaves):
         key_tiles=_tiles(tt, device, keys) if size <= MAX_NATIVE_ROWS else None,
         center_tiles=_tiles(tt, device, centers) if size <= MAX_NATIVE_ROWS else None,
     )
+
+
+def arena(tt, device):
+    """Six stable interleaved tensors shared across bounded batches."""
+    rows = leaf_schedule.KEYS * 32
+    keys = allocate(tt, device, rows, 256, tt.bfloat16)
+    centers = allocate(tt, device, leaf_schedule.CENTERS * 32, 256, tt.bfloat16)
+    return dict(
+        keys=keys, centers=centers, key_tiles=_tiles(tt, device, keys),
+        center_tiles=_tiles(tt, device, centers),
+        labels=allocate(tt, device, rows, 16, tt.uint32),
+        routes=allocate(tt, device, leaf_schedule.ROUTES, 16, tt.uint32),
+    )
+
+
+def arena_slots(buffers, batch):
+    key = center = route = 0
+    slots = []
+    for _, _, rows, leaves in batch:
+        slots.append(dict(buffers, key_row=32*key, center_row=32*center, route_page=route))
+        r, g = leaf_schedule.groups(rows), leaf_schedule.groups(leaves)
+        key += r
+        center += g
+        route += r*g
+    assert key <= leaf_schedule.KEYS and center <= leaf_schedule.CENTERS and route <= leaf_schedule.ROUTES
+    return slots
 
 
 def _capacity(n):
@@ -281,6 +313,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             shards=shards,
             cfirst=0,
             groups=padded // 32,
+            key_row=bucket.key_row, center_row=bucket.center_row, route_page=bucket.route_page,
         )
         work.extend(dict(job, cfirst=first) for first in range(0, padded, 32))
     first = buckets[0]
@@ -334,6 +367,7 @@ COPY_ROWS = r"""
 constexpr uint32_t row_bytes = 512, depth = 16;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t offset = get_arg_val<uint32_t>(BUILD_RT_OFFSET);
+const uint32_t key_row = get_arg_val<uint32_t>(BUILD_RT_KEY_ROW);
 const auto dst = TensorAccessor(output_args, get_arg_val<uint32_t>(BUILD_RT_DEST), row_bytes);
 const auto ids = TensorAccessor(label_rows_args, get_arg_val<uint32_t>(BUILD_RT_LABEL_BASE), 64);
 const uint32_t init = base + depth * row_bytes;
@@ -348,8 +382,8 @@ for (uint32_t row = get_arg_val<uint32_t>(BUILD_RT_FIRST); row < last; row += de
         noc_async_read(get_noc_addr(offset+row+i, keys), base+i*row_bytes, row_bytes);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < count; ++i) {
-        noc_async_write(base+i*row_bytes, get_noc_addr(row+i, dst), row_bytes);
-        noc_async_write(init, get_noc_addr(row+i, ids), 64);
+        noc_async_write(base+i*row_bytes, get_noc_addr(key_row+row+i, dst), row_bytes);
+        noc_async_write(init, get_noc_addr(key_row+row+i, ids), 64);
     }
     noc_async_write_barrier();
 }
@@ -409,6 +443,7 @@ def extract_keys(tt, device, bucketed, buckets, *, defer_sync=False):
             label_base=buckets[i].labels.buffer_address(),
             offset=buckets[i].offset,
             dest=buckets[i].keys.buffer_address(),
+            key_row=buckets[i].key_row,
         )
         for i, first, last in row_ranges(device, sizes)
     ]
@@ -435,8 +470,8 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
             bucket.key_tiles = _tiles(tt, device, bucket.keys)
             bucket.center_tiles = _tiles(tt, device, bucket.centers)
         # Tensor capacity can exceed the live range in a reused slot.
-        operands.append((bucket.keys, bucket.key_tiles, bucket.size))
-        operands.append((bucket.centers, bucket.center_tiles, bucket.padded_leaves))
+        operands.append((bucket.keys, bucket.key_tiles, bucket.size, bucket.key_row))
+        operands.append((bucket.centers, bucket.center_tiles, bucket.padded_leaves, bucket.center_row))
         bucket.tiled = True
     # Two operands per bucket may exceed the grid on smaller test devices.
     grid = device.compute_with_storage_grid_size()
@@ -450,9 +485,10 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
                 src=wave[i][0].buffer_address(),
                 dst=wave[i][1].buffer_address(),
                 rows_count=wave[i][2],
+                row_base=wave[i][3],
             )
             for i, first, last in row_ranges(
-                device, [(n + 31) // 32 for _, _, n in wave]
+                device, [(n + 31) // 32 for _, _, n, _ in wave]
             )
         ]
         launch(
@@ -502,6 +538,7 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
                 bucket.leaves,
                 bucket.track_changes,
                 bucket.routes if refining else None,
+                bucket.key_row, bucket.center_row, bucket.route_page,
             )
         )
     grid = device.compute_with_storage_grid_size()
@@ -529,6 +566,7 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
             id_offset=buckets[i].leaf,
             key_base=buckets[i].keys.buffer_address(),
             cent_base=buckets[i].centers.buffer_address(),
+            key_row=buckets[i].key_row, center_row=buckets[i].center_row,
         )
         for i, first, last in row_ranges(
             device, [b.padded_leaves for b in buckets]

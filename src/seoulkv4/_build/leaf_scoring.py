@@ -18,7 +18,8 @@ class CB(IntEnum):
 
 
 ARGS = layout(
-    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes", "routes"
+    "keys", "centers", "output", "first", "last", "rows", "leaves", "track_changes", "routes",
+    "key_row", "center_row", "route_page",
 )
 HEADER = cpp_defines(CB) + ARGS.cpp_defines("LEAF")
 READER = r"""
@@ -29,17 +30,19 @@ void kernel_main() {
     constexpr uint32_t page = 2048, depth = 8;
     const auto keys = TensorAccessor(ka, get_arg_val<uint32_t>(LEAF_KEYS), page);
     const auto centers = TensorAccessor(ca, get_arg_val<uint32_t>(LEAF_CENTERS), page);
+    const uint32_t key_start = get_arg_val<uint32_t>(LEAF_KEY_ROW) / 32;
+    const uint32_t center_start = get_arg_val<uint32_t>(LEAF_CENTER_ROW) / 32;
     const uint32_t columns = (get_arg_val<uint32_t>(LEAF_LEAVES) + 31) / 32;
     for (uint32_t b = get_arg_val<uint32_t>(LEAF_FIRST); b < get_arg_val<uint32_t>(LEAF_LAST); ++b) {
         cb_reserve_back(SKV4_CB_KEYS, depth);
         for (uint32_t k = 0; k < depth; ++k)
-            noc_async_read(get_noc_addr(b*depth+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
+            noc_async_read(get_noc_addr((key_start+b)*depth+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_KEYS, depth);
         for (uint32_t c = 0; c < columns; ++c) {
             cb_reserve_back(SKV4_CB_CENTERS, depth);
             for (uint32_t k = 0; k < depth; ++k)
-                noc_async_read(get_noc_addr(c*depth+k, centers), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
+                noc_async_read(get_noc_addr((center_start+c)*depth+k, centers), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
             noc_async_read_barrier();
             cb_push_back(SKV4_CB_CENTERS, depth);
         }
@@ -283,6 +286,8 @@ void kernel_main() {
     constexpr uint32_t rows = 32, page = 64;
     constexpr auto oa = TensorAccessorArgs<0>();
     const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(LEAF_OUTPUT), page);
+    const uint32_t key_row = get_arg_val<uint32_t>(LEAF_KEY_ROW);
+    const uint32_t route_page = get_arg_val<uint32_t>(LEAF_ROUTE_PAGE);
     const uint32_t n = get_arg_val<uint32_t>(LEAF_ROWS);
     const uint32_t live = get_arg_val<uint32_t>(LEAF_LEAVES);
     const uint32_t route_base = get_arg_val<uint32_t>(LEAF_ROUTES);
@@ -297,7 +302,7 @@ void kernel_main() {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         if (track) {
             for (uint32_t r = 0; r < count; ++r)
-                noc_async_read(get_noc_addr(b*rows+r, output), base+(rows+r)*page, page);
+                noc_async_read(get_noc_addr(key_row+b*rows+r, output), base+(rows+r)*page, page);
             noc_async_read_barrier();
         }
         cb_wait_front(SKV4_CB_SCORE, 1);
@@ -315,10 +320,10 @@ void kernel_main() {
             const uint32_t addr = get_write_ptr(SKV4_CB_ROUTES);
             route_rows(addr, groups, count, track, labels);
             for (uint32_t g = 0; g < groups; ++g)
-                noc_async_write(addr+g*page, get_noc_addr(b*groups+g, routes), page);
+                noc_async_write(addr+g*page, get_noc_addr(route_page+b*groups+g, routes), page);
         }
         for (uint32_t r = 0; r < count; ++r)
-            noc_async_write(base+r*page, get_noc_addr(b*rows+r, output), page);
+            noc_async_write(base+r*page, get_noc_addr(key_row+b*rows+r, output), page);
         noc_async_write_barrier();
     }
 }
@@ -334,6 +339,9 @@ class ScoreGroup:
     leaves: int
     track_changes: bool = False
     routes: object = None
+    key_row: int = 0
+    center_row: int = 0
+    route_page: int = 0
 
 
 def score_program(tt, device, groups, ranges, *, top_one=False):
@@ -353,6 +361,7 @@ def score_program(tt, device, groups, ranges, *, top_one=False):
             first=0,
             last=0,
             rows=b.size,
+            key_row=b.key_row, center_row=b.center_row, route_page=b.route_page,
             leaves=b.leaves,
             track_changes=int(b.track_changes),
             routes=b.routes.buffer_address() if b.routes is not None else 0,

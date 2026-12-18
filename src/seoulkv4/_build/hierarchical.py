@@ -74,13 +74,19 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
     grid = device.compute_with_storage_grid_size()
     batch_size = min(32, grid.x * grid.y)
     batches = leaf_schedule.batches(slices) if grid.x * grid.y == 110 and n == 130688 else None
+    shared = None
     if batches is None:
         batches = [slices[i:i+batch_size] for i in range(0, len(slices), batch_size)]
-    # Pad only the workspace sizing table. Inactive slots allocate no jobs.
-    layout = [s for batch in batches for s in batch + [(0, 0, 0, 0)] * (batch_size - len(batch))]
-    layout = layout[:(len(batches)-1)*batch_size + len(batches[-1])]
-    slots = leaf_batches.workspace(tt, device, layout, batch_size, pool=pool)
+        slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
+    else:
+        if pool is None:
+            pool = {}
+        if "arena" not in pool:
+            pool["arena"] = leaf_batches.arena(tt, device)
+        shared = pool["arena"]
     for batch in batches:
+        if shared is not None:
+            slots = leaf_batches.arena_slots(shared, batch)
         buckets = leaf_batches.fit(
             tt,
             device,
