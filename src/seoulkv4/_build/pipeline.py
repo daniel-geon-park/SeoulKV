@@ -3,6 +3,7 @@
 import logging
 from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
+from . import leaf_replay
 from .accumulator import clear_build_accumulators
 from .initialization import make_ids, seed_program, seed_workers
 from .dm import allocate
@@ -47,25 +48,45 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         return part
 
     part = prepare_head(0)
-    initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan)
-    # fit_cell fences the last emission before the next head can reuse a slot.
+    # Prepare every address before capture. If any partition misses the
+    # profile, feed already prepared parts into the usual per-head pipeline.
+    pending = [part]
+    bulk = None
+    if part.plan.placement is not None and leaf_replay.can_trace(tt,device):
+        for head in range(1,4):
+            pending.append(prepare_head(head))
+            if pending[-1].plan.placement is None:
+                break
+        else:
+            at = perf_counter()
+            ids = [make_ids(tt,device,keys=n,leaves=nc,seed=seed,plan=p.plan) for p in pending]
+            bulk = leaf_replay.fit_layer(tt,device,pending,ids,nc,sink)
+            times["leaf_layer"] = perf_counter()-at
+            del ids, part, pending
+
     leaf_pool = {}
+    if bulk is None:
+        part = pending.pop(0)
+        initial = make_ids(tt,device,keys=n,leaves=nc,seed=seed,plan=part.plan)
     for head in range(4):
-        at = perf_counter()
-        logger.info("head %s: leaf clustering", head)
-        clustered = hierarchical.fit_cell(
-            tt, device, part, initial, nc, r0=sink, pool=leaf_pool
-        )
-        times[f"head{head}_clustering"] += perf_counter() - at
-        del part, initial
+        if bulk is None:
+            at = perf_counter()
+            logger.info("head %s: leaf clustering", head)
+            clustered = hierarchical.fit_cell(
+                tt, device, part, initial, nc, r0=sink, pool=leaf_pool
+            )
+            times[f"head{head}_clustering"] += perf_counter() - at
+            del part, initial
+        else:
+            clustered = bulk.pop(0)
 
         # The next head's seed schedule only depends on its bucket plan.
         # Disjoint trailing workers generate seed batches while this head
         # quantizes its centroid rows on the remaining cores.
         next_seeds = None
         seed_cores = 0
-        if head < 3:
-            part = prepare_head(head + 1)
+        if bulk is None and head < 3:
+            part = pending.pop(0) if pending else prepare_head(head + 1)
             seed_cores = seed_workers(device, part.plan)
             initial, next_seeds = seed_program(
                 tt,

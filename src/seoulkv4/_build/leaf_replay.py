@@ -101,3 +101,90 @@ def body(tt, device, local, x, r0, iterations):
         640,
     )
     return (copy, gather, tile) + iterations * (one, update) + (two, emit)
+
+
+def can_trace(tt, device):
+    # The v0.77 allocator rounds the caller's trace region up per bank.
+    # Require slack for this padding and for alignment of the captured body.
+    view = tt.get_memory_view(device, tt.BufferType.TRACE)
+    return view.num_banks * view.largest_contiguous_bytes_free_per_bank >= 4*1024*1024
+
+
+def run(tt, device, programs, local, tables, *, capture):
+    from .leaf_work import local_packets
+    cursor=local_packets(tt,device,words=16)
+    first=advance(tt,device,local,tables,cursor,True)
+    rest=advance(tt,device,local,tables,cursor,False)
+    trace=None
+    try:
+        tt.generic_op(*first)
+        for program in programs:
+            tt.generic_op(*program)
+        remaining = len(tables) * s.BATCHES - 1
+        repeated=(rest,)+programs
+        if capture:
+            trace = tt.begin_trace_capture(device,cq_id=0)
+            try:
+                for program in repeated:
+                    tt.generic_op(*program)
+            finally:
+                tt.end_trace_capture(device,trace,cq_id=0)
+            for _ in range(remaining):
+                tt.execute_trace(device,trace,cq_id=0,blocking=False)
+        else:
+            for _ in range(remaining):
+                for program in repeated:
+                    tt.generic_op(*program)
+    finally:
+        try:
+            tt.synchronize_device(device)
+        finally:
+            if trace is not None:
+                tt.release_trace(device,trace)
+
+
+def fit_layer(tt, device, parts, initial, nc, r0):
+    """Capture one batch, then advance the active packet across all heads."""
+    from .leaf_work import local_packets, generate
+
+    buffers=leaf_batches.arena(tt,device)
+    local=local_packets(tt,device)
+    heads, tables = [], []
+    for part, seeds in zip(parts, initial, strict=True):
+        n=int(part.keys.shape[-2])
+        out=dict(centroids=dm.allocate(tt,device,nc,256,tt.bfloat16),
+                 memberships=dm.allocate(tt,device,n,16,tt.uint32))
+        heads.append(out)
+        operands=dict(source=part.keys,seeds=seeds,tokens=part.tokens,result=out["centroids"],
+                      memberships=out["memberships"],**buffers)
+        tables.append(generate(tt,device,part.plan.placement,operands))
+    programs=body(tt,device,local,operands,r0,10)
+    run(tt,device,programs,local,tables,capture=True)
+    return heads
+
+
+# One cursor per local shard. The eager batch resets all of them, even
+# on workers with empty jobs. Capture records the subsequent increment.
+ADVANCE = r"""
+auto* cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(BUILD_RT_CURSOR));
+const uint32_t step = get_arg_val<uint32_t>(BUILD_RT_RESET) ? 0 : cursor[0];
+constexpr uint32_t batches = get_compile_time_arg_val(BUILD_CT_BATCHES);
+constexpr uint32_t workers = get_compile_time_arg_val(BUILD_CT_WORKERS);
+constexpr uint32_t bytes = get_compile_time_arg_val(BUILD_CT_BYTES);
+const uint32_t head = step / batches;
+const uint32_t source = get_arg_val<uint32_t>(BUILD_RT_TABLE0 + head);
+const auto table = TensorAccessor(work_args, source, bytes);
+const uint32_t index = (step % batches)*workers + get_arg_val<uint32_t>(BUILD_RT_WORKER);
+noc_async_read(get_noc_addr(index,table), get_arg_val<uint32_t>(BUILD_RT_LOCAL), bytes);
+noc_async_read_barrier();
+cursor[0] = step + 1;
+"""
+
+
+def advance(tt,device,local,tables,cursor,reset):
+    from .leaf_work import PACKET
+    addresses={f"table{i}":t.buffer_address() for i,t in enumerate(tables)}
+    return dm.dataflow_program(tt,device,ADVANCE,dict(work=tables[0]),pages=dict(work=4*PACKET),
+        scalars=dict(batches=s.BATCHES,workers=s.WORKERS,bytes=4*PACKET),
+        jobs=[dict(worker=i,local=local.buffer_address(),cursor=cursor.buffer_address(),
+                   reset=int(reset),**addresses) for i in range(s.WORKERS)],scratch=64)

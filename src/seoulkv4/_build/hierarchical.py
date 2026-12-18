@@ -96,13 +96,8 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         work = leaf_work.generate(tt, device, plan.placement, operands)
         local = pool["local"]
         programs = leaf_replay.body(tt, device, local, operands, r0, local_iters)
-        try:
-            for bi in range(leaf_schedule.BATCHES):
-                leaf_work.activate(tt, device, work, local, bi)
-                for program in programs:
-                    tt.generic_op(*program)
-        finally:
-            tt.synchronize_device(device)
+        leaf_replay.run(tt, device, programs, local, [work],
+                        capture=local_iters==10 and leaf_replay.can_trace(tt,device))
     else:
         eager(
             tt,

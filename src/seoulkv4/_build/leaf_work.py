@@ -185,15 +185,15 @@ noc_async_read_barrier();
 """
 
 
-def local_packets(tt, device):
+def local_packets(tt, device, words=PACKET):
     grid = device.compute_with_storage_grid_size()
     _, cores = dm.worker_layout(tt, grid.x, grid.y, 0, s.WORKERS)
-    spec = tt.ShardSpec(cores, [1, PACKET], tt.ShardOrientation.ROW_MAJOR)
+    spec = tt.ShardSpec(cores, [1, words], tt.ShardOrientation.ROW_MAJOR)
     config = tt.MemoryConfig(
         tt.TensorMemoryLayout.HEIGHT_SHARDED, tt.BufferType.L1, spec
     )
     return tt.allocate_tensor_on_device(
-        tt.Shape((s.WORKERS, PACKET)), tt.uint32, tt.ROW_MAJOR_LAYOUT, device, config
+        tt.Shape((s.WORKERS, words)), tt.uint32, tt.ROW_MAJOR_LAYOUT, device, config
     )
 
 
