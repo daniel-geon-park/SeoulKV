@@ -50,11 +50,13 @@ clustering to CUDA while keeping the returned artifact on CPU.
 Device TTNN inputs select the TT-Metal backend on their single-board MeshDevice.
 Use interleaved BF16 row-major or tile K/V of the same shape and device; omit
 `build_device`. Clustering, key encoding, centroid packing and posting construction
-run on device. Only small status packets, bucket counts and allocation metadata
-return to the host. Build is synchronous: source K/V can be released when it
-returns. The resulting index already owns native device buffers; first decode
-does not reconstruct or upload CPU summaries. Sharded build inputs, build trace
-capture and multi-board construction are not supported.
+run on device. The host reads small control packets. Eligible Blackhole builds
+share a fixed set of Leaf clustering programs across four KV heads. Optional
+Metal Trace replay reduces host CPU work (see [Trace scope](docs/POC_API.md#trace-scope)).
+Run `build()` outside any caller-managed capture. Source K/V can be
+released when the synchronous call returns. The index already owns the
+native buffers for decode.
+Sharded build inputs and multi-board construction are unsupported.
 
 Set one `nprobe` for all heads or pass four values. Native selectors require
 multiples of 16 between 16 and 512, bounded by the centroid count. The default

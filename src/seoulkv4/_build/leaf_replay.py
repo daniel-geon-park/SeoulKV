@@ -1,5 +1,7 @@
 """Fixed-shape leaf consumers. Only the active packet changes between batches."""
 
+import os
+
 from . import (
     dm,
     leaf_batches,
@@ -147,7 +149,7 @@ def run(tt, device, programs, local, tables, *, capture):
 
 
 def fit_layer(tt, device, parts, initial, nc, r0):
-    """Capture one batch, then advance the active packet across all heads."""
+    """Advance the same fixed set of programs across every batch and head."""
     from .leaf_work import local_packets, generate
 
     buffers = leaf_batches.arena(tt, device)
@@ -170,7 +172,10 @@ def fit_layer(tt, device, parts, initial, nc, r0):
         )
         tables.append(generate(tt, device, part.plan.placement, operands))
     programs = body(tt, device, local, operands, r0, 10)
-    run(tt, device, programs, local, tables, capture=True)
+    # Eager wins on wall time with one build per workspace. Capturing this
+    # same body trades a small upload delay for fewer host submissions.
+    capture = os.environ.get("SKV4_LEAF_TRACE") == "1" and can_trace(tt, device)
+    run(tt, device, programs, local, tables, capture=capture)
     return heads
 
 

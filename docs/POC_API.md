@@ -107,9 +107,11 @@ class SeoulKV4Index:
   rejected. Both paths construct all key planes, posting blocks, centroid
   layouts, scale tiles and FP8 `[V|K]` records. No original K/V is retained.
   On TTNN inputs the device also generates seeded row IDs, apportions the leaf
-  budget, constructs packing maps and reduces validation flags. The host reads
-  bucket slice boundaries and status packets to schedule kernels. A build with
-  128 buckets in each of four heads returns 4,928 bytes in 13 control reads.
+  budget, constructs packing maps and reduces validation flags. For the
+  bounded 128K path, TT generates worker ranges and argument records from
+  the bucket counts. Four eligible heads return 1,088 bytes in 13 status
+  reads. An ineligible head can also return full bucket boundaries for
+  general scheduling.
   The synchronous build takes no Q.
   The borrowed MeshDevice must remain open until the index is closed.
   Cross-command-queue input dependencies remain the caller's responsibility.
@@ -260,7 +262,24 @@ next run or close. Read back or copy the output before then if needed.
 
 ## Trace scope
 
-SeoulKV4 does not create or manage traces. The first `run(q)` must happen
+Keep `SeoulKV4Index.build()` outside caller-managed capture. On 110-worker
+Blackhole devices, each head with 128 buckets and 65,536–131,072 retrieval
+keys is checked for a five-batch schedule. Each batch must fit 32 buckets,
+220 centroid groups and the temporary workspace. Each bucket is limited to
+8,192 keys and 2,048 leaves in this path. If all four heads fit, the
+builder retains the four partitions and submits the same 26 programs
+per batch on one ordered queue. Otherwise it schedules heads individually,
+using general eager kernels for oversized buckets.
+
+The default minimizes single-build latency. Set `SKV4_LEAF_TRACE=1` to
+reduce CPU time spent on submissions. With four eligible heads and at
+least 4 MiB of contiguous trace space, the builder runs one batch eagerly,
+captures once and replays the other 19 batches. With insufficient trace
+space it uses the same programs without capture. Each call pays for its
+own capture and upload, which can slightly increase build latency.
+No trace handle or temporary workspace survives the build.
+
+Decode traces remain caller-managed. The first `run(q)` must happen
 outside capture, and any externally managed trace must be released before
 closing the instance.
 

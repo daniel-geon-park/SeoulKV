@@ -49,11 +49,11 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed):
         return part
 
     part = prepare_head(0)
-    # Prepare every address before capture. If any partition misses the
+    # Prepare every address before dispatch. If any partition misses the
     # profile, feed already prepared parts into the usual per-head pipeline.
     pending = [part]
     bulk = None
-    if part.plan.placement is not None and leaf_replay.can_trace(tt, device):
+    if part.plan.placement is not None:
         for head in range(1, 4):
             pending.append(prepare_head(head))
             if pending[-1].plan.placement is None:
