@@ -6,6 +6,7 @@ import struct
 
 import torch
 
+from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
@@ -38,7 +39,7 @@ def reference(q, scales, lambdas):
         qf = torch.zeros_like(qc)
         qc[0, 0, :4] = group[:, stripe_order(dim)[coordinate_order()]]
         qf[0, 0, :4] = group[:, fine_coordinate_order(dim)]
-        coarse.append(qc)
+        coarse.append(qc[..., :dim])
         fine.append(qf)
     from seoulkv4._kernels.stage15.seoulkv4_stage15_matrix import prepare_matrix_query
     from seoulkv4._kernels.stage16.seoulkv4_union_matrix import matrix_query
@@ -111,7 +112,8 @@ def build(
         device=device,
         memory_config=tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
     )
-    coarse = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]
+    plan = TilePlan(head_dim)
+    coarse = [allocate((1, 1, 32, plan.dim), tiled=True) for _ in range(4)]
     fine = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]
     norm = [allocate((1, 64), dtype=tt.uint8) for _ in range(4)]
     stage15 = allocate((1, 4, 32, 256), tiled=True)
@@ -172,10 +174,10 @@ def build(
         # the same L1 addresses. Owner-only allocations cannot disturb these.
         for index, dtype, page, count, cores in (
             (cb.RAW_QUERY, tt.uint8, 2048, 1, all_cores),
-            (cb.PRODUCT_TILES, tt.float32, 4096, 8, all_cores),
+            (cb.PRODUCT_TILES, tt.float32, 4096, plan.tiles, all_cores),
             (cb.OUTPUT_SCRATCH, tt.uint8, abi.SCRATCH_BYTES, 1, all_cores),
-            (cb.QUERY_TILES, tt.bfloat16, 2048, 8, owner_cores),
-            (cb.SCALE_TILES, tt.float32, 4096, 8, owner_cores),
+            (cb.QUERY_TILES, tt.bfloat16, 2048, plan.tiles, owner_cores),
+            (cb.SCALE_TILES, tt.float32, 4096, plan.tiles, owner_cores),
             (cb.NORM_TILE, tt.float32, 4096, 2, owner_cores),
         )
     ]

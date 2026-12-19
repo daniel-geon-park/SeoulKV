@@ -200,6 +200,9 @@ def build_cell(
     upper, scales, residual = (
         static_buffers[name] for name in ("upper", "scales", "residual")
     )
+    from seoulkv4._spec import TilePlan
+
+    plan = TilePlan(cell.get("head_dim", 256))
     qnorm = external_norm
     if qnorm is None:
         value = torch.zeros(16, dtype=torch.float32)
@@ -212,8 +215,11 @@ def build_cell(
         )
     query = external_query
     if query is None:
-        value = torch.zeros((1, 1, 32, 256), dtype=torch.bfloat16)
-        value[0, 0, :4] = cell["q"].bfloat16()[:, coordinate_order()]
+        from .coarse_native_codec import stripe_order
+
+        value = torch.zeros((1, 1, 32, plan.dim), dtype=torch.bfloat16)
+        order = stripe_order(plan.dim)[coordinate_order()][: plan.dim]
+        value[0, 0, :4] = cell["q"].bfloat16()[:, order]
         query = _upload(tt, device, value, tt.bfloat16, tiled=True)
 
     # The interval tensor belongs only to the isolated scoring checkpoint.
@@ -237,8 +243,8 @@ def build_cell(
     max_chunks = max(span for _, _, span in shards)
     cores = _ranges(tt, points)
     cb_specs = [
-        (CB.QUERY, tt.bfloat16, 2048, 8),
-        (CB.DECODED_KEYS, tt.bfloat4_b, 576, 8 * OPERAND_BATCH),
+        (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
+        (CB.DECODED_KEYS, tt.bfloat4_b, 576, plan.tiles * OPERAND_BATCH),
         (CB.PACKED_UPPER, tt.uint32, 2048, 2),
         (CB.METADATA, tt.uint8, max_chunks * 128 + 64, 1),
     ]

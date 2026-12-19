@@ -18,6 +18,8 @@ def sources(
             wait_query=wait_query,
             head_dim=head_dim,
         ),
-        coarse.compute(select=select, debug_heads=debug_heads, profile=profile),
+        coarse.compute(
+            select=select, debug_heads=debug_heads, profile=profile, head_dim=head_dim
+        ),
         coarse.writer(select=select, debug_heads=debug_heads, profile=profile),
     )

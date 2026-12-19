@@ -83,7 +83,7 @@ void kernel_main() {
     // Raw UInt32 row PACK overwrites only native mantissas. All batched BFP4
     // ring headers are constant, including across trace replay.
     auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
-    for (uint32_t tile = 0; tile < 8 * SKV4_COARSE_OPERAND_BATCH; ++tile)
+    for (uint32_t tile = 0; tile < SKV4_TILES * SKV4_COARSE_OPERAND_BATCH; ++tile)
         for (uint32_t word = 0; word < 16; ++word)
             operand[tile * 144 + word] = 0x80808080u;
     __sync_synchronize();
@@ -117,13 +117,13 @@ void kernel_main() {
     uint32_t tp_CO_R_QUERY=skv_tick();
 #endif
 #endif
-    cb_reserve_back(SKV4_CB_QUERY, 8);
-    for (uint32_t tile = 0; tile < 8; ++tile)
+    cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
+    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile)
         noc_async_read(get_noc_addr(tile, query),
                        get_write_ptr(SKV4_CB_QUERY) + tile * 2048, 2048);
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_METADATA, 1);
-    cb_push_back(SKV4_CB_QUERY, 8);
+    cb_push_back(SKV4_CB_QUERY, SKV4_TILES);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_end_CO_R_QUERY=skv_tick(); skv_valid_CO_R_QUERY=true;
@@ -275,7 +275,7 @@ void kernel_main() {
     )
 
 
-def compute(*, select, debug_heads, profile):
+def compute(*, select, debug_heads, profile, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -285,6 +285,7 @@ def compute(*, select, debug_heads, profile):
         cpp_defines(CB)
         + semaphore_defines(SEM)
         + coarse_defines("compute", select=select, debug_heads=debug_heads)
+        + kernel_layout(head_dim)
         + query_metadata_defines()
         + profile_defines(profile=profile, select=select, debug_heads=debug_heads)
         + (
@@ -478,29 +479,33 @@ inline void init_interval_pack(uint32_t row_elements) {
 }
 #endif
 
-inline void expand_eight() {
-    cb_reserve_back(SKV4_CB_DECODED_KEYS, 8);
+inline void expand_operand() {
+    cb_reserve_back(SKV4_CB_DECODED_KEYS, SKV4_TILES);
     tile_regs_acquire();
     copy_tile(SKV4_CB_PACKED_UPPER, 0, 0);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
         expand_native_pair, (0, 1, 2), 0, VectorMode::None));
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
         expand_native_pair, (1, 3, 4), 0, VectorMode::None));
+#if SKV4_TILES >= 6
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
         expand_native_pair, (2, 5, 6), 0, VectorMode::None));
+#endif
+#if SKV4_TILES >= 8
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
         expand_native_pair, (3, 7, 0), 0, VectorMode::None));
+#endif
     tile_regs_commit();
     tile_regs_wait();
     #pragma GCC unroll 1
-    for (uint32_t page = 0; page < 8; ++page) {
+    for (uint32_t page = 0; page < SKV4_TILES; ++page) {
         PACK({
             const uint32_t at = get_local_cb_interface(SKV4_CB_DECODED_KEYS).fifo_wr_ptr;
             pack_rows_to_addr((page + 1) & 7u, at + page * 36 + 4);
         });
     }
     tile_regs_release();
-    cb_push_back(SKV4_CB_DECODED_KEYS, 8);
+    cb_push_back(SKV4_CB_DECODED_KEYS, SKV4_TILES);
 }
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
@@ -522,7 +527,7 @@ void kernel_main() {
     UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
         get_local_cb_interface(SKV4_CB_METADATA).fifo_rd_ptr << 4));
     MATH(table_base = mailbox_read(ckernel::ThreadId::UnpackThreadId));
-    cb_wait_front(SKV4_CB_QUERY,8);
+    cb_wait_front(SKV4_CB_QUERY, SKV4_TILES);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     uint32_t tp_CO_C_SCORE=skv_tick();
@@ -549,7 +554,7 @@ void kernel_main() {
             pack_rows_to_addr_init(8);
             for(uint32_t local=0;local<count;++local) {
                 cb_wait_front(SKV4_CB_PACKED_UPPER,1);
-                expand_eight();
+                expand_operand();
                 cb_pop_front(SKV4_CB_PACKED_UPPER,1);
             }
             pack_rows_to_addr_uninit();
@@ -577,7 +582,7 @@ void kernel_main() {
                     uint32_t tp_CO_C_OPERAND_WAIT=skv_tick();
 #endif
 #endif
-                    cb_wait_front(SKV4_CB_DECODED_KEYS,8);
+                    cb_wait_front(SKV4_CB_DECODED_KEYS, SKV4_TILES);
                     if constexpr(PHASE==2) {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -600,7 +605,7 @@ void kernel_main() {
                         uint32_t tp_CO_C_MATMUL=skv_tick();
 #endif
 #endif
-                        for(uint32_t kt=0;kt<8;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+                        for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_MATMUL+=skv_tick()-tp_CO_C_MATMUL;
@@ -634,7 +639,7 @@ void kernel_main() {
 #endif
 #endif
                     }
-                    cb_pop_front(SKV4_CB_DECODED_KEYS,8);
+                    cb_pop_front(SKV4_CB_DECODED_KEYS, SKV4_TILES);
                 }
 #if SKV4_CODEGEN_SELECT
                 pack_untilize_uninit(SKV4_CB_LOWER_INTERVALS);
@@ -647,7 +652,7 @@ void kernel_main() {
     skv_sum_CO_C_SCORE+=skv_tick()-tp_CO_C_SCORE;
 #endif
 #endif
-    cb_pop_front(SKV4_CB_QUERY,8); cb_pop_front(SKV4_CB_METADATA,1);
+    cb_pop_front(SKV4_CB_QUERY, SKV4_TILES); cb_pop_front(SKV4_CB_METADATA,1);
 #if SKV4_CODEGEN_SELECT
     cb_push_back(SKV4_CB_LOWER_INTERVALS, 1);
     cb_push_back(SKV4_CB_UPPER_INTERVALS, 1);

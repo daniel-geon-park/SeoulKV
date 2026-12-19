@@ -1,5 +1,6 @@
 """Explicit QueryPrepare sources; no edits of rendered kernels."""
 
+from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.common.cb_layout import cpp_defines
 from seoulkv4._kernels.query_prepare import abi
 from seoulkv4._kernels.common.query_metadata import (
@@ -69,7 +70,7 @@ void kernel_main() {
     const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
     cb_reserve_back(SKV4_CB_RAW_QUERY, 1);
-    cb_reserve_back(SKV4_CB_SCALE_TILES, 8);
+    cb_reserve_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     QP_END(R_SETUP)
     QP_BEGIN(R_FETCH)
     if constexpr (SKV4_QP_DIM == 256) {
@@ -81,20 +82,20 @@ void kernel_main() {
             noc_async_read(get_noc_addr(0, zeros), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
         }
     }
-    noc_async_read(get_noc_addr(group, scales), get_write_ptr(SKV4_CB_SCALE_TILES), 32768);
+    noc_async_read(get_noc_addr(group, scales), get_write_ptr(SKV4_CB_SCALE_TILES), SKV4_TILES * 4096);
     noc_async_read_barrier();
     QP_END(R_FETCH)
     QP_BEGIN(R_ZERO)
     auto raw = reinterpret_cast<const uint16_t*>(get_write_ptr(SKV4_CB_RAW_QUERY));
-    cb_reserve_back(SKV4_CB_QUERY_TILES, 8);
+    cb_reserve_back(SKV4_CB_QUERY_TILES, SKV4_TILES);
     auto qt = reinterpret_cast<uint32_t*>(get_write_ptr(SKV4_CB_QUERY_TILES));
-    noc_async_read(get_noc_addr(0, zeros), get_write_ptr(SKV4_CB_QUERY_TILES), 16384);
+    noc_async_read(get_noc_addr(0, zeros), get_write_ptr(SKV4_CB_QUERY_TILES), SKV4_TILES * 2048);
     noc_async_read_barrier();
     QP_END(R_ZERO)
     QP_BEGIN(R_LAYOUT)
     const auto words = reinterpret_cast<const uint32_t*>(raw);
     for (uint32_t h = 0; h < 4; ++h) {
-        for (uint32_t tile = 0; tile < 8; ++tile) {
+        for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
             for (uint32_t face = 0; face < 2; ++face) {
                 const uint32_t src = h * 128 + tile * 16 + face * 8;
                 const uint32_t dst = tile * 512 + face * 128 + h * 8;
@@ -108,8 +109,8 @@ void kernel_main() {
     QP_END(R_LAYOUT)
     QP_BEGIN(R_PUBLISH)
     __sync_synchronize();
-    cb_push_back(SKV4_CB_QUERY_TILES, 8);
-    cb_push_back(SKV4_CB_SCALE_TILES, 8);
+    cb_push_back(SKV4_CB_QUERY_TILES, SKV4_TILES);
+    cb_push_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     cb_push_back(SKV4_CB_RAW_QUERY, 1);
     QP_END(R_PUBLISH)
     QP_DUMP(R_SETUP)
@@ -190,8 +191,8 @@ void kernel_main() {
     compute_kernel_hw_startup(SKV4_CB_QUERY_TILES, SKV4_CB_QUERY_TILES, SKV4_CB_NORM_TILE);
     QP_END(C_SETUP)
     QP_BEGIN(C_WAIT)
-    cb_wait_front(SKV4_CB_QUERY_TILES, 8);
-    cb_wait_front(SKV4_CB_SCALE_TILES, 8);
+    cb_wait_front(SKV4_CB_QUERY_TILES, SKV4_TILES);
+    cb_wait_front(SKV4_CB_SCALE_TILES, SKV4_TILES);
     QP_END(C_WAIT)
     QP_BEGIN(C_NORM)
     cb_reserve_back(SKV4_CB_NORM_TILE, 2);
@@ -201,7 +202,7 @@ void kernel_main() {
         qp_clear, 0, VectorMode::None));
     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
         qp_clear_sum, 0, VectorMode::None));
-    for (uint32_t tile = 0; tile < 8; ++tile) {
+    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         copy_tile_to_dst_init_short(SKV4_CB_QUERY_TILES);
         copy_tile(SKV4_CB_QUERY_TILES, tile, 0);
         QP_FIRST_POINT(C_FIRST_COPY_ISSUED, tile)
@@ -226,7 +227,7 @@ void kernel_main() {
     QP_BEGIN(C_PRODUCT)
 
     pack_reconfig_data_format(SKV4_CB_PRODUCT_TILES);
-    for (uint32_t tile = 0; tile < 8; ++tile) {
+    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         cb_reserve_back(SKV4_CB_PRODUCT_TILES, 1);
         tile_regs_acquire();
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_QUERY_TILES, SKV4_CB_QUERY_TILES);
@@ -245,8 +246,8 @@ void kernel_main() {
     }
     QP_END(C_PRODUCT)
     QP_BEGIN(C_RELEASE)
-    cb_pop_front(SKV4_CB_QUERY_TILES, 8);
-    cb_pop_front(SKV4_CB_SCALE_TILES, 8);
+    cb_pop_front(SKV4_CB_QUERY_TILES, SKV4_TILES);
+    cb_pop_front(SKV4_CB_SCALE_TILES, SKV4_TILES);
     QP_END(C_RELEASE)
     QP_DUMP(C_SETUP)
     QP_DUMP(C_WAIT)
@@ -369,8 +370,8 @@ void kernel_main() {
     auto nq = reinterpret_cast<uint32_t*>(scratch + 5 * SKV4_QP_PACKET_BYTES);
     auto raw = reinterpret_cast<const uint16_t*>(get_read_ptr(SKV4_CB_RAW_QUERY));
     for (uint32_t h = 0; h < 4; ++h) {
-        for (uint32_t c = 0; c < SKV4_QP_COLUMNS; ++c) {
-            const uint32_t src = worker * SKV4_QP_COLUMNS + c;
+        for (uint32_t c = 0; c < SKV4_DIM / SKV4_QP_WRITERS; ++c) {
+            const uint32_t src = worker * (SKV4_DIM / SKV4_QP_WRITERS) + c;
             const uint32_t off = SKV4_QP_PRODUCT_OFFSET[c] + h * 16;
             cq[off] = raw[h * 256 + SKV4_QP_COARSE_SOURCE[src]];
         }
@@ -388,8 +389,8 @@ void kernel_main() {
     QP_END(W_WAIT_NORM)
     QP_BEGIN(W_EARLY_PUBLISH)
     __sync_synchronize();
-    for (uint32_t tile = 0; tile < SKV4_QP_PACKET_BYTES / 2048; ++tile) {
-        const uint32_t dest = worker * (SKV4_QP_PACKET_BYTES / 2048) + tile;
+    for (uint32_t tile = 0; tile < SKV4_TILES / SKV4_QP_WRITERS; ++tile) {
+        const uint32_t dest = worker * (SKV4_TILES / SKV4_QP_WRITERS) + tile;
         noc_async_write(scratch + tile * 2048, get_noc_addr(dest, coarse), 2048);
     }
     if (worker == 0) noc_async_write(scratch + 5 * SKV4_QP_PACKET_BYTES, get_noc_addr(0, norm), 64);
@@ -417,7 +418,7 @@ void kernel_main() {
     QP_END(W_EARLY_JOIN)
     QP_BEGIN(W_WAIT_PRODUCT)
     if (worker == 0) {
-        cb_wait_front(SKV4_CB_PRODUCT_TILES, 8);
+        cb_wait_front(SKV4_CB_PRODUCT_TILES, SKV4_TILES);
         // All peers own uniformly allocated common CBs. Copy bulk inputs once;
         // readiness is sent only AFTER the write barrier. No helper reads live
         // owner CBs, so owner release needs no delayed acknowledgement.
@@ -425,7 +426,7 @@ void kernel_main() {
             const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2);
             const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2 + 1);
             noc_async_write(get_read_ptr(SKV4_CB_PRODUCT_TILES),
-                            get_noc_addr(x, y, get_read_ptr(SKV4_CB_PRODUCT_TILES)), 32768);
+                            get_noc_addr(x, y, get_read_ptr(SKV4_CB_PRODUCT_TILES)), SKV4_TILES * 4096);
         }
         noc_async_write_barrier();
         for (uint32_t peer = 0; peer < SKV4_QP_WRITERS - 1; ++peer) {
@@ -500,7 +501,7 @@ void kernel_main() {
     if (worker == 0) {
         cb_pop_front(SKV4_CB_RAW_QUERY, 1);
         cb_pop_front(SKV4_CB_NORM_TILE, 2);
-        cb_pop_front(SKV4_CB_PRODUCT_TILES, 8);
+        cb_pop_front(SKV4_CB_PRODUCT_TILES, SKV4_TILES);
     }
     QP_END(W_RELEASE)
     QP_DUMP(W_SETUP)
@@ -556,7 +557,7 @@ def writer_worklists(tables):
     ]
 
 
-def writer_schedules(tables):
+def writer_schedules(tables, head_dim=256):
     """Pre-resolve ownership, product offsets and packet-local destinations."""
     schedules = {
         name: [[] for _ in range(abi.WRITERS_PER_GROUP)]
@@ -564,6 +565,8 @@ def writer_schedules(tables):
     }
     for worker, coordinates in enumerate(writer_worklists(tables)):
         for c in coordinates:
+            if c >= head_dim:
+                continue
             product = tables["PRODUCT_OFFSET"][c]
             cd, md = tables["COARSE_DEST"][c], tables["MATRIX_DEST"][c]
             coarse = cd // abi.PACKET_ELEMENTS == worker
@@ -599,7 +602,8 @@ def emit(
     }[role]
     prefix = (
         "#include <cstdint>\n"
-        + f"#define SKV4_QP_DIM {head_dim}\n"
+        + TilePlan(head_dim).defines()
+        + "#define SKV4_QP_DIM SKV4_DIM\n"
         + f"#define SKV4_QP_PROFILE {int(bool(profile))}\n"
         + f"#define SKV4_QP_SCRATCH_BYTES {abi.SCRATCH_BYTES}\n"
         + f"#define SKV4_QP_PACKET_BYTES {abi.PACKET_BYTES}\n"
@@ -637,7 +641,7 @@ def emit(
         )
         for sem in abi.QueryPrepareSemaphore:
             prefix += f"#define SKV4_QP_SEM_{sem.name} {int(sem)}\n"
-        schedules = writer_schedules(tables)
+        schedules = writer_schedules(tables, head_dim)
         for name, fields in (("BOTH", 4), ("COARSE", 3), ("MATRIX", 2)):
             lists = schedules[name]
             prefix += f"constexpr uint16_t SKV4_QP_{name}_COUNT[SKV4_QP_WRITERS] = {{"
