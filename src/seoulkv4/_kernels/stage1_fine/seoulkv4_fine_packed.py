@@ -13,7 +13,8 @@ import os
 
 import torch
 
-from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
+from seoulkv4._kernels.codegen.plane_tiles import plane_order
+from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.common.core_ranges import core_ranges
 
 
@@ -375,7 +376,7 @@ def build(
         )
 
     upper = upload(cell["upper"], tt.uint8) if shared_upper is None else shared_upper
-    query_order = coordinate_order()
+    plan = TilePlan(cell.get("head_dim", 256))
     lower_value = None if native else cell["lower"]
     if shared_upper is not None:
         from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
@@ -385,7 +386,6 @@ def build(
 
         if static_buffers is None:
             lower_value = prepack_fine_lower(lower_value)
-        query_order = fine_coordinate_order()
     lower = (
         upload(lower_value, tt.uint8, dram=True)
         if static_buffers is None
@@ -420,14 +420,19 @@ def build(
         ids = external_tags
     query = external_query
     if query is None:
-        value = torch.zeros(1, 1, 32, 256, dtype=torch.bfloat16)
-        value[0, 0, :4] = cell["q"][:, query_order]
+        query_order = (
+            fine_coordinate_order(plan.dim)
+            if shared_upper is not None
+            else plane_order(plan.dim)
+        )
+        value = torch.zeros(1, 1, 32, plan.dim, dtype=torch.bfloat16)
+        value[0, 0, :4] = cell["q"][:, query_order[:plan.dim]]
         query = upload(value, tt.bfloat16, tiled=True)
     output = (
         None
         if direct_rows
         else tt.allocate_tensor_on_device(
-            tt.Shape((n // 32, 1 if score else 8, 32, 32)),
+            tt.Shape((n // 32, 1 if score else plan.tiles, 32, 32)),
             tt.bfloat16,
             tt.TILE_LAYOUT,
             device,
@@ -494,15 +499,15 @@ def build(
         ]
 
     cb_specs = [
-        (CB.QUERY, tt.bfloat16, 2048, 8),
-        (CB.DECODED_KEYS, tt.bfloat16, 2048, 8),
+        (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
+        (CB.DECODED_KEYS, tt.bfloat16, 2048, plan.tiles),
         (CB.SELECTED_TAGS, tt.uint32, 128, max_local // 32)
         if direct_rows
         else (CB.SELECTED_TAGS, tt.uint32, max_local * 4, 1),
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
         (CB.SCALES, tt.uint8, max_local * 68, 1),
     ]
-    if cell.get("head_dim", 256) != 256:
+    if plan.dim != 256:
         cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 4096, 1))
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
@@ -566,7 +571,7 @@ def build(
         dynamic=dynamic_external,
         dual_risc=dual_reader,
         direct_rows=direct_rows,
-        head_dim=cell.get("head_dim", 256),
+        head_dim=plan.dim,
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
 

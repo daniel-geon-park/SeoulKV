@@ -215,7 +215,7 @@ def build_cell(
         )
     query = external_query
     if query is None:
-        from .coarse_native_codec import stripe_order
+        from seoulkv4._kernels.stage1_coarse.coarse_native_codec import stripe_order
 
         value = torch.zeros((1, 1, 32, plan.dim), dtype=torch.bfloat16)
         order = stripe_order(plan.dim)[coordinate_order()][: plan.dim]

@@ -103,4 +103,7 @@ def prepack_fine_lower(lower):
 
 
 def fine_coordinate_order(dim=256):
-    return layout(dim)[2]
+    from seoulkv4._kernels.codegen.plane_tiles import plane_order
+
+    row = layout(dim)[1]
+    return torch.cat((row, torch.arange(dim, 256)))[plane_order(dim)]

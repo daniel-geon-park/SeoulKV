@@ -1,6 +1,7 @@
 """Explicit Fine source generation for packed input, live selection and diagnostics."""
 
 from seoulkv4._spec import kernel_layout
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -619,8 +620,8 @@ void kernel_main() {
     skv_sum_FP_R_TABLE_COMPACT+=skv_tick()-tp_FP_R_TABLE_COMPACT;
     uint32_t tp_FP_R_QUERY=skv_tick();
 #endif
-    cb_reserve_back(SKV4_CB_QUERY, 8);
-    for (uint32_t t = 0; t < 8; ++t) {
+    cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
+    for (uint32_t t = 0; t < SKV4_TILES; ++t) {
         noc_async_read(get_noc_addr(t, query), get_write_ptr(SKV4_CB_QUERY) + t * 2048, 2048);
     }
 #if SKV4_CODEGEN_SHARED_UPPER
@@ -641,7 +642,7 @@ void kernel_main() {
 #endif
 #endif
     noc_async_read_barrier();
-    cb_push_back(SKV4_CB_QUERY, 8);
+    cb_push_back(SKV4_CB_QUERY, SKV4_TILES);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -1082,6 +1083,7 @@ def compute(
         + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
+        + COMPACT_PLANE
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
             profile=profile,
@@ -1167,17 +1169,17 @@ inline void clear_score() {
 }
 // fine-arithmetic-codec: fp16-scale-odd-v1
 __attribute__((noinline,noclone)) void expand_eight_planes() {
-    // Keep each input pair live through all eight planes. The last output
+    // Keep each input pair live through every live plane. The last output
     // overwrites only this already-loaded pair in Dst0, never a future input.
     #pragma GCC unroll 1
     for (uint32_t source = 0; source < 16; ++source) {
         const uint32_t face = source / 8, v = source % 8;
-        const sfpi::vUInt lo = sfpi::dst_reg[face * 16 + v]
-            .mode<sfpi::DataLayout::U32>();
-        const sfpi::vUInt hi = sfpi::dst_reg[face * 16 + 8 + v]
-            .mode<sfpi::DataLayout::U32>();
+        const sfpi::vUInt lo = compact_plane(sfpi::dst_reg[face * 16 + v]
+            .mode<sfpi::DataLayout::U32>());
+        const sfpi::vUInt hi = compact_plane(sfpi::dst_reg[face * 16 + 8 + v]
+            .mode<sfpi::DataLayout::U32>());
         #pragma GCC unroll 1
-        for (uint32_t output = 0; output < 16; ++output) {
+        for (uint32_t output = 0; output < 2*SKV4_TILES; ++output) {
             const uint32_t plane = output / 2, half = output % 2;
             const int shift = -int(4 * plane + 2 * half);
             const sfpi::vUInt code = (sfpi::shft(lo, shift) & 3u)
@@ -1297,7 +1299,7 @@ inline void expand_eight() {
 #if SKV4_PROFILE_PACKED_CLOCKS
     uint32_t tp_FP_C_DECODE_ACQUIRE=skv_tick();
 #endif
-    cb_reserve_back(SKV4_CB_DECODED_KEYS,8);
+    cb_reserve_back(SKV4_CB_DECODED_KEYS,SKV4_TILES);
     tile_regs_acquire();
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_C_DECODE_ACQUIRE+=skv_tick()-tp_FP_C_DECODE_ACQUIRE;
@@ -1356,19 +1358,14 @@ inline void expand_eight() {
     skv_sum_FP_C_DECODE_DRAIN+=skv_tick()-tp_FP_C_DECODE_DRAIN;
     uint32_t tp_FP_C_DECODE_PACK=skv_tick();
 #endif
-    pack_tile(1,SKV4_CB_DECODED_KEYS);
-    pack_tile(2,SKV4_CB_DECODED_KEYS);
-    pack_tile(3,SKV4_CB_DECODED_KEYS);
-    pack_tile(4,SKV4_CB_DECODED_KEYS);
-    pack_tile(5,SKV4_CB_DECODED_KEYS);
-    pack_tile(6,SKV4_CB_DECODED_KEYS);
-    pack_tile(7,SKV4_CB_DECODED_KEYS);
-    pack_tile(0,SKV4_CB_DECODED_KEYS);
+    #pragma GCC unroll 8
+    for (uint32_t p = 0; p < SKV4_TILES; ++p)
+        pack_tile((p + 1) & 7, SKV4_CB_DECODED_KEYS);
     tile_regs_release();
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_C_DECODE_PACK+=skv_tick()-tp_FP_C_DECODE_PACK;
 #endif
-    cb_push_back(SKV4_CB_DECODED_KEYS,8);
+    cb_push_back(SKV4_CB_DECODED_KEYS,SKV4_TILES);
 }
 #if SKV4_CODEGEN_SELECT
 #ifdef TRISC_MATH
@@ -1448,7 +1445,7 @@ void kernel_main() {
     skv_sum_FP_C_TABLE_WAIT+=skv_tick()-tp_FP_C_TABLE_WAIT;
     uint32_t tp_FP_C_QUERY_WAIT=skv_tick();
 #endif
-    cb_wait_front(SKV4_CB_QUERY,8);
+    cb_wait_front(SKV4_CB_QUERY,SKV4_TILES);
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_C_QUERY_WAIT+=skv_tick()-tp_FP_C_QUERY_WAIT;
 #endif
@@ -1494,7 +1491,7 @@ void kernel_main() {
 #if SKV4_PROFILE_PACKED_CLOCKS
                 uint32_t tp_FP_C_SCORE_ACQUIRE_CLEAR=skv_tick();
 #endif
-                cb_wait_front(SKV4_CB_DECODED_KEYS,8);
+                cb_wait_front(SKV4_CB_DECODED_KEYS,SKV4_TILES);
                 if constexpr(PHASE==2) {
 #if !SKV4_CODEGEN_DIRECT_ROWS
                     cb_reserve_back(SKV4_CB_SCORE_TILES,1);
@@ -1514,7 +1511,7 @@ void kernel_main() {
                     skv_sum_FP_C_SCORE_ACQUIRE_CLEAR+=skv_tick()-tp_FP_C_SCORE_ACQUIRE_CLEAR;
                     uint32_t tp_FP_C_MATMUL_ISSUE=skv_tick();
 #endif
-                    for(uint32_t kt=0;kt<8;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+                    for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                         DST_ACCUM_MODE,fine_post_scale,0,VectorMode::None,
                         table_base + chunk * 128));
@@ -1548,7 +1545,7 @@ void kernel_main() {
                     skv_sum_FP_C_SCORE_PACK+=skv_tick()-tp_FP_C_SCORE_PACK;
 #endif
                 }
-                cb_pop_front(SKV4_CB_DECODED_KEYS,8);
+                cb_pop_front(SKV4_CB_DECODED_KEYS,SKV4_TILES);
             }
         }
     }
@@ -1556,7 +1553,7 @@ void kernel_main() {
     if (local_chunks) cb_pop_front(SKV4_CB_SELECTED_TAGS, local_chunks);
     cb_push_back(SKV4_CB_HEAD_ROWS, 1);
 #endif
-    cb_pop_front(SKV4_CB_QUERY,8); cb_pop_front(SKV4_CB_SCALES,1);
+    cb_pop_front(SKV4_CB_QUERY,SKV4_TILES); cb_pop_front(SKV4_CB_SCALES,1);
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKVA_FP_C_STARTUP",skv_sum_FP_C_STARTUP);
     DeviceTimestampedData("SKVA_FP_C_TABLE_WAIT",skv_sum_FP_C_TABLE_WAIT);
@@ -1932,7 +1929,7 @@ void kernel_main() {
 #else
     constexpr uint32_t N = get_compile_time_arg_val(SKV4_ARG_CT_N), SCORE = get_compile_time_arg_val(SKV4_ARG_CT_SCORE);
     constexpr auto oa = TensorAccessorArgs<SKV4_ARG_CT_ACCESSORS>();
-    constexpr uint32_t CB = SCORE ? 16 : 1, TILES = SCORE ? 1 : 8;
+    constexpr uint32_t CB = SCORE ? 16 : 1, TILES = SCORE ? 1 : SKV4_TILES;
     const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(SKV4_ARG_RT_OUTPUT), 2048);
 #endif
 #if SKV4_CODEGEN_DIRECT_ROWS
