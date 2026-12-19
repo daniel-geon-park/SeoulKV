@@ -16,6 +16,7 @@ from seoulkv4._kernels.stage16.fusion_abi import FusionSemaphore as SEM
 
 
 def combine(tt, a, b, *, n16, context, head_dim=256):
+    tiles = head_dim // 32
     local = n16 // 4
     if local > 2048 or n16 % 4:
         raise ValueError("fused refinement requires four <=2048-entry shards")
@@ -44,17 +45,17 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
 
     cbs = [
         cb(CB.FRONTIER_INPUT, tt.uint8, 4 * FRONTIER_PACKET_BYTES),
-        cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 16),
+        cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 2 * tiles),
         cb(CB.TOPK_SECOND_INPUT, tt.bfloat16, 2048),
         cb(CB.COPY_WITNESS, tt.bfloat16, 2048, 2),
         cb(CB.UNION_META, tt.uint32, ((STAGE2_UNION_MAX + 16) // 16) * 64),
-        cb(CB.STAGE2_QUERY, tt.bfloat16, 2048, 16),
+        cb(CB.STAGE2_QUERY, tt.bfloat16, 2048, 2 * tiles),
         cb(CB.STAGE2_FRONTIER, tt.uint32, 4096, 2),
         cb(CB.STAGE16_FRONTIER, tt.float32, 4096, 2),
         cb(CB.LIVE_CONTROL, tt.bfloat16, 16, 2),
         cb(CB.STAGE16_MERGE, tt.uint32, STAGE16_PER_SHARD * 4, 4),
-        cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, 8),
-        cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, 8),
+        cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, tiles),
+        cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, tiles),
         cb(CB.PACKED_CANDIDATES, tt.uint32, 4096, 6),
         cb(CB.PACKED_MIDDLE, tt.uint32, 4096, quarter),
         cb(CB.SOURCE_IDS, tt.uint32, ((local * 4 + 190) // 64) * 64),
@@ -79,7 +80,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
                 kernel_source=getattr(codegen, kind)(
                     local=local,
                     id_bits=ids,
-                    **({"head_dim": head_dim} if kind == "reader" else {}),
+                    head_dim=head_dim,
                 ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
@@ -112,6 +113,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         descriptor=descriptor,
         io=io,
         stage16_dynamic_input_count=True,
+        head_dim=head_dim,
         stage16_schedule=a["stage16_schedule"],
         fusion_cb_specs=specs,
         fusion_cb_bytes=sum(s["page_size"] * s["pages"] for s in specs),

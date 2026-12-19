@@ -16,6 +16,8 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
 from seoulkv4._kernels.stage16.seoulkv4_union_matrix import EXPAND
 from seoulkv4._kernels.codegen.compact_rows import GATHER
+from seoulkv4._spec import TilePlan
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4.config import STAGE16_PER_HEAD, STAGE16_PER_SHARD
 
 
@@ -259,33 +261,34 @@ void kernel_main() {
     cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
     const uint32_t chunks=(live+31)/32;
     const uint32_t count=chunks/4+(part<chunks%4);
-    cb_wait_front(SKV4_CB_MATRIX_QUERY,8); MATH(SFPU_UNARY_INIT(unused));
+    cb_wait_front(SKV4_CB_MATRIX_QUERY,SKV4_TILES); MATH(SFPU_UNARY_INIT(unused));
     constexpr uint32_t quarter_chunks=(SKV4_FUSED_LOCAL+127)/128;
     cb_reserve_back(SKV4_CB_HEAD_SCORE_ROWS,1);
     for(uint32_t c=0;c<count;++c) {
         cb_wait_front(SKV4_CB_PACKED_MIDDLE,c+1);
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODE_SCRATCH,SKV4_CB_PACKED_MIDDLE);
         pack_reconfig_data_format(SKV4_CB_DECODE_SCRATCH);
-        s16_expand_four<0>(c); s16_expand_four<4>(c);
+        s16_expand_four<0>(c);
+        if constexpr (SKV4_TILES > SKV4_EXPAND_TILES) s16_expand_four<SKV4_EXPAND_TILES>(c);
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
         matmul_init(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,1);
-        cb_wait_front(SKV4_CB_DECODE_SCRATCH,8);
+        cb_wait_front(SKV4_CB_DECODE_SCRATCH,SKV4_TILES);
         tile_regs_acquire();
         if(c==0) {
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,s16_clear_score,0,VectorMode::None));
             reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
         }
-        for(uint32_t k=0;k<8;++k) matmul_tiles(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,k,k,0);
+        for(uint32_t k=0;k<SKV4_TILES;++k) matmul_tiles(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,k,k,0);
         tile_regs_commit(); tile_regs_wait();
         init_head_row_pack(quarter_chunks * 32);
         pack_untilize_dest<1, 1>(SKV4_CB_HEAD_SCORE_ROWS, 1, c, 0);
         pack_untilize_uninit(SKV4_CB_HEAD_SCORE_ROWS);
         pack_init(SKV4_CB_DECODE_SCRATCH);
-        tile_regs_release(); cb_pop_front(SKV4_CB_DECODE_SCRATCH,8);
+        tile_regs_release(); cb_pop_front(SKV4_CB_DECODE_SCRATCH,SKV4_TILES);
     }
     cb_push_back(SKV4_CB_HEAD_SCORE_ROWS,1);
     if(count) cb_pop_front(SKV4_CB_PACKED_MIDDLE,count);
-    cb_pop_front(SKV4_CB_MATRIX_QUERY,8);
+    cb_pop_front(SKV4_CB_MATRIX_QUERY,SKV4_TILES);
     cb_wait_front(SKV4_CB_SELECTOR_INPUT,1);
     sort_half<1024,false>(SKV4_CB_SELECTOR_INPUT,SKV4_CB_STAGE16_FRONTIER,live<1024?live:1024,false);
     if(live>1024) {
@@ -295,7 +298,7 @@ void kernel_main() {
     // Operation-specific transition; do not run hardware startup again.
     uint32_t output_chunk = 0;
     cb_reserve_back(SKV4_CB_HEAD_SCORE_ROWS,1);
-    cb_wait_front(SKV4_CB_STAGE2_QUERY,16); MATH(SFPU_UNARY_INIT(unused));
+    cb_wait_front(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES); MATH(SFPU_UNARY_INIT(unused));
     for(;;) {
         cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
         const uint32_t n=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
@@ -305,13 +308,13 @@ void kernel_main() {
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_COPY_WITNESS,SKV4_CB_PACKED_CANDIDATES);
         pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
         union_expand_eight(true,0); union_expand_eight(false,2);
-        cb_wait_front(SKV4_CB_DECODED_KEYS,16);
+        cb_wait_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES);
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS);
         matmul_init(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,1);
         tile_regs_acquire();
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,union_clear,0,VectorMode::None));
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS);
-        for(uint32_t k=0;k<16;++k) matmul_tiles(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,k,k,0);
+        for(uint32_t k=0;k<2*SKV4_TILES;++k) matmul_tiles(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,k,k,0);
         tile_regs_commit(); tile_regs_wait();
         init_head_row_pack(SKV4_FUSED_STAGE2_SCORE_STRIDE);
         pack_untilize_dest<1, 1>(SKV4_CB_HEAD_SCORE_ROWS, 1, output_chunk, 0);
@@ -319,10 +322,10 @@ void kernel_main() {
         pack_untilize_uninit(SKV4_CB_HEAD_SCORE_ROWS);
         pack_init(SKV4_CB_DECODED_KEYS);
         tile_regs_release();
-        cb_pop_front(SKV4_CB_DECODED_KEYS,16); cb_pop_front(SKV4_CB_PACKED_CANDIDATES,3);
+        cb_pop_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES); cb_pop_front(SKV4_CB_PACKED_CANDIDATES,3);
     }
     cb_push_back(SKV4_CB_HEAD_SCORE_ROWS,1);
-    cb_pop_front(SKV4_CB_STAGE2_QUERY,16);
+    cb_pop_front(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES);
     cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
     const uint32_t total=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
     cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
@@ -336,10 +339,12 @@ void kernel_main() {
 """
 
 
-def compute(*, local, id_bits):
+def compute(*, local, id_bits, head_dim=256):
     return (
-        header("compute", local=local, id_bits=id_bits)
+        TilePlan(head_dim).defines()
+        + header("compute", local=local, id_bits=id_bits)
         + COMPUTE_HEADERS
+        + COMPACT_PLANE
         + native_helpers()
         + EXPAND
         + TOPK
@@ -388,10 +393,10 @@ void kernel_main() {
         hx[h]=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_HEAD_PEERS+2*h);
         hy[h]=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_HEAD_PEERS_Y+2*h);
     }
-    cb_reserve_back(SKV4_CB_MATRIX_QUERY,8);
-    for(uint32_t t=0;t<8;++t)
+    cb_reserve_back(SKV4_CB_MATRIX_QUERY,SKV4_TILES);
+    for(uint32_t t=0;t<SKV4_TILES;++t)
         noc_async_read(get_noc_addr(slot*16+t,q),get_write_ptr(SKV4_CB_MATRIX_QUERY)+t*2048,2048);
-    noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,8);
+    noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,SKV4_TILES);
     cb_wait_front(SKV4_CB_SOURCE_IDS,1);
     auto meta=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SOURCE_IDS));
     const uint32_t live=meta[shard],chunks=(live+31)/32;
@@ -419,10 +424,13 @@ void kernel_main() {
     }
     cb_push_back(SKV4_CB_SELECTOR_INPUT,1);
     // Early II query copy is independent of the integer local TopK.
-    cb_reserve_back(SKV4_CB_STAGE2_QUERY,16);
-    for(uint32_t t=0;t<16;++t)
-        noc_async_read(get_noc_addr(slot*16+t,q),get_write_ptr(SKV4_CB_STAGE2_QUERY)+t*2048,2048);
-    noc_async_read_barrier(); cb_push_back(SKV4_CB_STAGE2_QUERY,16);
+    cb_reserve_back(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES);
+    // Two 8-tile storage rows, two compact operands in the scoring CB.
+    for (uint32_t row=0; row<2; ++row)
+        for (uint32_t t=0; t<SKV4_TILES; ++t)
+            noc_async_read(get_noc_addr(slot*16+row*8+t,q),
+                           get_write_ptr(SKV4_CB_STAGE2_QUERY)+(row*SKV4_TILES+t)*2048,2048);
+    noc_async_read_barrier(); cb_push_back(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES);
     const uint32_t halves=live>1024?2:1;
     cb_wait_front(SKV4_CB_STAGE16_FRONTIER,halves);
     auto ranked=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_STAGE16_FRONTIER));
@@ -569,9 +577,10 @@ void kernel_main() {
 """
 
 
-def writer(*, local, id_bits, attention=False):
+def writer(*, local, id_bits, attention=False, head_dim=256):
     return (
-        header("writer", local=local, id_bits=id_bits, attention=attention)
+        TilePlan(head_dim).defines()
+        + header("writer", local=local, id_bits=id_bits, attention=attention)
         + DATAFLOW
         + WRITER
     )

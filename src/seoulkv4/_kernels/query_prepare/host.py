@@ -7,6 +7,7 @@ import struct
 import torch
 
 from seoulkv4._spec import TilePlan
+from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
@@ -52,8 +53,8 @@ def reference(q, scales, lambdas):
         fine=fine,
         norm=norms,
         query_sum=qg.float().sum(dim=-1),
-        stage15=prepare_matrix_query(q15),
-        matrix=matrix_query(qs),
+        stage15=prepare_matrix_query(q15, dim),
+        matrix=matrix_query(qs, dim),
         compact=q.reshape(1, 1, 16, dim).bfloat16(),
     )
 
@@ -149,11 +150,11 @@ def build(
         role: emit(
             role=role,
             profile=profile,
-            coarse_order=coordinate_order(),
+            coarse_order=plane_order(head_dim),
             fine_order=fine_coordinate_order(head_dim),
             head_dim=head_dim,
             upper_order=stripe_order(head_dim)[coordinate_order()],
-            matrix_order=torch.arange(256).reshape(32, 8).T.flatten(),
+            matrix_order=plane_order(head_dim, 4),
         )
         for role in ("reader", "compute", "writer")
     }

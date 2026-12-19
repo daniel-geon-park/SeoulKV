@@ -37,12 +37,14 @@ inline void s16_expand_four_planes() {
                 .mode<sfpi::DataLayout::U32>();
             sfpi::vUInt packed_upper=sfpi::dst_reg[face_row*16+8+v]
                 .mode<sfpi::DataLayout::U32>();
+            packed = compact_plane(packed);
+            packed_upper = compact_plane(packed_upper);
             // Combine retained upper and fetched middle planes into two nibble streams.
             const sfpi::vUInt fields = 0x33333333u;
             const sfpi::vUInt even = sfpi::shft(packed_upper & fields, 2) | (packed & fields);
             const sfpi::vUInt odd = (packed_upper & ~fields) | (sfpi::shft(packed, -2) & fields);
-            #pragma GCC unroll 4
-            for(uint32_t plane=0;plane<4;++plane) {
+            #pragma GCC unroll 6
+            for(uint32_t plane=0;plane<SKV4_EXPAND_TILES;++plane) {
             #pragma GCC unroll 2
             for(uint32_t half=0;half<2;++half) {
                 // 0x42000000 encodes 32. Each of the four nibble bits
@@ -63,19 +65,18 @@ inline void s16_expand_four_planes() {
 
 template <uint32_t FIRST>
 inline void s16_expand_four(uint32_t tile_index) {
-    cb_reserve_back(24,4);
+    constexpr uint32_t live = SKV4_EXPAND_TILES;
+    cb_reserve_back(24,live);
     tile_regs_acquire();
     copy_tile(26,tile_index,0);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,s16_expand_four_planes,
         (FIRST),0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(1,24);
-    pack_tile(2,24);
-    pack_tile(3,24);
-    pack_tile(4,24);
+    #pragma GCC unroll 6
+    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,24);
     tile_regs_release();
-    cb_push_back(24,4);
+    cb_push_back(24,live);
 }
 
 """

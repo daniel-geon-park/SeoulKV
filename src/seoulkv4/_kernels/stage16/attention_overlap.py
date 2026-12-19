@@ -76,6 +76,7 @@ def combine(
                         local=n16 // 4,
                         id_bits=max(1, (context - 1).bit_length()),
                         attention=True,
+                        head_dim=fused["head_dim"],
                     )
                     if index == 2
                     else donor.kernel_source

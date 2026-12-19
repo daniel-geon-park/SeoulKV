@@ -1,5 +1,7 @@
 """Explicit Stage1.5 dataflow, matrix, TopK and tree phases. No rendered-source edits."""
 
+from seoulkv4._spec import TilePlan
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4._kernels.stage15.abi import Stage15Semaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
@@ -38,6 +40,7 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_byte
         cpp_defines(CB)
         + semaphore_defines(SEM)
         + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
+        + TilePlan(4 * prefix_bytes).defines()
         + stage15_defines("reader", ct_offset=ct_offset, rt_offset=rt_offset)
         + profile_defines(profile=profile, debug=bool(debug))
         + (
@@ -580,15 +583,15 @@ void kernel_main() {
     const uint32_t query_slot=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
     const auto query_early=TensorAccessor(
         qa,get_arg_val<uint32_t>(ADDR),2048);
-    cb_reserve_back(SKV4_CB_QUERY,8);
+    cb_reserve_back(SKV4_CB_QUERY,SKV4_TILES);
     const uint32_t query_ptr=get_write_ptr(SKV4_CB_QUERY);
     if(query_worker) notify(SKV4_SEM_QUERY_DESTINATIONS_READY,0);
     if(query_worker==0) {
-        for(uint32_t t=0;t<8;++t)
+        for(uint32_t t=0;t<SKV4_TILES;++t)
             noc_async_read(get_noc_addr(query_slot*8+t,query_early),
                            query_ptr+t*2048,2048);
         noc_async_read_barrier();
-        cb_push_back(SKV4_CB_QUERY,8);
+        cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
     }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_TOTAL_B", 0);
@@ -644,7 +647,7 @@ void kernel_main() {
 #endif
         auto valid=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_QUERY_DATA_READY));
         noc_semaphore_wait(valid,1); noc_semaphore_set(valid,0);
-        cb_push_back(SKV4_CB_QUERY,8);
+        cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_QUERY_JOIN_E", 0);
 #endif
@@ -872,11 +875,13 @@ void kernel_main() {
     )
 
 
-def compute(*, profile, n):
+def compute(*, profile, n, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
+        + TilePlan(head_dim).defines()
+        + COMPACT_PLANE
         + stage15_defines("compute")
         + profile_defines(profile=profile)
         + (
@@ -912,9 +917,9 @@ inline void expand_four_planes() {
         for(uint32_t v=0;v<8;++v) {
             sfpi::vUInt packed=sfpi::dst_reg[face_row*8+v]
                 .mode<sfpi::DataLayout::U32>();
-            // Keep the packed vector live across all four output tiles.
-            #pragma GCC unroll 4
-            for(uint32_t plane=0;plane<4;++plane) {
+            packed = compact_plane(packed);
+            #pragma GCC unroll 6
+            for(uint32_t plane=0;plane<SKV4_EXPAND_TILES;++plane) {
             #pragma GCC unroll 2
             for(uint32_t half=0;half<2;++half) {
                 sfpi::vUInt code=sfpi::shft(packed,-int(4*(FIRST+plane)+2*half)) & 3u;
@@ -933,24 +938,23 @@ inline void expand_four_planes() {
 #endif
 template <uint32_t FIRST>
 inline void expand_four() {
-    cb_reserve_back(SKV4_CB_DECODED_KEYS,4);
+    constexpr uint32_t live = SKV4_EXPAND_TILES;
+    cb_reserve_back(SKV4_CB_DECODED_KEYS,live);
     tile_regs_acquire();
     copy_tile(SKV4_CB_PACKED_PREFIX,0,0);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,expand_four_planes,
         (FIRST),0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(1,SKV4_CB_DECODED_KEYS);
-    pack_tile(2,SKV4_CB_DECODED_KEYS);
-    pack_tile(3,SKV4_CB_DECODED_KEYS);
-    pack_tile(4,SKV4_CB_DECODED_KEYS);
+    #pragma GCC unroll 6
+    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,SKV4_CB_DECODED_KEYS);
     tile_regs_release();
-    cb_push_back(SKV4_CB_DECODED_KEYS,4);
+    cb_push_back(SKV4_CB_DECODED_KEYS,live);
 }
 __attribute__((noinline)) void s15_compute_0() {
     constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N), PHASE=get_compile_time_arg_val(SKV4_ARG_S15_CT_PHASE);
     compute_kernel_hw_startup(SKV4_CB_PACKED_PREFIX,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
-    cb_wait_front(SKV4_CB_QUERY,8);
+    cb_wait_front(SKV4_CB_QUERY,SKV4_TILES);
     cb_wait_front(SKV4_CB_COMPUTE_CONTROL,1);
     const uint32_t LIVE_CHUNKS=read_tile_value(SKV4_CB_COMPUTE_CONTROL,0,1);
     if constexpr(PHASE>0) {
@@ -966,7 +970,8 @@ __attribute__((noinline)) void s15_compute_0() {
 #endif
             copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODED_KEYS,SKV4_CB_PACKED_PREFIX);
             pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
-            expand_four<0>(); expand_four<4>();
+            expand_four<0>();
+            if constexpr (SKV4_TILES > SKV4_EXPAND_TILES) expand_four<SKV4_EXPAND_TILES>();
             cb_pop_front(SKV4_CB_PACKED_PREFIX,1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_C_DECODE_E", 0);
@@ -979,7 +984,7 @@ __attribute__((noinline)) void s15_compute_0() {
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
                     pack_reconfig_data_format(SKV4_CB_SCORE_TILES);
                 }
-                cb_wait_front(SKV4_CB_DECODED_KEYS,8);
+                cb_wait_front(SKV4_CB_DECODED_KEYS,SKV4_TILES);
                 if constexpr(PHASE==2) {
                     cb_reserve_back(SKV4_CB_SCORE_TILES,1);
                     tile_regs_acquire();
@@ -993,7 +998,7 @@ __attribute__((noinline)) void s15_compute_0() {
                         // the normal floating-point matmul interpretation.
                         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                     }
-                    for(uint32_t kt=0;kt<8;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+                    for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
                     tile_regs_commit(); tile_regs_wait();
                     // The writer consumes only face-0 rows 0..3 and face-1
                     // rows 0..3.  Packing the first 20 face rows preserves
@@ -1006,7 +1011,7 @@ __attribute__((noinline)) void s15_compute_0() {
                     pack_init(SKV4_CB_DECODED_KEYS);
                     tile_regs_release(); cb_push_back(SKV4_CB_SCORE_TILES,1);
                 }
-                cb_pop_front(SKV4_CB_DECODED_KEYS,8);
+                cb_pop_front(SKV4_CB_DECODED_KEYS,SKV4_TILES);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_C_MATMUL_E", 0);
 #endif
@@ -1014,7 +1019,7 @@ __attribute__((noinline)) void s15_compute_0() {
         }
     }
     cb_pop_front(SKV4_CB_COMPUTE_CONTROL,1);
-    cb_pop_front(SKV4_CB_QUERY,8);
+    cb_pop_front(SKV4_CB_QUERY,SKV4_TILES);
 }
 #undef get_arg_val
 template<typename T> inline T s15_compute_1_arg(uint32_t i) { return get_arg_val<T>(SKV4_ARG_S15_RT_CHUNKS+i); }
@@ -1223,11 +1228,12 @@ void kernel_main() {
     )
 
 
-def writer(*, profile, debug=True):
+def writer(*, profile, debug=True, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
+        + TilePlan(head_dim).defines()
         + stage15_defines("writer")
         + profile_defines(profile=profile, debug=bool(debug))
         + (
@@ -1329,7 +1335,7 @@ void kernel_main() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_QUERY_FANOUT_B", 0);
 #endif
-        cb_wait_front(SKV4_CB_QUERY,8);
+        cb_wait_front(SKV4_CB_QUERY,SKV4_TILES);
         auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_QUERY_DESTINATIONS_READY));
         noc_semaphore_wait(ready,SW-1); noc_semaphore_set(ready,0);
         const uint32_t qp=get_read_ptr(SKV4_CB_QUERY);
@@ -1346,7 +1352,7 @@ void kernel_main() {
             const uint64_t dst=noc_index==0?get_noc_multicast_addr(x0,y0,x1,y1,qp)
                                            :get_noc_multicast_addr(x1,y1,x0,y0,qp);
             noc_async_write_multicast(qp,dst,
-                                      8*2048,G-(shard==0));
+                                      SKV4_TILES*2048,G-(shard==0));
         }
         noc_async_write_barrier();
         // One notification per worker, never per tile/key. Destination CB

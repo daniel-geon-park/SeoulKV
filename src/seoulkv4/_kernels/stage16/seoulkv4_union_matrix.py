@@ -46,10 +46,12 @@ def sources(
     )
 
 
-def matrix_query(q):
+def matrix_query(q, head_dim=256):
+    from seoulkv4._kernels.codegen.plane_tiles import plane_order
+
     out = torch.zeros((1, q.shape[0], 64, 256), dtype=torch.bfloat16)
-    order2 = torch.arange(256).reshape(16, 16).T.flatten()
-    order4 = torch.arange(256).reshape(32, 8).T.flatten()
+    order2 = plane_order(head_dim)
+    order4 = plane_order(head_dim, 4)
     out[0, :, :4] = q[..., order2] * 16
     out[0, :, 32:36] = q[..., order4]
     return out
@@ -65,7 +67,7 @@ inline void union_clear() {
 }
 template<bool HIGH>
 __attribute__((noinline,noclone)) void union_expand(uint32_t plane) {
-    // Decode four planes into Dst 2..5 without releasing input Dst 0/1.
+    // Decode up to six planes into Dst 2..7 without releasing input Dst 0/1.
     // Only HIGH/LOW are specialized; both output addresses remain immediate.
     const int shift=-int(4*plane);
     #pragma GCC unroll 2
@@ -76,15 +78,15 @@ __attribute__((noinline,noclone)) void union_expand(uint32_t plane) {
                 // Both output faces reuse the same two packed Dst vectors.
                 sfpi::vUInt hi=sfpi::dst_reg[fr*16+v].mode<sfpi::DataLayout::U32>();
                 sfpi::vUInt mid=sfpi::dst_reg[32+fr*16+v].mode<sfpi::DataLayout::U32>();
-                hi=sfpi::shft(hi,shift);
-                mid=sfpi::shft(mid,shift);
+                hi=sfpi::shft(compact_plane(hi),shift);
+                mid=sfpi::shft(compact_plane(mid),shift);
                 // Each stream holds eight full nibbles for one output face.
                 // Depositing a nibble in mantissa bits 22:19 gives 32 + 2*c.
                 const sfpi::vUInt fields = 0x33333333u;
                 const sfpi::vUInt even = sfpi::shft(hi & fields, 2) | (mid & fields);
                 const sfpi::vUInt odd = (hi & ~fields) | (sfpi::shft(mid,-2) & fields);
-                #pragma GCC unroll 4
-                for(uint32_t pair=0;pair<4;++pair)
+                #pragma GCC unroll 6
+                for(uint32_t pair=0;pair<SKV4_EXPAND_TILES;++pair)
                     #pragma GCC unroll 2
                     for(uint32_t fc=0;fc<2;++fc) {
                         const sfpi::vUInt mantissa =
@@ -96,10 +98,29 @@ __attribute__((noinline,noclone)) void union_expand(uint32_t plane) {
                 #pragma GCC unroll 2
                 for(uint32_t fc=0;fc<2;++fc) {
                     sfpi::vUInt low=sfpi::dst_reg[fr*16+fc*8+v].mode<sfpi::DataLayout::U32>();
+#if SKV4_TILES < 8
+                    // Nibbles span two faces. Fill the right face from
+                    // the upper bits of each group of live words.
+                    if (fc == 1) {
+                        sfpi::vUInt left = sfpi::dst_reg[fr*16+v].mode<sfpi::DataLayout::U32>();
+                        constexpr int used = 4 * SKV4_TILES;
+                        if constexpr (used == 16) {
+                            low = sfpi::shft(left, -used);
+                        } else {
+                            sfpi::vUInt a = sfpi::shft(left, -used);
+                            sfpi::vUInt b = a | sfpi::shft(sfpi::shft(low, -used), 16);
+                            #pragma GCC unroll 4
+                            for (int j = 0; j < 4; ++j) b = sfpi::subvec_shflror1(b);
+                            v_if ((sfpi::vConstTileId & 15) >= 8) {
+                                low = b | sfpi::shft(a, 8);
+                            } v_endif;
+                        }
+                    }
+#endif
                     // The final residual already contains complete nibbles.
                     low=sfpi::shft(low,shift);
-                    #pragma GCC unroll 4
-                    for(uint32_t pair=0;pair<4;++pair) {
+                    #pragma GCC unroll 6
+                    for(uint32_t pair=0;pair<SKV4_EXPAND_TILES;++pair) {
                         const sfpi::vUInt mantissa =
                             sfpi::shft(low, 19 - int(4 * pair)) & 0x00780000u;
                         sfpi::dst_reg[64+pair*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
@@ -121,20 +142,19 @@ __attribute__((noinline,noclone)) void union_expand_tile(bool high, uint32_t pla
             (false),0,VectorMode::None,plane));
     }
     tile_regs_commit(); tile_regs_wait();
-    pack_tile(2,1);
-    pack_tile(3,1);
-    pack_tile(4,1);
-    pack_tile(5,1);
+    #pragma GCC unroll 6
+    for (uint32_t i = 0; i < SKV4_EXPAND_TILES; ++i) pack_tile(2+i,1);
 }
 __attribute__((noinline,noclone)) void union_expand_eight(bool high, uint32_t input) {
     #pragma GCC unroll 1
-    for(uint32_t t=0;t<8;t+=4) {
-        cb_reserve_back(1,4);
+    for(uint32_t t=0;t<SKV4_TILES;t+=SKV4_EXPAND_TILES) {
+        constexpr uint32_t live = SKV4_EXPAND_TILES;
+        cb_reserve_back(1,live);
         tile_regs_acquire();
         copy_tile(25,input,0);
         if(high) copy_tile(25,input+1,1);
         union_expand_tile(high,t);
-        tile_regs_release(); cb_push_back(1,4);
+        tile_regs_release(); cb_push_back(1,live);
     }
 }
 """

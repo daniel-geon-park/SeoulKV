@@ -381,11 +381,11 @@ void kernel_main() {
 )
 
 
-def compute_source(n, workers, debug_snapshots=False):
+def compute_source(n, workers, debug_snapshots=False, *, head_dim=256):
     from seoulkv4._kernels.stage15.abi import STAGE15_COMPUTE_CT
 
     return source_codegen.compute(
-        n=n, profile=native_profile_enabled()
+        n=n, profile=native_profile_enabled(), head_dim=head_dim
     ), STAGE15_COMPUTE_CT.pack(None, tensors={}, n=n, phase=2, k=2048, workers=workers)
 
 
@@ -486,7 +486,11 @@ def build_direct(
                 shard=worker // 4,
                 live=local,
             )
-    compute, cct = compute_source(n, workers, debug_snapshots)
+    widths = {layout.get("prefix_bytes", 64) * 4 for layout in cluster_ingest["layouts"]}
+    if len(widths) != 1:
+        raise ValueError("stage 1.5 requires one width across all posting lists")
+    dim = widths.pop()
+    compute, cct = compute_source(n, workers, debug_snapshots, head_dim=dim)
 
     def kernel(src, config, cta, rta):
         return tt.KernelDescriptor(
@@ -515,12 +519,12 @@ def build_direct(
             )
         )
 
-    cb(CB.QUERY, tt.bfloat16, 2048, 8)
-    cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 8)
+    cb(CB.QUERY, tt.bfloat16, 2048, dim // 32)
+    cb(CB.DECODED_KEYS, tt.bfloat16, 2048, dim // 32)
     from seoulkv4._kernels.stage15.stage15_overlap import gather_batch
 
     profile = native_profile_enabled()
-    writer_source = source_codegen.writer(profile=profile, debug=debug_snapshots)
+    writer_source = source_codegen.writer(profile=profile, debug=debug_snapshots, head_dim=dim)
     cb(CB.QUERY_CONTROL, tt.uint8, ((n + 123) // 64) * 64)
     cb(
         CB.PACKED_PREFIX,

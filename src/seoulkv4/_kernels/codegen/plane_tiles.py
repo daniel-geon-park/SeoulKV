@@ -3,23 +3,30 @@
 from seoulkv4._spec import TilePlan
 
 
-def plane_order(dim):
+def plane_order(dim, bits=2):
     """Q source indices matching compact_plane, followed by inactive padding."""
     import torch
 
     t = TilePlan(dim).tiles
-    words = torch.arange(dim).view(2 * t, 16)
-    # Keep the low 2*t fields per word. Rotate the remaining fields from
-    # 2*(8-t)-word groups into the unused lanes at the right of the face.
-    out = words[:, :2*t]
+    if bits not in (2, 4):
+        raise ValueError("only 2-bit and 4-bit planes are supported")
+    lanes = 8 * bits
+    live = 4 * t // bits
+    words = torch.arange(dim).view(t * bits, 32 // bits)
+    # Keep the low 4*t/bits fields per word. Rotate the remaining fields from
+    # groups of adjacent words into the unused lanes at the right of the face.
+    out = words[:, :live]
     if t < 8:
-        tail = 2 * (8 - t)
-        extra = words[:, 2*t:].reshape(-1, tail, tail)
-        out = torch.cat((out, extra.transpose(0, 1).reshape(tail, 2*t)))
+        gap = lanes - len(words)
+        extra = words[:, live:].reshape(-1, gap, 32 // bits - live)
+        out = torch.cat((out, extra.transpose(0, 1).reshape(gap, live)))
     return torch.cat((out.T.flatten(), torch.arange(dim, 256)))
 
 
 COMPACT_PLANE = r"""
+// Full Dst holds eight FP32 tiles. Reserve two inputs, then use one
+// batch whenever all outputs fit or two equal batches otherwise.
+#define SKV4_EXPAND_TILES (SKV4_TILES / ((SKV4_TILES + 5) / 6))
 #ifdef TRISC_MATH
 #include "sfpi.h"
 namespace ckernel::sfpu {
