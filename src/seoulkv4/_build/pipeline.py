@@ -11,7 +11,7 @@ from seoulkv4._spec import CellSpec, IndexSpec
 
 
 def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
-    context = int(k.shape[-2])
+    context, dim = tuple(k.shape)[-2:]
     n = context - sink - local
     logger = logging.getLogger(__name__)
     start = perf_counter()
@@ -70,8 +70,13 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         else:
             at = perf_counter()
             ids = layer_ids(
-                tt, device, [part.plan for part in pending],
-                keys=n, leaves=nc, seed=seed, queue=queue,
+                tt,
+                device,
+                [part.plan for part in pending],
+                keys=n,
+                leaves=nc,
+                seed=seed,
+                queue=queue,
             )
             bulk = leaf_replay.fit_layer(
                 tt, device, pending, ids, nc, sink, queue=queue
@@ -129,6 +134,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
             seed_cores=seed_cores,
             inverse=inverse,
             group_companion=histogram_program,
+            dim=dim,
             queue=queue,
         )
         del next_seeds, histogram_program
@@ -144,6 +150,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
             context=context,
             head=head,
             histogram=histogram,
+            dim=dim,
             queue=queue,
         )
         times[f"head{head}_packing"] = perf_counter() - at
@@ -172,7 +179,9 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     times["total"] = perf_counter() - start
     logger.info("complete device build: %.3fs", times["total"])
     return (
-        IndexSpec(tuple(specs), tuple(stats), backend="tt-metal", seed=seed),
+        IndexSpec(
+            tuple(specs), tuple(stats), backend="tt-metal", seed=seed, head_dim=dim
+        ),
         buffers,
         times,
     )

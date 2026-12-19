@@ -18,6 +18,7 @@ def prepack_scale_tiles(scales):
     """Immutable FP32 tile bytes, one contiguous 32-KiB page per GQA group."""
     tiles = torch.zeros(4, 8, 4, 16, 16, dtype=torch.float32)
     # TT tile faces: top-left, top-right, bottom-left, bottom-right.
+    scales = torch.nn.functional.pad(scales, (0, 256 - scales.shape[-1]), value=1e-9)
     rows = scales.float().reshape(4, 8, 2, 16)
     tiles[:, :, :2, :4, :] = rows[:, :, :, None, :]
     return tiles.contiguous().view(torch.uint8).reshape(4, 32768)

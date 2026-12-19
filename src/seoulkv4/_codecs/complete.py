@@ -65,8 +65,16 @@ def _restore(value, archive):
     return value
 
 
+COMPACT = 8
+
+
 def dump(path, cells, metadata, payload):
-    arrays = _archive_arrays(cells, metadata, version=VERSION)
+    dim = cells[0]["centroids"].shape[-1]
+    if dim != 256:
+        metadata = dict(metadata, head_dim=dim)
+    arrays = _archive_arrays(
+        cells, metadata, version=VERSION if dim == 256 else COMPACT
+    )
     meta = json.loads(str(arrays["metadata"]))
     meta["payload"] = _flatten(payload, arrays)
     meta["record_codec"] = "fp8-e4m3fn-ftz-saturate-v1"
@@ -94,14 +102,17 @@ def load(path):
             raise LegacyIndexError(
                 "Stage-I-only archive: use SeoulKV4Index.from_legacy(path, k, v)"
             )
-        if (
-            (meta.get("version"), meta.get("layout"))
-            not in ((5, None), (VERSION, CENTROID_LAYOUT))
-            or meta.get("record_codec") != "fp8-e4m3fn-ftz-saturate-v1"
-        ):
+        if (meta.get("version"), meta.get("layout")) not in (
+            (5, None),
+            (VERSION, CENTROID_LAYOUT),
+            (COMPACT, CENTROID_LAYOUT),
+        ) or meta.get("record_codec") != "fp8-e4m3fn-ftz-saturate-v1":
             raise ValueError("unsupported complete index format")
         payload = _restore(meta["payload"], archive)
         if meta["version"] == 5:
             interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
+    dim = meta.get("head_dim") if meta["version"] == COMPACT else 256
+    if any(c["centroids"].shape[-1] != dim for c in cells):
+        raise ValueError("complete archive head dimension mismatch")
     return cells, meta, payload

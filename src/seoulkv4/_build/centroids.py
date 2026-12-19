@@ -35,6 +35,7 @@ def build(
     device,
     source,
     *,
+    dim=256,
     next_seeds=None,
     seed_cores=0,
     inverse=None,
@@ -55,7 +56,7 @@ def build(
         dict(source=source, rows=rows, ranges=ranges),
         queue=queue,
         pages=dict(source=512, rows=256, ranges=256),
-        scalars={},
+        scalars=dict(dim=dim),
         jobs=row_jobs,
         writer_jobs=row_jobs,
         compute=centroid_sfpu.ROW_COMPUTE,
@@ -82,14 +83,17 @@ def build(
         queue.status("centroids", status)
     elif read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
+    from seoulkv4._spec import page_bytes
+
+    lower_page = page_bytes(dim // 4)
     upper_groups = (nc + 63) // 64 * 2
     coarse = dict(
-        upper=allocate(tt, device, upper_groups // 2, 4096, tt.uint8, l1=True),
+        upper=allocate(tt, device, upper_groups // 2, 16 * dim, tt.uint8, l1=True),
         scales=allocate(tt, device, upper_groups, 64, tt.uint8, l1=True),
         residual=allocate(tt, device, upper_groups, 64, tt.uint8, l1=True),
     )
     fine = dict(
-        lower=allocate(tt, device, nc, 64, tt.uint8),
+        lower=allocate(tt, device, nc * (dim // 4) // lower_page, lower_page, tt.uint8),
         tables=allocate(tt, device, ((nc // 32 + 15) // 16), 64, tt.uint8, l1=True),
     )
     tensors = dict(
@@ -112,18 +116,18 @@ def build(
             rows=256,
             ranges=256,
             permutation=64,
-            upper=4096,
+            upper=16 * dim,
             scales=64,
             residual=64,
-            lower=64,
+            lower=lower_page,
             tables=64,
         ),
-        scalars=dict(nc=nc, upper_groups=upper_groups),
+        scalars=dict(nc=nc, upper_groups=upper_groups, dim=dim, page=lower_page),
         jobs=[
             dict(job, live=min(job["last"], nc // 32))
             for job in jobs(device, groups, workers=grid.x * grid.y)
         ],
-        compute=centroid_sfpu.GROUP_COMPUTE,
+        compute=f"#define SKV4_DIM {dim}\n" + centroid_sfpu.GROUP_COMPUTE,
         compute_cbs=centroid_sfpu.buffers(tt),
         compute_uses_jobs=True,
         companion=group_companion,

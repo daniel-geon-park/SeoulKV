@@ -34,6 +34,17 @@ for (uint32_t c = first; c < last; c += 8) {
     for (uint32_t j = 0; j < 8; ++j)
         noc_async_read(get_noc_addr(c+j, source), tile + 512*j, 512);
     noc_async_read_barrier();
+    constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_DIM)/32;
+    if constexpr (width < 8) {
+        // Widen 16 stripes before SFPU row packing changes the word order.
+        // Gaps only duplicate live values or contain zero, preserving maxima.
+        for (uint32_t j = 0; j < 8; ++j) {
+            auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile + 512*j);
+            for (uint32_t stripe = 16; stripe-- > 1; )
+                for (uint32_t i = width; i-- > 0; )
+                    row[8*stripe+i] = row[width*stripe+i];
+        }
+    }
     cb_push_back(in, 1);
 }
 #else
@@ -198,6 +209,8 @@ const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 const uint32_t upper_groups = get_compile_time_arg_val(BUILD_CT_UPPER_GROUPS);
 constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
+constexpr uint32_t plane = dim/4, group_rows = get_compile_time_arg_val(BUILD_CT_PAGE)/plane;
 constexpr uint32_t order_off = 0, range_off = 128, rn_off = 192;
 constexpr uint32_t scale_off = rn_off + 64, table_off = scale_off + 64;
 auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + order_off);
@@ -251,11 +264,11 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
             auto norms = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(result + 2048);
             for (uint32_t j = 0; j < 16; ++j) {
                 rn[r+j] = norms[64*(j/4) + 16*(j%4)] >> 16;
-                noc_async_write(result + 64*j, get_noc_addr(32*g+r+j, lower), 64);
+                noc_async_write(result + 64*j, get_noc_addr((32*g+r+j)/group_rows, lower) + j%group_rows*plane, plane);
             }
-            for (uint32_t k = 0; k < 4; ++k)
+            for (uint32_t k = 0; k < dim/64; ++k)
                 noc_async_write(result + 1024 + k*256, get_noc_addr(g/2, upper)
-                    + (g%2)*2048 + 512*k + 16*r, 256);
+                    + (g%2)*8*dim + 512*k + 16*r, 256);
             noc_async_write_barrier();
             cb_pop_front(out, 1);
         }
@@ -264,8 +277,8 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
     } else if (g < upper_groups) {
         // At most one padded half-page per head.
         static_assert(MEM_ZEROS_SIZE >= 512);
-        for (uint32_t d = 0; d < 2048; d += 512)
-            noc_async_write(MEM_ZEROS_BASE, get_noc_addr(g/2, upper) + 2048 + d, 512);
+        for (uint32_t d = 0; d < 8*dim; d += 512)
+            noc_async_write(MEM_ZEROS_BASE, get_noc_addr(g/2, upper) + 8*dim + d, 512);
         scale[0] = 0;
     }
     if (g < upper_groups) {
@@ -364,10 +377,13 @@ GROUP_COMPUTE = (
         vFloat c = sfpi::dst_reg[i+2], d = sfpi::dst_reg[i+3];
         #pragma GCC unroll 8
         for (uint32_t j = 0; j < 8; ++j) {
-            sum = sum + a;
-            sum = sum + b;
-            sum = sum + c;
-            sum = sum + d;
+            // A mid-rise zero is nonzero. Only live quartets contribute.
+            if (j % 4 < SKV4_DIM / 64) {
+                sum = sum + a;
+                sum = sum + b;
+                sum = sum + c;
+                sum = sum + d;
+            }
             sum = sfpi::subvec_shflror1(sum);
         }
     }

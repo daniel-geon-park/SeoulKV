@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
+from seoulkv4._spec import HEAD_DIMS
+
 VERSION = 3
 _INDEX_VERSION = 4
 COMPLETE_VERSION = 7
@@ -98,9 +100,9 @@ def expand_lists(cell, selected):
 def validate_static_cell(c):
     """Check the index without requiring any fixture-only query fields."""
     nc, d = c["centroids"].shape
-    assert d == 256 and 0 < c["p"] <= min(nc, 1536)
+    assert d in HEAD_DIMS and 0 < c["p"] <= min(nc, 1536)
     assert torch.isfinite(c["centroids"]).all()
-    assert c["upper"].shape == c["lower"].shape == (nc, 64)
+    assert c["upper"].shape == c["lower"].shape == (nc, d // 4)
     assert c["coarse2"].shape == c["coarse_odd"].shape == (nc, d)
     assert c["coarse_residual_norm"].shape == (nc,)
     assert torch.isfinite(c["coarse_residual_norm"]).all()
@@ -132,7 +134,7 @@ def _load_archive(path, *, allow_index):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"]))
         version = meta["version"]
-        if version not in (1, 2, VERSION, _INDEX_VERSION, 5, COMPLETE_VERSION):
+        if version not in (1, 2, VERSION, _INDEX_VERSION, 5, COMPLETE_VERSION, 8):
             raise ValueError("unsupported Stage-I fixture version")
         static = version >= _INDEX_VERSION
         if static and not allow_index:
@@ -240,9 +242,9 @@ def encode_group_scale_cell(cell, group=GROUP_SCALE_SIZE):
     original = source.get("coarse_centroids", source["centroids"])
     centroids = original.float()
     nc, d = centroids.shape
-    if d != 256 or nc % group:
+    if d not in HEAD_DIMS or nc % group:
         raise ValueError(
-            f"group-scale cell requires [multiple of {group},256], got {tuple(centroids.shape)}"
+            f"group-scale cell requires [multiple of {group},D], got {tuple(centroids.shape)}"
         )
 
     # Stable ordering keeps equal-range clusters deterministic and makes the

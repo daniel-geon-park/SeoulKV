@@ -13,7 +13,7 @@ import torch
 import numpy as np
 
 from seoulkv4 import _payload
-from seoulkv4._spec import IndexSpec
+from seoulkv4._spec import HEAD_DIMS, IndexSpec
 from seoulkv4._codecs import complete, native
 from seoulkv4._codecs.index import (
     QUERY_FIELDS,
@@ -90,18 +90,21 @@ class SeoulKV4Index:
         self._nprobe_source = metadata.get("nprobe_source")
         self._payload = payload
         self._spec = IndexSpec.from_host(self._cells, payload)
+        d = self._spec.head_dim
+        if any(c["centroids"].shape[-1] != d for c in self._cells):
+            raise ValueError("inconsistent head dimensions")
         context = self._zones.context
         if payload["kv8"].dtype != torch.uint8 or tuple(payload["kv8"].shape) != (
             4,
             1,
             context,
-            512,
+            2 * d,
         ):
             raise ValueError("invalid FP8 attention record payload")
         for name, shape, dtype in (
-            ("scales", (4, 256), torch.float32),
-            ("residual2", (4 * context, 64), torch.uint8),
-            ("residual4", (4 * context, 128), torch.uint8),
+            ("scales", (4, d), torch.float32),
+            ("residual2", (4 * context, d // 4), torch.uint8),
+            ("residual4", (4 * context, d // 2), torch.uint8),
         ):
             if tuple(payload[name].shape) != shape or payload[name].dtype != dtype:
                 raise ValueError(f"invalid static payload: {name}")
@@ -112,7 +115,7 @@ class SeoulKV4Index:
         self._bound_cache = {}
         self._build_report = None
         self._inspection = None
-        self._format_version = complete.VERSION
+        self._format_version = complete.VERSION if d == 256 else complete.COMPACT
         self._borrowers = 0
         self._append_owner = False
         self._closed = False
@@ -144,7 +147,7 @@ class SeoulKV4Index:
         obj._bound_cache = {}
         obj._build_report = None
         obj._inspection = None
-        obj._format_version = native.VERSION
+        obj._format_version = native.VERSION if spec.head_dim == 256 else native.COMPACT
         obj._borrowers = 0
         obj._append_owner = False
         obj._closed = False
@@ -164,7 +167,7 @@ class SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
         with np.load(path, allow_pickle=False) as archive:
             version = json.loads(str(archive["metadata"])).get("version")
-        if version == native.VERSION:
+        if version in (native.VERSION, native.COMPACT):
             spec, payload = native.load(path)
             if nprobe is not None:
                 probes = _probe_counts(nprobe, min(c.ncentroids for c in spec.cells))
@@ -212,7 +215,7 @@ class SeoulKV4Index:
     def dump(self, path: str | Path) -> None:
         """Save all summaries and FP8 K/V, without requiring original inputs."""
         self._require_open()
-        if self._format_version == native.VERSION:
+        if self._format_version in (native.VERSION, native.COMPACT):
             native.dump(path, self._spec, self._host_payload())
             return
         complete.dump(
@@ -294,16 +297,20 @@ class SeoulKV4Index:
     @staticmethod
     def _validate_device_kv(tt, k, v):
         if not isinstance(k, tt.Tensor) or not isinstance(v, tt.Tensor):
-            raise ValueError("expected device TTNN BF16 K/V [4,T,256]")
+            raise ValueError(
+                "expected device TTNN BF16 K/V [4,T,D] for D in (128, 192, 256)"
+            )
         if (
             k.dtype != tt.bfloat16
             or v.dtype != tt.bfloat16
             or len(k.shape) != 3
             or k.shape[0] != 4
-            or k.shape[-1] != 256
+            or k.shape[-1] not in HEAD_DIMS
             or tuple(v.shape) != tuple(k.shape)
         ):
-            raise ValueError("expected matching device TTNN BF16 K/V [4,T,256]")
+            raise ValueError(
+                "expected matching device TTNN BF16 K/V [4,T,D] for D in (128, 192, 256)"
+            )
         for tensor in (k, v):
             if not tt.is_tensor_storage_on_device(tensor) or not tensor.is_allocated():
                 raise ValueError("TTNN K/V require allocated device storage")
@@ -324,9 +331,11 @@ class SeoulKV4Index:
             and k.dtype == torch.bfloat16
             and k.ndim == 3
             and k.shape[0] == 4
-            and k.shape[2] == 256
+            and k.shape[2] in HEAD_DIMS
         ):
-            raise ValueError("expected CPU BF16 post-RoPE K [4,T,256]")
+            raise ValueError(
+                "expected CPU BF16 post-RoPE K [4,T,D] for D in (128, 192, 256)"
+            )
         if not (
             isinstance(v, torch.Tensor)
             and v.device == k.device
@@ -398,7 +407,9 @@ class SeoulKV4Index:
 
     def _runtime_cells(self):
         self._require_open()
-        return [c.runtime() for c in self._spec.cells]
+        return [
+            dict(c.runtime(), head_dim=self._spec.head_dim) for c in self._spec.cells
+        ]
 
     def _posting_bound(self, slot, limit):
         from seoulkv4._kernels.stage15.seoulkv4_stage15_distributed_ingest import (
@@ -456,8 +467,8 @@ class SeoulKV4Index:
         # Builders need CPU shape witnesses only when external Q/norm operands
         # are supplied. Device-first initialization must never read back Q.
         if q is None:
-            q = torch.zeros((1, 1, 16, 256), dtype=torch.bfloat16)
-        queries = q.reshape(4, 4, 256)
+            q = torch.zeros((1, 1, 16, self._spec.head_dim), dtype=torch.bfloat16)
+        queries = q.reshape(4, 4, self._spec.head_dim)
         cells, _ = self._reference_bundle()
         return [
             dict(
@@ -482,6 +493,7 @@ class SeoulKV4Index:
             "key_hashes": [cell.key_hash for cell in self._spec.cells],
             "nprobe_source": self._nprobe_source,
             "complete": True,
+            "head_dim": self._spec.head_dim,
             "build_backend": self._spec.backend,
             "build_seed": self._spec.seed,
             "build_seconds": self._build_report,

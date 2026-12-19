@@ -20,6 +20,7 @@ from seoulkv4._spec import CellSpec, IndexSpec
 from seoulkv4._native import posting_bounds, posting_entries
 
 VERSION = 6
+COMPACT = 9
 RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
 
 
@@ -61,10 +62,11 @@ def validate(spec, payload):
             raise ValueError(f"invalid native tensor: expected {shape}/{dtype}")
 
     t = first.context
+    dim = spec.head_dim
     tensor(payload["query_scales"], (4, 32768), torch.uint8)
-    tensor(payload["residual2"], (4 * t, 64), torch.uint8)
-    tensor(payload["residual4"], (4 * t, 128), torch.uint8)
-    tensor(payload["kv8"], (4, 1, t, 512), torch.uint8)
+    tensor(payload["residual2"], (4 * t, dim // 4), torch.uint8)
+    tensor(payload["residual4"], (4 * t, dim // 2), torch.uint8)
+    tensor(payload["kv8"], (4, 1, t, 2 * dim), torch.uint8)
     if not torch.isfinite(payload["kv8"].view(torch.float8_e4m3fn).float()).all():
         raise ValueError("nonfinite FP8 records")
     from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
@@ -73,7 +75,7 @@ def validate(spec, payload):
     scales = (
         packet.view(torch.float32)
         .reshape(4, 8, 4, 16, 16)[:, :, :2, 0, :]
-        .reshape(4, 256)
+        .reshape(4, 256)[:, :dim]
     )
     if not torch.isfinite(scales).all() or (scales <= 0).any():
         raise ValueError("invalid raw key scales")
@@ -112,10 +114,10 @@ def validate(spec, payload):
         padded = (nc + 63) // 64 * 64
         if set(co) != {"upper", "scales", "residual"} or set(fi) != {"lower", "tables"}:
             raise ValueError("invalid native centroid buffers")
-        tensor(co["upper"], (padded // 64, 4096), torch.uint8)
+        tensor(co["upper"], (padded // 64, dim * 16), torch.uint8)
         tensor(co["scales"], (padded // 32, 64), torch.uint8)
         tensor(co["residual"], (padded // 32, 64), torch.uint8)
-        tensor(fi["lower"], (nc, 64), torch.uint8)
+        tensor(fi["lower"], (nc, dim // 4), torch.uint8)
         tensor(fi["tables"], ((nc // 32 + 15) // 16, 64), torch.uint8)
         for x in (
             co["scales"].view(torch.float32),
@@ -144,10 +146,15 @@ def validate(spec, payload):
             or (d[:, 0] >= pages).any()
             or (d[:, 1] % 64).any()
             or (d[:, 1] + size > page_bytes).any()
-            or not torch.equal(size, ((8 * count + 63) // 64) * 64 + count * 64)
+            or not torch.equal(
+                size,
+                ((8 * count + 63) // 64) * 64 + ((count * (dim // 4) + 63) // 64) * 64,
+            )
             or int(count.sum()) != 2 * (info.r1 - info.r0)
         ):
             raise ValueError("invalid native posting descriptors")
+        if stats.get("prefix_bytes", 64) != dim // 4:
+            raise ValueError("posting width mismatch")
         linear = d[:, 0] * page_bytes + d[:, 1]
         if (linear[1:] < linear[:-1] + size[:-1]).any():
             raise ValueError("overlapping posting blocks")
@@ -178,12 +185,14 @@ def dump(path, spec, payload):
     validate(spec, payload)
     arrays = {}
     meta = dict(
-        version=VERSION,
+        version=VERSION if spec.head_dim == 256 else COMPACT,
         layout=LAYOUT,
         record_codec=RECORD_CODEC,
         spec=asdict(spec),
         payload=_flatten(payload, arrays),
     )
+    if spec.head_dim == 256:
+        meta["spec"].pop("head_dim")
     arrays["metadata"] = np.array(json.dumps(meta))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,7 +214,7 @@ def load(path):
         with np.load(path, allow_pickle=False) as archive:
             meta = json.loads(str(archive["metadata"]))
             if (
-                meta.get("version") != VERSION
+                meta.get("version") not in (VERSION, COMPACT)
                 or meta.get("record_codec") != RECORD_CODEC
                 or meta.get("layout") not in (LAYOUT, LEGACY_CENTROID_LAYOUT)
             ):
@@ -216,6 +225,7 @@ def load(path):
                 tuple(raw["postings"]),
                 raw["backend"],
                 raw.get("seed"),
+                raw["head_dim"] if meta["version"] == COMPACT else 256,
             )
             payload = _restore(meta["payload"], archive)
         validate(spec, payload)

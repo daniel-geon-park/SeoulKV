@@ -18,10 +18,10 @@ class LayerSequence:
         self.manifests = []
         self.trace = None
 
-    def postings(self, status, nc, total):
+    def postings(self, status, nc, total, dim=256):
         self.status("postings", status)
         live = {}
-        self.manifests.append((nc, total, live))
+        self.manifests.append((nc, total, live, dim))
         return live
 
     def status(self, kind, tensor):
@@ -81,8 +81,8 @@ class LayerSequence:
                 if values[offset + 3] != 1:
                     raise CapacityMiss("unbounded Leaf placement")
             elif kind == "postings":
-                nc, total, live = next(manifests)
-                stats = postings.manifest(nc, values[offset : offset + 16])
+                nc, total, live, dim = next(manifests)
+                stats = postings.manifest(nc, values[offset : offset + 16], dim)
                 if stats["memberships"] != total or not stats["pages"]:
                     raise ValueError("invalid posting dimensions")
                 if (

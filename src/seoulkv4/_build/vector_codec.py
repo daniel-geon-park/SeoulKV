@@ -28,6 +28,10 @@ ENCODE = (
     HEADER
     + f"#define CODEC_READER {int(BuildCB.SCRATCH)}\n"
     + r"""
+constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
+constexpr uint32_t plane = dim/4;
+constexpr uint32_t rows2 = get_compile_time_arg_val(BUILD_CT_P2)/plane;
+constexpr uint32_t rows4 = get_compile_time_arg_val(BUILD_CT_P4)/(2*plane);
 const uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t r1 = get_compile_time_arg_val(BUILD_CT_R1);
@@ -64,8 +68,13 @@ for (uint32_t start = first; start < last; start += 4) {
     const uint32_t ptr = get_write_ptr(SKV4_CB_INPUT);
     for (uint32_t j = 0; j < count; ++j) {
         const uint32_t row = head * context + start + j;
-        noc_async_read(get_noc_addr(row, keys), ptr + j*1024, 512);
-        noc_async_read(get_noc_addr(row, values), ptr + j*1024 + 512, 512);
+        noc_async_read(get_noc_addr(row, keys), ptr + j*1024, 2*dim);
+        noc_async_read(get_noc_addr(row, values), ptr + j*1024 + 512, 2*dim);
+        if constexpr (dim < 256) {
+            // Internal SFPU tiles and Lloyd scratch have a fixed width.
+            auto buf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr + j*1024);
+            for (uint32_t t = dim/2; t < 128; ++t) buf[t] = buf[t+128] = 0;
+        }
     }
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_INPUT, 1);
@@ -87,10 +96,10 @@ for (uint32_t start = first; start < last; start += 4) {
         auto out = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(output + j*1024);
         uint32_t bad_key = 0;
         #pragma GCC unroll 4
-        for (uint32_t g = 0; g < 64; ++g) {
+        for (uint32_t g = 0; g < plane; ++g) {
             const uint32_t k = out[2*g], v = out[128 + 2*g], code = out[2*g+1];
             record[g] = v;
-            record[64+g] = k;
+            record[plane+g] = k;
             top[g] = code >> 24;
             mid[g] = code >> 16;
             low[g] = code;
@@ -100,10 +109,10 @@ for (uint32_t start = first; start < last; start += 4) {
         }
         invalid |= bad_key;
         const uint32_t row = head * context + start + j;
-        noc_async_write(row_base, get_noc_addr(row, prefix), 64);
-        noc_async_write(row_base + 64, get_noc_addr(row, residual2), 64);
-        noc_async_write(row_base + 128, get_noc_addr(row, residual4), 128);
-        noc_async_write(row_base + 256, get_noc_addr(row, kv8), 512);
+        noc_async_write(row_base, get_noc_addr(row, prefix), plane);
+        noc_async_write(row_base + 64, get_noc_addr(row/rows2, residual2) + (row%rows2)*plane, plane);
+        noc_async_write(row_base + 128, get_noc_addr(row/rows4, residual4) + (row%rows4)*2*plane, 2*plane);
+        noc_async_write(row_base + 256, get_noc_addr(row, kv8), 2*dim);
         const uint32_t i = start + j;
         if (i >= r0 && i < r1) {
             // Deferred validation must never feed a NaN to Lloyd selection.

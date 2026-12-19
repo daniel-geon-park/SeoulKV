@@ -108,7 +108,7 @@ for(uint32_t c=0;c<nc;++c) {
     const uint32_t run=count[c];
     off[c]=total;
     total+=run;
-    uint32_t bytes=((run*8+63)/64)*64+run*64;
+    uint32_t bytes=((run*8+63)/64)*64+((run*get_compile_time_arg_val(BUILD_CT_PLANE)+63)/64)*64;
     if(run>max_count)max_count=run;
     if(bytes>max_block)max_block=bytes;
     sum_block+=bytes;
@@ -124,7 +124,7 @@ if(total!=2*n)error|=2;
 noc_async_write(base+65536+nc*4,get_noc_addr(0,offsets),(nc+16)*4);
 uint32_t page_bytes=max_block>16384?max_block:16384,page=0,at=0;
 for(uint32_t c=0;c<nc;++c) {
-    uint32_t num=count[c],bytes=((num*8+63)/64)*64+num*64;
+    uint32_t num=count[c],bytes=((num*8+63)/64)*64+((num*get_compile_time_arg_val(BUILD_CT_PLANE)+63)/64)*64;
     if(at+bytes>page_bytes){++page;at=0;}
     uint32_t j=(c%4)*4;packet[j]=page;packet[j+1]=at;packet[j+2]=num;packet[j+3]=bytes;at+=bytes;
     if(c%4==3){noc_async_write(temp,get_noc_addr(c/4,descriptors),64);noc_async_write_barrier();}
@@ -224,7 +224,7 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
     for(uint32_t j=0;j<n;++j) {
         noc_async_read(get_noc_addr(start+j,entries),base+128,64);noc_async_read_barrier();
         noc_async_read(get_noc_addr(head*context+entry[0],prefix),base+256,64);noc_async_read_barrier();
-        noc_async_write(base+256,get_noc_addr(page,pages)+prefix_at+j*64,64);noc_async_write_barrier();
+        noc_async_write(base+256,get_noc_addr(page,pages)+prefix_at+j*get_compile_time_arg_val(BUILD_CT_PLANE),get_compile_time_arg_val(BUILD_CT_PLANE));noc_async_write_barrier();
     }
 }
 """
@@ -279,6 +279,7 @@ def build(
     r0,
     context,
     head,
+    dim=256,
     histogram=None,
     queue=None,
 ):
@@ -332,18 +333,18 @@ def build(
             status=64,
         ),
         queue=queue,
-        scalars=dict(nc=nc, workers=nw, n=n),
+        scalars=dict(nc=nc, workers=nw, n=n, plane=dim // 4),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
     if queue is None:
         stat = read_control(tt, status, 16)
-        stats = manifest(nc, stat)
+        stats = manifest(nc, stat, dim)
         page_bytes, npages, total = stat[3:6]
         guard, guard_pages, limits = {}, {}, {}
     else:
         page_bytes, npages, total = PAGE_BYTES, PAGE_LIMIT, 2 * n
-        stats = queue.postings(status, nc, total)
+        stats = queue.postings(status, nc, total, dim)
         guard, guard_pages = dict(status=status), dict(status=64)
         limits = dict(fixed_bytes=page_bytes, limit=npages)
     entries = allocate(tt, device, total, 16, tt.uint32)
@@ -402,13 +403,15 @@ def build(
             **guard_pages,
         ),
         queue=queue,
-        scalars=dict(page_bytes=page_bytes, context=context, head=head, **limits),
+        scalars=dict(
+            page_bytes=page_bytes, context=context, head=head, plane=dim // 4, **limits
+        ),
         jobs=jobs(device, nc),
     )
     return dict(descriptors=descriptors, pages=pages), bounds, stats
 
 
-def manifest(nc, stat):
+def manifest(nc, stat, dim=256):
     if stat[0]:
         raise ValueError("invalid spill-2 membership or count total")
     _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]
@@ -420,11 +423,12 @@ def manifest(nc, stat):
         page_bytes=page_bytes,
         pages=npages,
         descriptor_t1_bytes=nc * 16,
-        prefix_t2_bytes=total * 64,
+        prefix_t2_bytes=total * (dim // 4),
         token_id_t2_bytes=total * 4,
         mate_t2_bytes=total * 4,
-        id_padding_t2_bytes=sum_block - total * 72,
+        id_padding_t2_bytes=sum_block - total * (dim // 4 + 8),
         page_padding_t2_bytes=npages * page_bytes - sum_block,
         allocated_t2_bytes=npages * page_bytes,
         posting_metadata_bytes=8,
+        **({"prefix_bytes": dim // 4} if dim != 256 else {}),
     )

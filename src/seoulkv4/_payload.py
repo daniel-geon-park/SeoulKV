@@ -2,6 +2,8 @@
 
 import torch
 
+from seoulkv4._spec import page_bytes
+
 from seoulkv4._codecs.keys import _stage15_key_codec, encode_planes
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import pack_cluster_blocks
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
@@ -13,7 +15,8 @@ from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
 def coarse_arrays(cell):
     nc = len(cell["upper"])
     padded = (nc + 63) // 64 * 64
-    upper = torch.zeros(padded, 64, dtype=torch.uint8)
+    width = cell["upper"].shape[-1]
+    upper = torch.zeros(padded, width, dtype=torch.uint8)
     upper[:nc] = cell["upper"]
     scale = torch.zeros(padded, dtype=torch.float32)
     scale[:nc] = cell["scale"].float() / 4
@@ -25,7 +28,7 @@ def coarse_arrays(cell):
     residual = torch.zeros(padded, dtype=torch.bfloat16)
     residual[:nc] = cell["coarse_residual_norm"].bfloat16()
     return {
-        "upper": prepack_upper(upper).reshape(-1, 4096),
+        "upper": prepack_upper(upper).reshape(-1, 64 * width),
         "scales": scales.view(torch.uint8).reshape(-1, 64),
         "residual": residual.view(torch.uint8).reshape(-1, 64),
     }
@@ -54,13 +57,13 @@ def build(cells, k, v):
 
     codec = _stage15_key_codec(k)
     planes = encode_planes(codec, 1, 4)
-    prefix = planes.pop("prefix2_token").reshape(4, k.shape[1], 64)
+    prefix = planes.pop("prefix2_token").reshape(4, k.shape[1], k.shape[-1] // 4)
     packs = [
         pack_cluster_blocks(c, p, include_mates=True) for c, p in zip(cells, prefix)
     ]
     # Store canonical E4M3 bytes, without retaining original BF16 K/V. Clamp
     # explicitly to match TT-Metal's saturating finite float8 conversion.
-    records = torch.empty((4, 1, k.shape[1], 512), dtype=torch.uint8)
+    records = torch.empty((4, 1, k.shape[1], k.shape[-1] * 2), dtype=torch.uint8)
     for h in range(4):
         for start in range(0, k.shape[1], 4096):
             stop = min(start + 4096, k.shape[1])
@@ -89,14 +92,18 @@ def upload(tt, device, payload):
             memory_config=tt.DRAM_MEMORY_CONFIG if dram else tt.L1_MEMORY_CONFIG,
         )
 
-    context = payload["kv8"].shape[2]
+    width = payload["kv8"].shape[-1] // 8
     buffers = {
         "query_scales": tensor(payload["query_scales"], tt.uint8),
         "residual2": tensor(
-            payload["residual2"].reshape(1, 1, 4 * context, 64), tt.uint8, dram=True
+            payload["residual2"].reshape(1, 1, -1, page_bytes(width)),
+            tt.uint8,
+            dram=True,
         ),
         "residual4": tensor(
-            payload["residual4"].reshape(1, 1, 4 * context, 128), tt.uint8, dram=True
+            payload["residual4"].reshape(1, 1, -1, page_bytes(2 * width)),
+            tt.uint8,
+            dram=True,
         ),
         "kv8": fp8_from_bytes(tt, device, payload["kv8"]),
         "coarse": [
@@ -105,7 +112,11 @@ def upload(tt, device, payload):
         ],
         "fine": [
             {
-                name: tensor(value, tt.uint8, dram=name == "lower")
+                name: tensor(
+                    value.reshape(-1, page_bytes(width)) if name == "lower" else value,
+                    tt.uint8,
+                    dram=name == "lower",
+                )
                 for name, value in row.items()
             }
             for row in payload["fine"]
@@ -129,13 +140,14 @@ def reference_prefix(cells, payload):
     """Explicit debug-only reconstruction from stored cluster blocks."""
     from seoulkv4._native import posting_entries
 
-    out = torch.zeros(4, cells[0]["context"], 64, dtype=torch.uint8)
+    width = payload["kv8"].shape[-1] // 8
+    out = torch.zeros(4, cells[0]["context"], width, dtype=torch.uint8)
     for h, (cell, pack) in enumerate(zip(cells, payload["postings"])):
         _, ids, _, _, starts = posting_entries(pack)
         flat = pack["pages"].flatten()
         # Bound the expanded indexing workspace for 128K+ explicit inspection.
         for first in range(0, len(ids), 8192):
             stop = first + 8192
-            at = starts[first:stop, None] + torch.arange(64)
+            at = starts[first:stop, None] + torch.arange(width)
             out[h, ids[first:stop]] = flat[at]
     return out

@@ -1,24 +1,26 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
+from seoulkv4._spec import page_bytes
 from seoulkv4._build import vector_codec
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
 
 UNTILE = r"""
+constexpr uint32_t dim=get_compile_time_arg_val(BUILD_CT_DIM);
 const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT),blocks=(context+31)/32;
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto tiles=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
 auto rows=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+16384);
 for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUILD_RT_LAST);++b) {
-    for(uint32_t t=0;t<8;++t)noc_async_read(get_noc_addr(b*8+t,source),base+t*2048,2048);
+    for(uint32_t t=0;t<dim/32;++t)noc_async_read(get_noc_addr(b*(dim/32)+t,source),base+t*2048,2048);
     noc_async_read_barrier();
     const uint32_t head=b/blocks,first=(b%blocks)*32;
     for(uint32_t r=0;r<32 && first+r<context;++r) {
-        for(uint32_t d=0;d<256;++d) {
+        for(uint32_t d=0;d<dim;++d) {
             const uint32_t face=(r/16)*2+(d%32)/16;
             rows[r*256+d]=tiles[(d/32)*1024+face*256+(r%16)*16+d%16];
         }
-        noc_async_write(base+16384+r*512,get_noc_addr(head*context+first+r,output),512);
+        noc_async_write(base+16384+r*512,get_noc_addr(head*context+first+r,output),dim*2);
     }
     noc_async_write_barrier();
 }
@@ -27,17 +29,17 @@ for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUI
 
 def row_storage(tt, device, source):
     """Reorder BF16 words without PACK's signed-zero canonicalization."""
-    context = int(source.shape[-2])
+    context, dim = tuple(source.shape)[-2:]
     if source.layout == tt.ROW_MAJOR_LAYOUT:
-        return tt.reshape(source, (4 * context, 256))
-    out = allocate(tt, device, 4 * context, 256, tt.bfloat16)
+        return tt.reshape(source, (4 * context, dim))
+    out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
     launch(
         tt,
         device,
         UNTILE,
         dict(source=source, output=out),
-        pages=dict(source=2048, output=512),
-        scalars=dict(context=context),
+        pages=dict(source=2048, output=dim * 2),
+        scalars=dict(context=context, dim=dim),
         jobs=parallel_jobs(device, 4 * ((context + 31) // 32)),
     )
     return out
@@ -48,17 +50,18 @@ def _coordinate_max(tt, keys, context, *, retain=None):
     # Each width tile is independent. Four splits per head expose 128 work
     # items at 128K. Avoid splitting across head boundaries for ragged inputs.
     splits = 4 if context >= 128 and context % 128 == 0 else 1
-    rows = tt.reshape(keys, (4, splits, context // splits, 256))
+    rows = tt.reshape(keys, (4, splits, context // splits, keys.shape[-1]))
     tiles = tt.to_layout(rows, tt.TILE_LAYOUT, pad_value=0)
     absolute = tt.abs(tiles)
     maxima = tt.max(absolute, dim=-2, keepdim=True)
     flat = tt.to_layout(maxima, tt.ROW_MAJOR_LAYOUT)
     if retain is not None:
         retain[:] = [rows, tiles, absolute, maxima, flat]
-    return tt.reshape(flat, (4 * splits, 256)), splits
+    return tt.reshape(flat, (4 * splits, keys.shape[-1])), splits
 
 
 SCALE = r"""
+constexpr uint32_t dim=get_compile_time_arg_val(BUILD_CT_DIM);
 const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), base=get_write_ptr(BUILD_SCRATCH);
 auto input=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
 auto output=reinterpret_cast<volatile tt_l1_ptr float*>(base+1024);
@@ -66,8 +69,8 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr float*>(base+2048);
 for(uint32_t d=0;d<256;++d) output[d]=0;
 const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
 for(uint32_t shard=0;shard<shards;++shard) {
-    noc_async_read(get_noc_addr(head*shards+shard,partials),base,512);noc_async_read_barrier();
-    for(uint32_t d=0;d<256;++d) {
+    noc_async_read(get_noc_addr(head*shards+shard,partials),base,dim*2);noc_async_read_barrier();
+    for(uint32_t d=0;d<dim;++d) {
         const float v=from_bf16(input[d]);
         if(v>output[d]) output[d]=v;
     }
@@ -103,7 +106,7 @@ noc_async_write_barrier();
 
 def prepare(tt, device, k, v, *, r0, r1, queue=None):
     """Device-only encoding. Original K/V remain caller-owned."""
-    context = int(k.shape[-2])
+    context, dim = tuple(k.shape)[-2:]
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
     grid = device.compute_with_storage_grid_size()
@@ -113,7 +116,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         partials, splits = _coordinate_max(tt, k, context)
     else:
         splits = 4 if context >= 128 and context % 128 == 0 else 1
-        partials = allocate(tt, device, 4 * splits, 256, tt.bfloat16)
+        partials = allocate(tt, device, 4 * splits, dim, tt.bfloat16)
 
         temporaries = []
 
@@ -143,14 +146,15 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         SCALE,
         dict(partials=partials, scales=scales, query_scales=query_scales),
         queue=queue,
-        pages=dict(partials=512, scales=1024, query_scales=32768),
-        scalars=dict(shards=splits),
+        pages=dict(partials=2 * dim, scales=1024, query_scales=32768),
+        scalars=dict(shards=splits, dim=dim),
         jobs=[dict(head=h) for h in range(4)],
     )
     prefix = allocate(tt, device, 4 * context, 64, tt.uint8)
-    residual2 = allocate(tt, device, 4 * context, 64, tt.uint8)
-    residual4 = allocate(tt, device, 4 * context, 128, tt.uint8)
-    kv8 = allocate(tt, device, 4 * context, 512, tt.fp8_e4m3)
+    p2, p4 = page_bytes(dim // 4), page_bytes(dim // 2)
+    residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
+    residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
+    kv8 = allocate(tt, device, 4 * context, 2 * dim, tt.fp8_e4m3)
     normalized = allocate(tt, device, 4 * (r1 - r0), 256, tt.bfloat16)
     tensors = dict(
         keys=k,
@@ -170,17 +174,19 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         tensors,
         queue=queue,
         pages=dict(
-            keys=512,
-            values=512,
+            keys=2 * dim,
+            values=2 * dim,
             scales=1024,
             prefix=64,
-            residual2=64,
-            residual4=128,
-            kv8=512,
+            residual2=p2,
+            residual4=p4,
+            kv8=2 * dim,
             normalized=512,
             status=64,
         ),
-        scalars=dict(context=context, r0=r0, r1=r1, shards=shards),
+        scalars=dict(
+            context=context, r0=r0, r1=r1, shards=shards, dim=dim, p2=p2, p4=p4
+        ),
         jobs=work,
         writer_jobs=work,
         compute=vector_codec.COMPUTE,
@@ -209,6 +215,6 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         prefix=prefix,
         residual2=residual2,
         residual4=residual4,
-        kv8=tt.reshape(kv8, (4, 1, context, 512)),
+        kv8=tt.reshape(kv8, (4, 1, context, 2 * dim)),
         normalized=normalized,
     )

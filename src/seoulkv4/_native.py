@@ -11,20 +11,21 @@ def _copy_record_storage(tt, device, value, out):
     from seoulkv4._build.dm import launch
     from seoulkv4._build.kmeans import jobs
 
-    rows = prod(value.shape) // 512
+    width = int(value.shape[-1])
+    rows = prod(value.shape) // width
     launch(
         tt,
         device,
         r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 for(uint32_t row=get_arg_val<uint32_t>(BUILD_RT_FIRST);row<get_arg_val<uint32_t>(BUILD_RT_LAST);++row) {
-    noc_async_read(get_noc_addr(row,source),base,512);noc_async_read_barrier();
-    noc_async_write(base,get_noc_addr(row,output),512);noc_async_write_barrier();
+    noc_async_read(get_noc_addr(row,source),base,get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_read_barrier();
+    noc_async_write(base,get_noc_addr(row,output),get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_write_barrier();
 }
 """,
         dict(source=value, output=out),
-        pages=dict(source=512, output=512),
-        scalars={},
+        pages=dict(source=width, output=width),
+        scalars=dict(width=width),
         jobs=jobs(device, rows),
     )
 
@@ -34,7 +35,9 @@ def fp8_storage_bytes(tt, device, value):
     from math import prod
     from seoulkv4._build.dm import allocate
 
-    out = allocate(tt, device, prod(value.shape) // 512, 512, tt.uint8)
+    out = allocate(
+        tt, device, prod(value.shape) // value.shape[-1], value.shape[-1], tt.uint8
+    )
     _copy_record_storage(tt, device, value, out)
     return tt.to_torch(out).reshape(tuple(value.shape)).contiguous()
 
@@ -73,8 +76,10 @@ def snapshot(tt, device, buffers, spec):
         return result.view(torch.int32) if result.dtype == torch.uint32 else result
 
     out = read(buffers)
-    out["residual2"] = out["residual2"].reshape(-1, 64)
-    out["residual4"] = out["residual4"].reshape(-1, 128)
+    for row in out["fine"]:
+        row["lower"] = row["lower"].reshape(-1, spec.head_dim // 4)
+    out["residual2"] = out["residual2"].reshape(-1, spec.head_dim // 4)
+    out["residual4"] = out["residual4"].reshape(-1, spec.head_dim // 2)
     for row, stats in zip(out["postings"], spec.postings, strict=True):
         row["stats"] = dict(stats)
     if "posting_bounds" not in out:
@@ -103,7 +108,11 @@ def posting_entries(pack):
     words = pack["pages"].flatten().view(torch.int32)
     values = words[starts // 4 + 2 * rank].long()
     mates = words[starts // 4 + 2 * rank + 1].long()
-    prefix_at = starts + ((counts[owners] * 8 + 63) // 64) * 64 + rank * 64
+    prefix_at = (
+        starts
+        + ((counts[owners] * 8 + 63) // 64) * 64
+        + rank * pack["stats"].get("prefix_bytes", 64)
+    )
     return offsets, values, mates, owners, prefix_at
 
 
@@ -114,13 +123,13 @@ def inspect(spec, payload):
         spec.cells, payload["coarse"], payload["fine"], payload["postings"], strict=True
     ):
         nc = info.ncentroids
-        fields = unpack2(co["upper"]).reshape(-1, 8192)
+        fields = unpack2(co["upper"]).reshape(-1, 32 * spec.head_dim)
         upper = torch.empty_like(fields)
-        upper[:, layout()[0]] = fields
-        upper = upper.reshape(-1, 256)[:nc]
+        upper[:, layout(spec.head_dim)[0]] = fields
+        upper = upper.reshape(-1, spec.head_dim)[:nc]
         fields = unpack2(fi["lower"])
         lower = torch.empty_like(fields)
-        lower[:, layout()[1]] = fields
+        lower[:, layout(spec.head_dim)[1]] = fields
         code = (upper << 2) | lower
         odd = (2 * code.float() - 15).bfloat16()
         group_scale = (
@@ -163,7 +172,7 @@ def inspect(spec, payload):
         scales=payload["query_scales"]
         .view(torch.float32)
         .reshape(4, 8, 4, 16, 16)[:, :, :2, 0, :]
-        .reshape(4, 256)
+        .reshape(4, 256)[:, : spec.head_dim]
         .contiguous(),
     )
     return cells, payload

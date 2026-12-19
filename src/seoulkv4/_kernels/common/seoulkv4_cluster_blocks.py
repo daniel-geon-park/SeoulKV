@@ -55,7 +55,7 @@ def local_encounter_union(cell, selected, workers=24):
 def pack_cluster_blocks(cell, token_prefix, page_bytes=16384, *, include_mates=False):
     if token_prefix.device.type != 'cpu' or token_prefix.dtype != torch.uint8:
         raise ValueError('cluster packing requires CPU uint8 token prefixes at prefill')
-    prefix=token_prefix.reshape(cell['context'],64).contiguous().numpy()
+    prefix=token_prefix.reshape(cell['context'],-1).contiguous().numpy()
     off=cell['offsets'].cpu().numpy().astype(np.int64)
     ids=cell['values'].cpu().numpy().astype(np.int64)
     counts=np.diff(off)
@@ -65,7 +65,8 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384, *, include_mates=F
         raise ValueError('invalid CSR token ID')
     mate=posting_mates(cell).numpy().astype(np.uint32) if include_mates else None
     metadata_bytes=8 if include_mates else 4
-    sizes=counts*64+((counts*metadata_bytes+63)//64)*64
+    width = prefix.shape[1]
+    sizes=((counts*width+63)//64)*64+((counts*metadata_bytes+63)//64)*64
     max_block=int(sizes.max(initial=0))
     page_bytes=max(align64(page_bytes),max_block,64)
     desc=np.zeros((len(counts),4),dtype=np.uint32)
@@ -86,16 +87,18 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384, *, include_mates=F
         idbytes=meta.astype('<u4').reshape(-1).view(np.uint8)
         pages[pg,at:at+len(idbytes)]=idbytes
         start=at+align64(n*metadata_bytes)
-        pages[pg,start:start+n*64]=prefix[values].reshape(-1)
+        pages[pg,start:start+n*width]=prefix[values].reshape(-1)
     padded=np.zeros((align64(desc.nbytes)//16,4),dtype=np.uint32)
     padded[:len(desc)]=desc
     stats=dict(clusters=len(counts),memberships=len(ids),max_count=int(counts.max(initial=0)),
                page_bytes=page_bytes,pages=len(pages),max_block_bytes=max_block,
-               descriptor_t1_bytes=padded.nbytes,prefix_t2_bytes=len(ids)*64,
+               descriptor_t1_bytes=padded.nbytes,prefix_t2_bytes=len(ids)*width,
                token_id_t2_bytes=len(ids)*4,
-               id_padding_t2_bytes=int(sizes.sum())-len(ids)*(64+metadata_bytes),
+               id_padding_t2_bytes=int(sizes.sum())-len(ids)*(width+metadata_bytes),
                page_padding_t2_bytes=pages.nbytes-int(sizes.sum()),
                allocated_t2_bytes=pages.nbytes)
+    if width != 64:
+        stats['prefix_bytes'] = width
     stats['mate_t2_bytes']=len(ids)*4 if include_mates else 0
     stats['posting_metadata_bytes']=metadata_bytes
     assert stats['allocated_t2_bytes']==sum(stats[k] for k in (
