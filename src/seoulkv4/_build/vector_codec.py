@@ -15,7 +15,9 @@ class CodecCB(IntEnum):
 def buffers(tt):
     return [
         (CodecCB.PARAMETERS, tt.uint32, 4096, 1),
-        (CodecCB.INPUT, tt.uint32, 4096, 2),
+        # With two input pages, staged TILE tensors intermittently lost a
+        # 128-byte stripe of V in the third quartet on Blackhole v0.77.
+        (CodecCB.INPUT, tt.uint32, 4096, 1),
         # Publish one quartet at a time. A second pending pair of pages
         # dropped the last 128 V bytes intermittently on Blackhole v0.77.
         (CodecCB.OUTPUT, tt.uint32, 4096, 2),
