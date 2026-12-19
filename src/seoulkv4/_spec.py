@@ -12,13 +12,42 @@ def page_bytes(row_bytes):
     return lcm(64, row_bytes)
 
 
+@dataclass(frozen=True)
+class TilePlan:
+    """Logical K depth. Storage stride belongs to the buffer that owns it."""
+
+    dim: int
+
+    def __post_init__(self):
+        validate_dim(self.dim)
+
+    @property
+    def tiles(self):
+        return self.dim // 32
+
+    def batches(self, limit=4):
+        """Yield the start and live tile count of each Dst batch."""
+        if limit <= 0:
+            raise ValueError("tile batch limit must be positive")
+        return tuple(
+            (start, min(limit, self.tiles - start))
+            for start in range(0, self.tiles, limit)
+        )
+
+    def defines(self):
+        return (
+            f"#define SKV4_DIM {self.dim}\n"
+            f"#define SKV4_TILES {self.tiles}\n"
+        )
+
+
 def kernel_layout(dim):
-    """Widths for compiled readers. Internal scored rows still occupy 64 bytes."""
-    validate_dim(dim)
+    """Widths for compiled kernels. Packed input rows may have a larger stride."""
+    plan = TilePlan(dim)
     plane = dim // 4
     return (
-        f"#define SKV4_DIM {dim}\n"
-        f"#define SKV4_PLANE {plane}\n"
+        plan.defines()
+        + f"#define SKV4_PLANE {plane}\n"
         f"#define SKV4_PAGE2 {page_bytes(plane)}\n"
         f"#define SKV4_PAGE4 {page_bytes(2 * plane)}\n"
         f"#define SKV4_ROWS2 {page_bytes(plane) // plane}\n"
