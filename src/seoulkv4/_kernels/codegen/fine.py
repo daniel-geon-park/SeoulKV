@@ -1,5 +1,7 @@
 """Explicit Fine source generation for packed input, live selection and diagnostics."""
 
+from seoulkv4._spec import kernel_layout
+from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
@@ -10,7 +12,17 @@ from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage1_fine.abi import fine_defines
 
 
-def reader(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
+def reader(
+    *,
+    select,
+    shared_upper,
+    external_tags,
+    dynamic,
+    dual_risc,
+    profile,
+    direct_rows=False,
+    head_dim=256,
+):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -35,8 +47,10 @@ def reader(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, 
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
+        + GATHER
         + fine_defines("reader", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
             profile=profile,
@@ -144,11 +158,12 @@ void kernel_main() {
     constexpr auto ia = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
     constexpr auto qa = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
 #if SKV4_CODEGEN_SHARED_UPPER
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 4096);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #else
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 64);
 #endif
-    const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), 64);
+    PlaneGather<SKV4_PLANE> gather;
+    const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), SKV4_PAGE2);
     const auto tables = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_TABLES), 64);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
@@ -336,7 +351,7 @@ void kernel_main() {
 #endif
 #endif
 #endif
-        noc_async_read(get_noc_addr(key, lower), dst, 64);
+        gather.issue(get_noc_addr(key / SKV4_ROWS2, lower) + key % SKV4_ROWS2 * SKV4_PLANE, row, dst);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -355,8 +370,8 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 2048,
-                               upper_cache, 2048);
+                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                               upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
                     skv_end_FNR_HI_ISSUE=skv_tick(); skv_valid_FNR_HI_ISSUE=true;
@@ -390,8 +405,8 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 2048,
-                               upper_cache, 2048);
+                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                               upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
                     skv_end_FNR_HI_ISSUE=skv_tick(); skv_valid_FNR_HI_ISSUE=true;
@@ -420,7 +435,7 @@ void kernel_main() {
             const uint32_t k = key & 31u;
             const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
             #pragma GCC unroll 4
-            for (uint32_t group = 0; group < 4; ++group) {
+            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];
                 out[group * 4 + 1] = src[base + group * 128 + 1];
                 out[group * 4 + 2] = src[base + group * 128 + 32];
@@ -503,7 +518,7 @@ void kernel_main() {
             const uint32_t k = key & 31u;
             const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
             #pragma GCC unroll 4
-            for (uint32_t group = 0; group < 4; ++group) {
+            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];
                 out[group * 4 + 1] = src[base + group * 128 + 1];
                 out[group * 4 + 2] = src[base + group * 128 + 32];
@@ -649,6 +664,7 @@ void kernel_main() {
 #endif
 #endif
     // The query fence also completes the first residual-plane chunk.
+    if (LIVE) gather.finish(get_write_ptr(SKV4_CB_PACKED_KEY_PLANES), LIVE < 32 ? LIVE : 32);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
@@ -735,7 +751,7 @@ void kernel_main() {
 #endif
 #endif
 #endif
-            noc_async_read(get_noc_addr(key, lower), dst, 64);
+            gather.issue(get_noc_addr(key / SKV4_ROWS2, lower) + key % SKV4_ROWS2 * SKV4_PLANE, row, dst);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -754,8 +770,8 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 2048,
-                               upper_cache, 2048);
+                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                               upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
                         skv_end_FNR_HI_ISSUE=skv_tick(); skv_valid_FNR_HI_ISSUE=true;
@@ -789,8 +805,8 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 2048,
-                               upper_cache, 2048);
+                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                               upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
                         skv_end_FNR_HI_ISSUE=skv_tick(); skv_valid_FNR_HI_ISSUE=true;
@@ -835,7 +851,7 @@ void kernel_main() {
             const uint32_t k = key & 31u;
             const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
             #pragma GCC unroll 4
-            for (uint32_t group = 0; group < 4; ++group) {
+            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];
                 out[group * 4 + 1] = src[base + group * 128 + 1];
                 out[group * 4 + 2] = src[base + group * 128 + 32];
@@ -868,7 +884,7 @@ void kernel_main() {
             const uint32_t k = key & 31u;
             const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
             #pragma GCC unroll 4
-            for (uint32_t group = 0; group < 4; ++group) {
+            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];
                 out[group * 4 + 1] = src[base + group * 128 + 1];
                 out[group * 4 + 2] = src[base + group * 128 + 32];
@@ -891,6 +907,8 @@ void kernel_main() {
 #endif
 #endif
         noc_async_read_barrier();
+        const uint32_t left = LIVE - 32*chunk;
+        gather.finish(tile, left < 32 ? left : 32);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_DUAL_RISC
@@ -1026,7 +1044,17 @@ void kernel_main() {
     )
 
 
-def compute(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
+def compute(
+    *,
+    select,
+    shared_upper,
+    external_tags,
+    dynamic,
+    dual_risc,
+    profile,
+    direct_rows=False,
+    head_dim=256,
+):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -1051,6 +1079,7 @@ def compute(*, select, shared_upper, external_tags, dynamic, dual_risc, profile,
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
@@ -1640,7 +1669,17 @@ void kernel_main() {
     )
 
 
-def writer(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, direct_rows=False):
+def writer(
+    *,
+    select,
+    shared_upper,
+    external_tags,
+    dynamic,
+    dual_risc,
+    profile,
+    direct_rows=False,
+    head_dim=256,
+):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
         raise ValueError("external tags require selection")
@@ -1665,9 +1704,16 @@ def writer(*, select, shared_upper, external_tags, dynamic, dual_risc, profile, 
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
-        + fine_defines("writer", select=select, dynamic=dynamic, dual_risc=dual_risc, direct_rows=direct_rows)
+        + fine_defines(
+            "writer",
+            select=select,
+            dynamic=dynamic,
+            dual_risc=dual_risc,
+            direct_rows=direct_rows,
+        )
         + profile_defines(
             profile=profile,
             select=select,
@@ -1769,12 +1815,12 @@ void kernel_main() {
     constexpr auto ua = TensorAccessorArgs<ha.next_compile_time_args_offset()>();
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 4096);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #else
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 4096);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #endif
 #else
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 4096);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #endif
 #endif
 #endif
@@ -1858,8 +1904,8 @@ void kernel_main() {
             const uint32_t key = masks[input_chunk * 32 + row] & 0x0fffffffu;
             const uint32_t block = key >> 5;
             if (block != cached_upper_block) {
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 2048,
-                               upper_cache, 2048);
+                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                               upper_cache, 8 * SKV4_DIM);
                 noc_async_read_barrier();
                 cached_upper_block = block;
             }
@@ -1869,7 +1915,7 @@ void kernel_main() {
             const uint32_t k = key & 31u;
             const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
             #pragma GCC unroll 4
-            for (uint32_t group = 0; group < 4; ++group) {
+            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];
                 out[group * 4 + 1] = src[base + group * 128 + 1];
                 out[group * 4 + 2] = src[base + group * 128 + 32];

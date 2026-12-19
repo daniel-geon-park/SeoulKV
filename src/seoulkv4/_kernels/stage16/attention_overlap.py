@@ -110,7 +110,7 @@ def combine(
                 compile_args = ct.pack(
                     tt,
                     tensors=tensors,
-                    d=256,
+                    d=bindings["kv"].shape[-1] // 2,
                     handoff_bytes=bindings["handoff_bytes"],
                 )
             else:
@@ -118,7 +118,7 @@ def combine(
                 compile_args = attention_abi.WRITER_CT.pack(
                     tt,
                     tensors=dict(output=attention["outputs"][0], kv=bindings["kv"]),
-                    d=256,
+                    d=bindings["kv"].shape[-1] // 2,
                 )
         for head_index, (old, new) in enumerate(zip(old_roots, points)):
             slot, head = divmod(head_index, 4)

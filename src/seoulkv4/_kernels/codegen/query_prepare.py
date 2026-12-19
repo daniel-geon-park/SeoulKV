@@ -64,7 +64,7 @@ void kernel_main() {
     constexpr auto qa = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();
     constexpr auto sa = TensorAccessorArgs<qa.next_compile_time_args_offset()>();
     constexpr auto za = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
-    const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 2048);
+    const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 8 * SKV4_QP_DIM);
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_SCALES), 32768);
     const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
@@ -72,7 +72,15 @@ void kernel_main() {
     cb_reserve_back(SKV4_CB_SCALE_TILES, 8);
     QP_END(R_SETUP)
     QP_BEGIN(R_FETCH)
-    noc_async_read(get_noc_addr(group, q), get_write_ptr(SKV4_CB_RAW_QUERY), 2048);
+    if constexpr (SKV4_QP_DIM == 256) {
+        noc_async_read(get_noc_addr(group, q), get_write_ptr(SKV4_CB_RAW_QUERY), 2048);
+    } else {
+        for (uint32_t h = 0; h < 4; ++h) {
+            const uint32_t dst = get_write_ptr(SKV4_CB_RAW_QUERY) + 512*h;
+            noc_async_read(get_noc_addr(group, q) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
+            noc_async_read(get_noc_addr(0, zeros), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
+        }
+    }
     noc_async_read(get_noc_addr(group, scales), get_write_ptr(SKV4_CB_SCALE_TILES), 32768);
     noc_async_read_barrier();
     QP_END(R_FETCH)
@@ -323,7 +331,7 @@ void kernel_main() {
     const auto norm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_NORM), 64);
     const auto stage15 = TensorAccessor(pa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_STAGE15), 2048);
     const auto matrix = TensorAccessor(ma, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_MATRIX), 2048);
-    const auto compact = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COMPACT), 512);
+    const auto compact = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COMPACT), 2 * SKV4_QP_DIM);
     const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
     // Clear the whole scratch through one bulk API read while waiting for Q.
@@ -474,7 +482,7 @@ void kernel_main() {
     }
     for (uint32_t h = worker; h < 4; h += SKV4_QP_WRITERS)
         noc_async_write(get_read_ptr(SKV4_CB_RAW_QUERY) + h * 512,
-                        get_noc_addr(group * 4 + h, compact), 512);
+                        get_noc_addr(group * 4 + h, compact), 2 * SKV4_QP_DIM);
     QP_END(W_LAYOUT)
     QP_BEGIN(W_ISSUE)
     for (uint32_t tile = 0; tile < SKV4_QP_PACKET_BYTES / 2048; ++tile) {
@@ -573,7 +581,16 @@ def writer_schedules(tables):
     return schedules
 
 
-def emit(*, role, coarse_order=(), fine_order=(), matrix_order=(), profile=False):
+def emit(
+    *,
+    role,
+    coarse_order=(),
+    fine_order=(),
+    matrix_order=(),
+    profile=False,
+    head_dim=256,
+    upper_order=None,
+):
     """Emit a complete kernel from explicit ABI and static layout tables."""
     rt, ct = {
         "reader": (abi.READER_RT, abi.READER_CT),
@@ -582,6 +599,7 @@ def emit(*, role, coarse_order=(), fine_order=(), matrix_order=(), profile=False
     }[role]
     prefix = (
         "#include <cstdint>\n"
+        + f"#define SKV4_QP_DIM {head_dim}\n"
         + f"#define SKV4_QP_PROFILE {int(bool(profile))}\n"
         + f"#define SKV4_QP_SCRATCH_BYTES {abi.SCRATCH_BYTES}\n"
         + f"#define SKV4_QP_PACKET_BYTES {abi.PACKET_BYTES}\n"
@@ -607,7 +625,9 @@ def emit(*, role, coarse_order=(), fine_order=(), matrix_order=(), profile=False
             )
         prefix += (
             "constexpr uint16_t SKV4_QP_COARSE_SOURCE[256] = {"
-            + ",".join(map(str, map(int, coarse_order)))
+            + ",".join(
+                map(str, map(int, coarse_order if upper_order is None else upper_order))
+            )
             + "};\n"
         )
         prefix += (

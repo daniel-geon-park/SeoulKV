@@ -305,7 +305,10 @@ def build_cell(
     )
 
     reader_text, compute, writer_text = coarse_sources(
-        select=select, debug_heads=debug_heads, wait_query=wait_query
+        select=select,
+        debug_heads=debug_heads,
+        wait_query=wait_query,
+        head_dim=cell.get("head_dim", 256),
     )
     from seoulkv4._kernels.stage1_coarse.abi import coarse_abi
 

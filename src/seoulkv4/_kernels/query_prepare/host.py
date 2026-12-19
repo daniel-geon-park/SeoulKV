@@ -10,7 +10,10 @@ from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
 from seoulkv4._kernels.common.core_ranges import core_ranges
-from seoulkv4._kernels.stage1_coarse.coarse_native_codec import fine_coordinate_order
+from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
+    fine_coordinate_order,
+    stripe_order,
+)
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
@@ -26,13 +29,15 @@ def prepack_scale_tiles(scales):
 
 def reference(q, scales, lambdas):
     """Independent host operands used only by offline/readback checks."""
-    qg = q.reshape(4, 4, 256).bfloat16()
+    dim = q.shape[-1]
+    scales = torch.nn.functional.pad(scales, (0, 256 - dim))
+    qg = torch.nn.functional.pad(q, (0, 256 - dim)).reshape(4, 4, 256).bfloat16()
     coarse, fine = [], []
     for group in qg:
         qc = torch.zeros(1, 1, 32, 256, dtype=torch.bfloat16)
         qf = torch.zeros_like(qc)
-        qc[0, 0, :4] = group[:, coordinate_order()]
-        qf[0, 0, :4] = group[:, fine_coordinate_order()]
+        qc[0, 0, :4] = group[:, stripe_order(dim)[coordinate_order()]]
+        qf[0, 0, :4] = group[:, fine_coordinate_order(dim)]
         coarse.append(qc)
         fine.append(qf)
     from seoulkv4._kernels.stage15.seoulkv4_stage15_matrix import prepare_matrix_query
@@ -48,7 +53,7 @@ def reference(q, scales, lambdas):
         query_sum=qg.float().sum(dim=-1),
         stage15=prepare_matrix_query(q15),
         matrix=matrix_query(qs),
-        compact=q.reshape(1, 1, 16, 256).bfloat16(),
+        compact=q.reshape(1, 1, 16, dim).bfloat16(),
     )
 
 
@@ -64,9 +69,12 @@ def build(
     consumer_ready_semaphore=0,
     static_scale=None,
     scratch_in_dram=False,
+    head_dim=256,
 ):
-    if len(lambdas) != 4 or (scales is not None and tuple(scales.shape) != (4, 256)):
-        raise ValueError("QueryPrepare supports GQA4x4, dimension256 only")
+    if len(lambdas) != 4 or (
+        scales is not None and tuple(scales.shape) != (4, head_dim)
+    ):
+        raise ValueError("QueryPrepare supports GQA4x4, matching scale width required")
     if scales is None and static_scale is None:
         raise ValueError("key scale tiles required")
     if scales is not None and (not torch.isfinite(scales).all() or (scales <= 0).any()):
@@ -83,7 +91,7 @@ def build(
 
     # A physical page is a whole four-head group, not one head. The public Q
     # view is unchanged; this storage-only reshape makes the bulk read legal.
-    raw = allocate((1, 1, 4, 1024), dram=True)
+    raw = allocate((1, 1, 4, 4 * head_dim), dram=True)
     scale = (
         static_scale
         if static_scale is not None
@@ -108,7 +116,7 @@ def build(
     norm = [allocate((1, 64), dtype=tt.uint8) for _ in range(4)]
     stage15 = allocate((1, 4, 32, 256), tiled=True)
     matrix = allocate((1, 4, 64, 256), tiled=True)
-    compact = allocate((1, 1, 16, 256))
+    compact = allocate((1, 1, 16, head_dim))
     grid = device.compute_with_storage_grid_size()
     writer_count = 4 * abi.WRITERS_PER_GROUP
     points = (
@@ -140,7 +148,9 @@ def build(
             role=role,
             profile=profile,
             coarse_order=coordinate_order(),
-            fine_order=fine_coordinate_order(),
+            fine_order=fine_coordinate_order(head_dim),
+            head_dim=head_dim,
+            upper_order=stripe_order(head_dim)[coordinate_order()],
             matrix_order=torch.arange(256).reshape(32, 8).T.flatten(),
         )
         for role in ("reader", "compute", "writer")
@@ -316,12 +326,12 @@ def build(
     )
 
 
-def validate_device_query(tt, q, *, device=None):
+def validate_device_query(tt, q, *, device=None, head_dim=256):
     """Metadata checks only; do not synchronize, upload or read back a query."""
     if not isinstance(q, tt.Tensor):
-        raise ValueError("expected a CPU Torch or device TTNN BF16 Q [1,1,16,256]")
-    if tuple(q.shape) != (1, 1, 16, 256) or q.dtype != tt.bfloat16:
-        raise ValueError("expected device BF16 Q [1,1,16,256]")
+        raise ValueError("expected a CPU Torch or device TTNN BF16 Q [1,1,16,D]")
+    if tuple(q.shape) != (1, 1, 16, head_dim) or q.dtype != tt.bfloat16:
+        raise ValueError("expected device BF16 Q [1,1,16,D]")
     if not tt.is_tensor_storage_on_device(q) or not q.is_allocated():
         raise ValueError("TTNN Q must have allocated device storage")
     source = q.device()
@@ -334,15 +344,16 @@ def validate_device_query(tt, q, *, device=None):
 
 
 def bind(tt, state, q):
+    head_dim = int(state["raw"].shape[-1]) // 4
     if isinstance(q, torch.Tensor):
         if (
-            tuple(q.shape) != (1, 1, 16, 256)
+            tuple(q.shape) != (1, 1, 16, head_dim)
             or q.dtype != torch.bfloat16
             or q.device.type != "cpu"
         ):
-            raise ValueError("expected CPU BF16 Q [1,1,16,256]")
+            raise ValueError("expected CPU BF16 Q [1,1,16,D]")
         host = tt.from_torch(
-            q.reshape(1, 1, 4, 1024).contiguous(),
+            q.reshape(1, 1, 4, 4 * head_dim).contiguous(),
             dtype=tt.bfloat16,
             layout=tt.ROW_MAJOR_LAYOUT,
         )
@@ -351,10 +362,10 @@ def bind(tt, state, q):
         state.pop("device_query_buffers", None)
         return
 
-    validate_device_query(tt, q, device=state["raw"].device())
+    validate_device_query(tt, q, device=state["raw"].device(), head_dim=head_dim)
     source = q
     # TTNN handles untilizing/unpadding and sharded-to-interleaved conversion
-    # entirely on the device. Keep our accessor's four 2-KiB pages unchanged.
+    # entirely on the device. Keep our accessor's four 8*D-byte pages unchanged.
     buffers = [q]
     if tt.is_sharded(source):
         source = tt.to_memory_config(source, tt.DRAM_MEMORY_CONFIG)
@@ -362,7 +373,7 @@ def bind(tt, state, q):
     if source.layout != tt.ROW_MAJOR_LAYOUT:
         source = tt.to_layout(source, tt.ROW_MAJOR_LAYOUT)
         buffers.append(source)
-    source = tt.reshape(source, (1, 1, 4, 1024))
+    source = tt.reshape(source, (1, 1, 4, 4 * head_dim))
     buffers.append(source)
     tt.copy(source, state["raw"])
     # Preserve intermediate allocations for externally captured device copies.

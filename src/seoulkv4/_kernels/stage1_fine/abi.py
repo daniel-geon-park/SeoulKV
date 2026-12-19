@@ -19,6 +19,7 @@ class FineCB(IntEnum):
     SCALES = 6
     LIVE_CONTROL = 7
     UPPER_CACHE = 8
+    ROW_SCRATCH = 9
     UPPER_JOB = 10
     UPPER_DONE = 11
     SCORE_TILES = 16

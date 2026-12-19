@@ -24,12 +24,16 @@ entire K/V cache in GDDR at every decode step.
 
 ## Quick start
 
+The last axis of K and V selects the head dimension D (128, 192 or 256).
+Use the same D for queries and appended rows. The index stores its width
+and the runtime sets the attention scale to 1/√D.
+
 ```python
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: caller-owned, single-board TTNN MeshDevice
-# k and v: CPU Torch or same-device TTNN BF16 [4, T, 256]; k is post-RoPE
-# q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, 256], post-RoPE
+# k and v: CPU Torch or same-device TTNN BF16 [4, T, D]; k is post-RoPE
+# q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, D], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
 del k, v  # The index owns all static summaries and quantized K/V records.
 # index.dump("cache_index.npz")
@@ -37,7 +41,7 @@ del k, v  # The index owns all static summaries and quantized K/V records.
 with SeoulKV4(device=device, index=index,
               config=SeoulKV4Config()) as attention:
     attention.run(q0)                       # builds workspace on first use
-    y = attention.run(q1).to_torch()          # CPU BF16 [1, 1, 16, 256]
+    y = attention.run(q1).to_torch()          # CPU BF16 [1, 1, 16, D]
 index.close()                                # after all attention instances
 ```
 
@@ -67,7 +71,7 @@ optional. The resulting indexes stay valid after closing the builder.
 from seoulkv4 import SeoulKV4IndexBuilder
 
 with SeoulKV4IndexBuilder(device=device) as builder:
-    first = builder.build(k0, v0)  # interleaved TTNN BF16 [4, T, 256]
+    first = builder.build(k0, v0)  # interleaved TTNN BF16 [4, T, D]
     builder.capture()              # reserve trace space when opening the device
     second = builder.build(k1, v1)
 # Close first and second after their respective decode engines finish.
@@ -112,7 +116,7 @@ handles before closing the instance. `close()` synchronizes and releases the
 instance's buffers; the caller keeps the device and its TTNN program cache.
 
 This profile uses one request, one query token, four KV heads and 16 query
-heads of dimension 256. It selects 100 retrieval tokens per query head and
+heads with a common dimension D of 128, 192 or 256. It selects 100 retrieval tokens per query head and
 includes the index's sink and local zones. Paged attention,
 MTP and concurrent use are outside this PoC.
 

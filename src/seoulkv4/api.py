@@ -68,18 +68,18 @@ class SeoulKV4:
         self._closed = False
 
     @staticmethod
-    def _validate_query(q, *, device=None):
+    def _validate_query(q, *, device=None, head_dim=256):
         if isinstance(q, torch.Tensor):
             if (
                 q.device.type != "cpu"
                 or q.dtype != torch.bfloat16
-                or tuple(q.shape) != (1, 1, 16, 256)
+                or tuple(q.shape) != (1, 1, 16, head_dim)
             ):
-                raise ValueError("expected CPU BF16 Q [1,1,16,256]")
+                raise ValueError("expected CPU BF16 Q [1,1,16,D]")
             return
         from seoulkv4._kernels.query_prepare.host import validate_device_query
 
-        validate_device_query(_runtime._ttnn(), q, device=device)
+        validate_device_query(_runtime._ttnn(), q, device=device, head_dim=head_dim)
 
     def _require_open(self):
         if self._closed:
@@ -105,7 +105,7 @@ class SeoulKV4:
         )
 
     def append(self, k, v, *, position=None) -> None:
-        """Append one CPU BF16 [4,256] post-RoPE K and unrotated V to the dense suffix."""
+        """Append one CPU BF16 [4,D] post-RoPE K and unrotated V to the dense suffix."""
         self._require_open()
         if self._append_capacity is None:
             raise RuntimeError(
@@ -124,12 +124,12 @@ class SeoulKV4:
         for row in (k, v):
             if (
                 not isinstance(row, torch.Tensor)
-                or row.shape != (4, 256)
+                or row.shape != (4, self._index._spec.head_dim)
                 or row.device.type != "cpu"
                 or row.dtype != torch.bfloat16
                 or not torch.isfinite(row).all()
             ):
-                raise ValueError("expected a finite CPU BF16 [4,256] K/V row")
+                raise ValueError("expected a finite CPU BF16 [4,D] K/V row")
         tt = self._tt = _runtime._ttnn()
         records = self._index._materialize(tt, self._device)["kv8"]
         write_record(tt, self._device, records, k, v, position)
@@ -148,7 +148,9 @@ class SeoulKV4:
 
     def _bind_query(self, q):
         # Private benchmark trace bridge: binding stays outside capture/replay.
-        self._validate_query(q, device=self._device)
+        self._validate_query(
+            q, device=self._device, head_dim=self._index._spec.head_dim
+        )
         _runtime.bind_query(self._require_initialized(), q, self._args)
 
     def _run_bound(self):
@@ -159,7 +161,9 @@ class SeoulKV4:
     def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
         """Build on the first invocation, then bind Q and enqueue without readback."""
         self._require_open()
-        self._validate_query(q, device=self._device)
+        self._validate_query(
+            q, device=self._device, head_dim=self._index._spec.head_dim
+        )
         if self._state is None:
             self._tt = _runtime._ttnn()
             self._state = _runtime.initialize(

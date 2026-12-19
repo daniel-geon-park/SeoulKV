@@ -104,6 +104,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         consumer_groups=coarse_groups,
         consumer_ready_semaphore=int(CoarseSemaphore.QUERY_READY),
         static_scale=static_buffers["query_scales"],
+        head_dim=index._spec.head_dim,
         scratch_in_dram=getattr(args, "append_enabled", False),
     )
     query_prepare.bind(tt, prepared_query, q)
@@ -232,7 +233,10 @@ def metadata(state):
         summary_precomputed=True,
         summary_codec="group-scale-32-v1",
         coarse="live int2-prepacked unsigned-native-BFP4 dot, FP32 recenter/intervals and runtime compact survivor tags",
-        coarse_upper_layout="interleaved page pairs (64B/centroid, one shared T1 tensor)",
+        coarse_upper_layout=(
+            f"interleaved page pairs ({state['reference_index']._spec.head_dim // 4}B/centroid, "
+            "one shared T1 tensor)"
+        ),
         fine="runtime-dynamic merged 2->4-bit Fine, block-cached shared upper words",
         selection=(
             "Coarse K512 lower-bound thresholds -> upper-bound survivor masks; "

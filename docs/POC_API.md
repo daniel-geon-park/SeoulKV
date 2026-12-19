@@ -2,7 +2,7 @@
 
 SeoulKV4 runs sparse decode attention over a fixed, flat K/V cache on
 Tenstorrent Blackhole. The current profile supports one request, one query
-token, four KV heads, and 16 query heads of dimension 256. A separate
+token, four KV heads, and 16 query heads with a common dimension D of 128, 192 or 256. A separate
 layer-cache helper appends generated tokens to a dense tail.
 
 | Public type | Purpose |
@@ -12,10 +12,22 @@ layer-cache helper appends generated tokens to a dense tail.
 | `SeoulKV4Index` | Owns all static summaries, posting blocks, key planes and FP8 K/V. |
 | `DecodeResult` | Exposes the native device outputs and an explicit CPU readback. |
 
+### Head dimension
+
+The builder infers D from matching K/V shapes. An index, all queries and
+all appended rows share that width. Check `index.metadata()["head_dim"]`
+after loading a saved index. Older archives retain D=256. Narrow complete
+and device-built archives use versions 8 and 9 respectively.
+
+The persistent packed planes occupy D/4 bytes per two bits and D/2 bytes
+per four bits per row, before page alignment. Each FP8 [V,K] row uses 2D
+bytes. Some compute stages use padded 256-column workspaces. The logical
+attention scale is 1/√D and the output has exactly D coordinates.
+
 ### Appending generated tokens
 
 Build one layer cache per full-attention layer and keep it until the sequence ends.
-Supply post-RoPE K and unrotated V as CPU BF16 tensors shaped `[4,T,256]`.
+Supply post-RoPE K and unrotated V as CPU BF16 tensors shaped `[4,T,D]`.
 `capacity` is the maximum **total** length, including the prompt.
 
 ```python
@@ -24,8 +36,8 @@ from seoulkv4 import LayerDecodeCache
 cache = LayerDecodeCache.build(device, k, v, capacity=k.shape[1] + max_new_tokens)
 try:
     for q, k_row, v_row in decode_steps:
-        cache.append(k_row, v_row)  # each row is CPU BF16 [4,256]
-        output = cache.run(q)       # CPU BF16 [1,1,16,256]
+        cache.append(k_row, v_row)  # each row is CPU BF16 [4,D]
+        output = cache.run(q)       # CPU BF16 [1,1,16,D]
 finally:
     cache.close()
 ```
@@ -55,8 +67,8 @@ not store the session's visible length.
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: a single-board TTNN MeshDevice opened by the caller.
-# k and v: CPU Torch or same-device TTNN BF16 [4, T, 256], K post-RoPE.
-# q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, 16, 256].
+# k and v: CPU Torch or same-device TTNN BF16 [4, T, D], K post-RoPE.
+# q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, 16, D].
 index = SeoulKV4Index.build(k, v)
 del k, v
 # Save with index.dump("cache_index.npz") and reopen with
@@ -66,7 +78,7 @@ with SeoulKV4(device=device, index=index,
               config=SeoulKV4Config()) as attention:
     attention.run(q0)                 # Builds the workspace on first use.
     attention.synchronize()
-    y = attention.run(q1).to_torch()   # CPU BF16 [1, 1, 16, 256].
+    y = attention.run(q1).to_torch()   # CPU BF16 [1, 1, 16, D].
 index.close()
 ```
 
@@ -99,7 +111,7 @@ class SeoulKV4Index:
 
 - `build()` clusters post-RoPE K in the retrieval range, with spill-2 posting
   lists and a shared scale per 32 centroids. CPU Torch inputs must be finite
-  BF16 `[4,T,256]`; the Torch backend returns a CPU artifact and optionally
+  BF16 `[4,T,D]`; the Torch backend returns a CPU artifact and optionally
   uses `build_device="cuda:0"` for clustering. Omitted `build_device` means CPU.
   Device TTNN K/V must be matching, allocated BF16 interleaved row-major/tile
   tensors on the same single-board MeshDevice. They select the TT-Metal backend;
@@ -200,8 +212,8 @@ class SeoulKV4:
 ```
 
 **Inputs and ownership.** The caller opens and owns the TTNN MeshDevice.
-K and V are CPU Torch or device TTNN BF16 `[4,T,256]` inputs to the index builder. Each `run(q)` takes a
-CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, 16, 256]`. Device Q
+K and V are CPU Torch or device TTNN BF16 `[4,T,D]` inputs to the index builder. Each `run(q)` takes a
+CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, 16, D]`. Device Q
 must be allocated on the same single-board MeshDevice; row-major and tile
 layouts in DRAM or L1, including sharded inputs, are supported. Q and K must
 already have RoPE applied. Model projections, Q/K normalization, RoPE, and
@@ -251,12 +263,12 @@ class DecodeResult:
 ```
 
 `device_tensors` returns four native output tensors, one per KV group. Each
-has shape `[1, 32, 4, 256]`. For a query head with group-local index `h`,
+has shape `[1, 32, 4, D]`. For a query head with group-local index `h`,
 its result is at `tensor[0, h, h]`. The library does not assemble these
 outputs into a single device tensor.
 
 `to_torch()` waits for execution and reads the head diagonals into a CPU BF16
-tensor of shape `[1, 1, 16, 256]`. The CPU tensor can be kept independently.
+tensor of shape `[1, 1, 16, D]`. The CPU tensor can be kept independently.
 The device outputs borrow reusable storage and remain valid only until the
 next run or close. Read back or copy the output before then if needed.
 
@@ -265,7 +277,7 @@ next run or close. Read back or copy the output before then if needed.
 `SeoulKV4IndexBuilder(device=..., sink=128, local=256, nprobe=256,
 lam=0.0625, seed=0)` borrows an open 110-worker Blackhole MeshDevice.
 Enable the TTNN program cache. Supply interleaved row-major or tiled device
-BF16 K/V with shape `[4, T, 256]`. Keep T and the device fixed. This profile
+BF16 K/V with shape `[4, T, D]`. Keep T, D and the device fixed. This profile
 requires 65,536 to 131,072 retrieval tokens after excluding the sink and
 local windows. Use `SeoulKV4Index.build` for other shapes.
 

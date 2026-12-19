@@ -48,7 +48,7 @@ def update_visible_length(state, zones):
 
 
 def initialize(ttnn, device, q, index, args):
-    context, d = index._zones.context, 256
+    context, d = index._zones.context, index._spec.head_dim
     group = args.n_heads // args.n_kv_heads
     slots = args.n_conc * args.n_kv_heads
     n = group * args.skv4_stage15_union_m
@@ -75,7 +75,9 @@ def initialize(ttnn, device, q, index, args):
         cells, payload = index._reference_bundle()
         prefix = _payload.reference_prefix(cells, payload)
         stage16_inputs["prefix2"] = prefix
-        stage16_inputs["reference_prefix2_token"] = prefix.reshape(slots * context, 64)
+        stage16_inputs["reference_prefix2_token"] = prefix.reshape(
+            slots * context, d // 4
+        )
     prepared_query = stage1_state["query_prepare"]
     stage16_inputs["q15"] = prepared_query["stage15"]
     kv8 = static["kv8"]
@@ -198,6 +200,7 @@ def enqueue(state):
 
 def metadata(state):
     scratch_tier = "GDDR" if state.get("visible_end") is not None else "L1"
+    query_bytes = 16 * 2 * state["head_dim"]
     device_query = (
         state["stage1_state"]["query_prepare"].get("binding_source") == "device"
     )
@@ -226,14 +229,14 @@ def metadata(state):
         "query_binding": {
             "source": "device" if device_query else "host",
             "host_uploads_per_invocation": 0 if device_query else 1,
-            "host_query_bytes": 0 if device_query else 8192,
-            "device_query_payload_bytes": 8192 if device_query else 0,
+            "host_query_bytes": 0 if device_query else query_bytes,
+            "device_query_payload_bytes": query_bytes if device_query else 0,
             "raw_query_tier": "T2/GDDR",
             "derived_query_tier": "T1/L1",
-            "derived_query_bytes": 336128,
+            "derived_query_bytes": 327936 + query_bytes,
             "static_scale_bytes": 4 * 32768,
             "static_zero_bytes": query_prepare_abi.SCRATCH_BYTES,
-            "attention_input": "compact 512-B L1 row/head; diagonal CB built locally",
+            "attention_input": f"compact {2 * state['head_dim']}-B L1 row/head; diagonal CB built locally",
         },
         "implemented_stages": [
             "stage1_coarse",
@@ -254,13 +257,14 @@ def metadata(state):
             ],
             "status": state["selector15"].get("cluster_ingest_status"),
             "dedup": "local spill2 mate ownership with selected-cluster bitmap; first-occurrence order",
-            "key_prefix_bytes": 64,
+            "key_prefix_bytes": state["head_dim"] // 4,
             "internal_l1_page_bytes": (
                 state["selector15"]["cluster_ingest"]["prefix_page_bytes"]
                 if scratch_tier == "L1"
                 else 0
             ),
-            "scorer_logical_block_bytes": 256,
+            "scorer_logical_block_bytes": state["head_dim"],
+            "scorer_scratch_block_bytes": 256,
             "ingest_kind": state["selector15"]["cluster_ingest"]["kind"],
             "ingest_workers_per_cell": state["selector15"]["cluster_ingest"].get(
                 "workers_per_cell"

@@ -577,6 +577,7 @@ def build_direct(
             ct_offset=len(ct),
             rt_offset=rt_offset,
             ingest_sem=ingest_sem,
+            prefix_bytes=cluster_ingest["layouts"][slot].get("prefix_bytes", 64),
             debug=debug_snapshots,
         )
         readers.append(
@@ -643,7 +644,8 @@ def build_direct(
         stage15_per_head=2048,
         stage15_union_per_head=union_m15,
         stage15_cluster_size=4,
-        stage15_cluster_fetch_bytes=256,
+        stage15_cluster_fetch_bytes=4
+        * cluster_ingest["layouts"][0].get("prefix_bytes", 64),
         stage15_keys_per_packed_tile=32,
         stage15_compact_query_tiles=8,
         stage15_aggregate_centering=False,

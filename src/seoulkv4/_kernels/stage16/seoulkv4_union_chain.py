@@ -87,7 +87,14 @@ def build_chain(builder, ttnn, device, inputs, options):
     )
     # The lower-level builders supply the existing tensor/accessor ABI only.
     # Their split descriptors are never dispatched by the production chain.
-    fused = combine(ttnn, a, b, n16=options["n16"], context=options["context"])
+    fused = combine(
+        ttnn,
+        a,
+        b,
+        n16=options["n16"],
+        context=options["context"],
+        head_dim=inputs[-1].shape[-1] // 2,
+    )
 
     combined = combine_attention(
         ttnn,

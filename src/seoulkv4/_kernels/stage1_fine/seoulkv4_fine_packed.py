@@ -28,6 +28,7 @@ def sources(
     wait_profile=None,
     fetch_profile=False,
     cleanup_profile=None,
+    head_dim=256,
     direct_rows=False,
 ):
     """Generate all roles from their explicit input and selection contract."""
@@ -59,6 +60,7 @@ def sources(
         dynamic=dynamic,
         dual_risc=dual_risc,
         profile=mode,
+        head_dim=head_dim,
         direct_rows=direct_rows,
     )
     return tuple(emit(**options) for emit in (fine.reader, fine.compute, fine.writer))
@@ -500,6 +502,8 @@ def build(
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
         (CB.SCALES, tt.uint8, max_local * 68, 1),
     ]
+    if cell.get("head_dim", 256) != 256:
+        cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 4096, 1))
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
@@ -562,6 +566,7 @@ def build(
         dynamic=dynamic_external,
         dual_risc=dual_reader,
         direct_rows=direct_rows,
+        head_dim=cell.get("head_dim", 256),
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
 

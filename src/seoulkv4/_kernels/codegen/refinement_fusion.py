@@ -15,6 +15,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 )
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
 from seoulkv4._kernels.stage16.seoulkv4_union_matrix import EXPAND
+from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4.config import STAGE16_PER_HEAD, STAGE16_PER_SHARD
 
 
@@ -69,8 +70,10 @@ void kernel_main() {
     constexpr auto ca=TensorAccessorArgs<pa.next_compile_time_args_offset()>();
     constexpr auto ha=TensorAccessorArgs<ca.next_compile_time_args_offset()>();
     constexpr auto ma=TensorAccessorArgs<ha.next_compile_time_args_offset()>();
-    const auto r2=TensorAccessor(r2a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL2),64);
-    const auto r4=TensorAccessor(r4a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL4),128);
+    PlaneGather<SKV4_PLANE> mid_rows;
+    PlaneGather<2*SKV4_PLANE> low_rows;
+    const auto r2=TensorAccessor(r2a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL2),SKV4_PAGE2);
+    const auto r4=TensorAccessor(r4a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL4),SKV4_PAGE4);
     const auto ids=TensorAccessor(cia,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CANDIDATES),LOCAL*16);
     const auto upper=TensorAccessor(pa,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_PREFIX2),PREFIX_KEYS*64);
     const auto counts=TensorAccessor(ca,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_INPUT_COUNTS),16);
@@ -105,8 +108,9 @@ void kernel_main() {
         const uint32_t begin=(first+c)*32;
         for(uint32_t row=0;row<32;++row) {
             const uint32_t source=begin+row<live?begin+row:0;
-            noc_async_read(get_noc_addr(slot*context+tokens[source],r2),
-                           packed+c*4096+(row/16)*2048+(row%16)*64,64);
+            const uint32_t key = slot*context + tokens[source];
+            mid_rows.issue(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
+                           row, packed+c*4096+(row/16)*2048+(row%16)*64);
         }
         for(uint32_t face=0;face<2;++face) {
             const uint32_t at=begin+face*16;
@@ -119,7 +123,9 @@ void kernel_main() {
                 for(uint32_t j=0;j<(16-valid)*16;++j) tail[j]=0;
             }
         }
-        noc_async_read_barrier(); cb_push_back(SKV4_CB_PACKED_MIDDLE,1);
+        noc_async_read_barrier();
+        mid_rows.finish(packed+c*4096,32);
+        cb_push_back(SKV4_CB_PACKED_MIDDLE,1);
     }
     for(uint32_t face=0;face<count*2;++face)
         noc_async_write(packed+face*2048,
@@ -165,12 +171,13 @@ void kernel_main() {
                            +(local%PREFIX_KEYS)*64,tile+lane,64);
             noc_async_read(get_noc_addr((slot*4+shard)*MIDDLE_PAGES+local/16,middle)
                            +(local%16)*64,tile+4096+lane,64);
-            const uint64_t low=get_noc_addr(slot*context+(tag&ID_MASK),r4);
-            noc_async_read(low,tile+8192+lane,64);
-            noc_async_read(low+64,tile+8192+lane+1024,64);
+            const uint32_t key = slot*context + (tag & ID_MASK);
+            const uint64_t low = get_noc_addr(key/SKV4_ROWS4,r4) + key%SKV4_ROWS4*(2*SKV4_PLANE);
+            low_rows.issue(low, row, tile+8192+lane);
             ++mine;
             if(mine%32==0) {
-                noc_async_read_barrier(); cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
+                noc_async_read_barrier(); low_rows.finish(tile+8192,32);
+                cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
                 cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=32;
                 cb_push_back(SKV4_CB_LIVE_CONTROL,1);
@@ -178,7 +185,8 @@ void kernel_main() {
         }
     }
     if(mine%32) {
-        noc_async_read_barrier(); cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
+        noc_async_read_barrier(); low_rows.finish(tile+8192,mine%32);
+        cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
         cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=mine%32;
         cb_push_back(SKV4_CB_LIVE_CONTROL,1);
@@ -339,8 +347,16 @@ def compute(*, local, id_bits):
     )
 
 
-def reader(*, local, id_bits):
-    return header("reader", local=local, id_bits=id_bits) + DATAFLOW + READER
+def reader(*, local, id_bits, head_dim=256):
+    from seoulkv4._spec import kernel_layout
+
+    return (
+        kernel_layout(head_dim)
+        + header("reader", local=local, id_bits=id_bits)
+        + DATAFLOW
+        + GATHER
+        + READER
+    )
 
 
 WRITER = r"""

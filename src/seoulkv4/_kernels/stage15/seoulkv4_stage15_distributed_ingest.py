@@ -122,7 +122,7 @@ def build(
     host = (
         None
         if token_prefix is None
-        else token_prefix.reshape(len(cells), cells[0]["context"], 64)
+        else token_prefix.reshape(len(cells), cells[0]["context"], -1)
     )
     if prepacked is None:
         if host is None or host.device.type != "cpu":
@@ -279,7 +279,9 @@ def build(
         cores = _ranges(tt, g)
         kernels.append(
             tt.KernelDescriptor(
-                kernel_source=source_codegen.ingest(semaphore=SEM.INGEST_JOIN),
+                kernel_source=source_codegen.ingest(
+                    semaphore=SEM.INGEST_JOIN, prefix_bytes=st.get("prefix_bytes", 64)
+                ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
                 compile_time_args=ct,

@@ -34,7 +34,6 @@ from seoulkv4._kernels.stage16.stage16_schedule import (
 import struct
 
 from seoulkv4._kernels.stage2.seoulkv4_stage2_fused import (
-    D,
     GQA_GROUP,
     PADDED_TOPK,
     ROWS,
@@ -1346,6 +1345,7 @@ def build_full_stage16(
     visible_end=None,
 ):
     """Build sharded Stage 1.6 / Stage II / attention program chain."""
+    D = kv.shape[-1] // 2
     if group != GQA_GROUP or workers != 4:
         raise ValueError("spatial Stage 1.6 requires G=4 and four candidate shards")
     if profile_stop not in range(1, 11):

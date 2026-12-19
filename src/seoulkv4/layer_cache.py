@@ -52,7 +52,7 @@ class LayerDecodeCache:
 
     @classmethod
     def build(cls, device, k, v, *, capacity):
-        """Build once on TT from CPU BF16 [4,T,256]; reserve a dense generation tail."""
+        """Build once on TT from CPU BF16 [4,T,D]; reserve a dense generation tail."""
         import ttnn as tt
 
         SeoulKV4Index._validate_kv(k, v)
@@ -77,18 +77,20 @@ class LayerDecodeCache:
             return cls(tt, device, index._spec, buffers, length, capacity)
 
     def append(self, k, v, *, position=None):
-        """Append one post-RoPE K and unrotated V (CPU BF16 [4,256]) at length."""
+        """Append one post-RoPE K and unrotated V (CPU BF16 [4,D]) at length."""
         self._require_open()
         self._engine.append(k, v, position=position)
 
     def run(self, q):
-        """Attend through the last appended row and return CPU BF16 [1,1,16,256]."""
+        """Attend through the last appended row and return CPU BF16 [1,1,16,D]."""
         self._require_open()
         return self._engine.run(q).to_torch()
 
     def append_and_run(self, q, k, v, *, position):
         self._require_open()
-        SeoulKV4._validate_query(q, device=self.device)
+        SeoulKV4._validate_query(
+            q, device=self.device, head_dim=self._index._spec.head_dim
+        )
         self.append(k, v, position=position)
         try:
             return self.run(q)

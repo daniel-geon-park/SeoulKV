@@ -1,5 +1,6 @@
 """Explicit native Coarse and selector source generation. No completed source edits."""
 
+from seoulkv4._spec import kernel_layout
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
@@ -13,7 +14,7 @@ from seoulkv4._kernels.common.query_metadata import (
 )
 
 
-def reader(*, select, debug_heads, profile, wait_query=False):
+def reader(*, select, debug_heads, profile, wait_query=False, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -24,6 +25,7 @@ def reader(*, select, debug_heads, profile, wait_query=False):
         + semaphore_defines(SEM)
         + coarse_defines("reader", select=select, debug_heads=debug_heads)
         + profile_defines(profile=profile, select=select, debug_heads=debug_heads)
+        + kernel_layout(head_dim)
         + f"#define SKV4_CODEGEN_WAIT_QUERY {int(bool(wait_query))}\n"
         + (
             r"""#if SKV4_CODEGEN_SELECT
@@ -72,7 +74,7 @@ void kernel_main() {
     constexpr auto ra = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     constexpr auto na = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
     constexpr auto qa = TensorAccessorArgs<na.next_compile_time_args_offset()>();
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 4096);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_RT_SCALES), 64);
     const auto residual = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_RT_RESIDUAL), 64);
     const auto qnorm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_RT_QNORM), 64);
@@ -129,14 +131,14 @@ void kernel_main() {
     uint32_t tp_CO_R_UPPER_STREAM=skv_tick();
 #endif
 #endif
-    // A physical 4-KiB T1 page contains 64 records.  Each scorer iteration
-    // reads one 2-KiB half in one bulk NoC transaction.
+    // A physical T1 page contains 64 records.  Each scorer iteration
+    // reads one 32-centroid half in one bulk NoC transaction.
     for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
         cb_reserve_back(SKV4_CB_PACKED_UPPER, 1);
         const uint32_t global = first_chunk + chunk;
         noc_async_read(get_noc_addr(global >> 1, upper)
-                           + (global & 1u) * 2048,
-                       get_write_ptr(SKV4_CB_PACKED_UPPER), 2048);
+                           + (global & 1u) * 8 * SKV4_DIM,
+                       get_write_ptr(SKV4_CB_PACKED_UPPER), 8 * SKV4_DIM);
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_PACKED_UPPER, 1);
     }

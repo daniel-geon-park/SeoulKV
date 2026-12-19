@@ -15,7 +15,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 from seoulkv4._kernels.stage16.fusion_abi import FusionSemaphore as SEM
 
 
-def combine(tt, a, b, *, n16, context):
+def combine(tt, a, b, *, n16, context, head_dim=256):
     local = n16 // 4
     if local > 2048 or n16 % 4:
         raise ValueError("fused refinement requires four <=2048-entry shards")
@@ -68,13 +68,19 @@ def combine(tt, a, b, *, n16, context):
         cb(CB.SELECTOR_INPUT, tt.bfloat16, 4096),
         cb(CB.WRITER_SCRATCH, tt.uint8, 16384),
     ]
+    if head_dim != 256:
+        cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, 4096))
     kernels = []
     for kind, donor in zip(
         ("reader", "compute", "writer"), (old[0], old[1], b["descriptor"].kernels[2])
     ):
         kernels.append(
             tt.KernelDescriptor(
-                kernel_source=getattr(codegen, kind)(local=local, id_bits=ids),
+                kernel_source=getattr(codegen, kind)(
+                    local=local,
+                    id_bits=ids,
+                    **({"head_dim": head_dim} if kind == "reader" else {}),
+                ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,
                 compile_time_args=list(donor.compile_time_args),

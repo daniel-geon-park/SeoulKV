@@ -15,7 +15,7 @@ def attach(scorer, ingest):
         cluster_ingest=ingest,
         stage15_cluster_size=None,
         stage15_cluster_fetch_bytes=None,
-        stage15_key_prefix_bytes=64,
+        stage15_key_prefix_bytes=ingest["layouts"][0].get("prefix_bytes", 64),
         stage15_scorer_page_bytes=256,
         stage15_prefix_physical_page_bytes=PREFIX_PAGE_BYTES,
         stage15_input_contract=(
@@ -76,10 +76,11 @@ def verify(tt, bridge, cells, selected):
         pool = torch.cat(
             [ids[slot, first : first + hi - lo] for lo, hi, first in ranges]
         )
+        width = bridge["layouts"][slot].get("prefix_bytes", 64)
         for lo, hi, first in ranges:
             assert torch.equal(ids[slot, first : first + hi - lo], expected[lo:hi])
             assert torch.equal(
-                prefixes[slot, first : first + hi - lo],
+                prefixes[slot, first : first + hi - lo, :width],
                 bridge["host_prefix"][slot, expected[lo:hi]],
             )
         assert torch.equal(pool, expected)
@@ -87,9 +88,11 @@ def verify(tt, bridge, cells, selected):
         counts = cell["offsets"][1:].long() - cell["offsets"][:-1].long()
         chosen = counts[selected[slot].long()]
         assert int(status[slot, 2]) == int(chosen.sum())
-        assert int(status[slot, 4]) == int(chosen.sum()) * 64
+        assert int(status[slot, 4]) == int(chosen.sum()) * width
         metadata_bytes = bridge["layouts"][slot].get("posting_metadata_bytes", 4)
-        expected_bytes = chosen * 64 + ((chosen * metadata_bytes + 63) // 64) * 64
+        expected_bytes = ((chosen * width + 63) // 64) * 64 + (
+            (chosen * metadata_bytes + 63) // 64
+        ) * 64
         assert int(status[slot, 5]) == int(expected_bytes.sum())
         assert int(status[slot, 6]) == int((chosen > 0).sum())
         pools.append(pool)

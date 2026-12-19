@@ -32,11 +32,12 @@ inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
 """
 
 
-def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True):
+def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
+        + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
         + stage15_defines("reader", ct_offset=ct_offset, rt_offset=rt_offset)
         + profile_defines(profile=profile, debug=bool(debug))
         + (
@@ -278,7 +279,7 @@ __attribute__((noinline)) void run() {
             const uint32_t pg = m[0], at = m[1], nk = m[2], size = m[3];
             if constexpr (DIAGNOSTICS)
                 if (pg >= PAGES || at % 64 || at > PAGE || size > PAGE - at || size > BLOCK ||
-                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + nk * 64) {
+                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + ((nk * SKV4_PREFIX_BYTES + 63) / 64) * 64) {
                     error = 6;
                     continue;
                 }
@@ -322,12 +323,13 @@ __attribute__((noinline)) void run() {
             for (uint32_t k = begin; k < live;) {
                 const uint32_t posting = positions[k];
                 uint32_t run = 1;
-                while (k + run < live && positions[k + run] == posting + run)
-                    ++run;
+                if constexpr (SKV4_PREFIX_BYTES == 64)
+                    while (k + run < live && positions[k + run] == posting + run)
+                        ++run;
                 // Source blocks remain immutable until the single final join.
                 // Coalesce adjacent records rather than issuing one NoC per key.
-                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * 64),
-                               compactp + k * 64, run * 64);
+                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * SKV4_PREFIX_BYTES),
+                               compactp + k * 64, run * SKV4_PREFIX_BYTES);
                 k += run;
                 if (++compact_requests % BATCH == 0)
                     noc_async_read_barrier();
@@ -533,7 +535,7 @@ __attribute__((noinline)) void run() {
                 s[5] += counts[w * 8 + 5];
                 s[6] += counts[w * 8 + 6];
             }
-            s[4] = s[2] * 64;
+            s[4] = s[2] * SKV4_PREFIX_BYTES;
             const uint64_t end = c_tensix_core::read_wall_clock();
             s[7] = uint32_t(start);
             s[8] = uint32_t(start >> 32);
@@ -1609,10 +1611,11 @@ void kernel_main() {
     )
 
 
-def ingest(*, semaphore=StandaloneIngestSemaphore.INGEST_JOIN):
+def ingest(*, semaphore=StandaloneIngestSemaphore.INGEST_JOIN, prefix_bytes=64):
     return (
         cpp_defines(CB)
         + semaphore_defines(StandaloneIngestSemaphore)
+        + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
         + ingest_defines()
         + cpp_defines(StandaloneIngestCB)
         + (
@@ -1762,7 +1765,7 @@ void kernel_main() {
             const uint32_t pg = m[0], at = m[1], nk = m[2], size = m[3];
             if constexpr (DIAGNOSTICS)
                 if (pg >= PAGES || at % 64 || at > PAGE || size > PAGE - at || size > BLOCK ||
-                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + nk * 64) {
+                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + ((nk * SKV4_PREFIX_BYTES + 63) / 64) * 64) {
                     error = 6;
                     continue;
                 }
@@ -1804,12 +1807,13 @@ void kernel_main() {
             for (uint32_t k = begin; k < live;) {
                 const uint32_t posting = positions[k];
                 uint32_t run = 1;
-                while (k + run < live && positions[k + run] == posting + run)
-                    ++run;
+                if constexpr (SKV4_PREFIX_BYTES == 64)
+                    while (k + run < live && positions[k + run] == posting + run)
+                        ++run;
                 // Source blocks remain immutable until the single final join.
                 // Coalesce adjacent records rather than issuing one NoC per key.
-                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * 64),
-                               compactp + k * 64, run * 64);
+                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * SKV4_PREFIX_BYTES),
+                               compactp + k * 64, run * SKV4_PREFIX_BYTES);
                 k += run;
                 if (++compact_requests % BATCH == 0)
                     noc_async_read_barrier();
@@ -2037,7 +2041,7 @@ void kernel_main() {
                 s[5] += counts[w * 8 + 5];
                 s[6] += counts[w * 8 + 6];
             }
-            s[4] = s[2] * 64;
+            s[4] = s[2] * SKV4_PREFIX_BYTES;
             const uint64_t end = c_tensix_core::read_wall_clock();
             s[7] = uint32_t(start);
             s[8] = uint32_t(start >> 32);

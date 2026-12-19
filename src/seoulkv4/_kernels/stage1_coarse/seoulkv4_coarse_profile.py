@@ -5,7 +5,9 @@ import os
 from seoulkv4._kernels.codegen import coarse
 
 
-def sources(*, select=True, debug_heads=False, profile=None, wait_query=False):
+def sources(
+    *, select=True, debug_heads=False, profile=None, wait_query=False, head_dim=256
+):
     if profile is None:
         profile = os.environ.get("SKV4_COARSE_PROFILE") == "1"
     return (
@@ -14,6 +16,7 @@ def sources(*, select=True, debug_heads=False, profile=None, wait_query=False):
             debug_heads=debug_heads,
             profile=profile,
             wait_query=wait_query,
+            head_dim=head_dim,
         ),
         coarse.compute(select=select, debug_heads=debug_heads, profile=profile),
         coarse.writer(select=select, debug_heads=debug_heads, profile=profile),
