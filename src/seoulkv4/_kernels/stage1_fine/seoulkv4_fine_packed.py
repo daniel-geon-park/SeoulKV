@@ -386,6 +386,9 @@ def build(
 
         if static_buffers is None:
             lower_value = prepack_fine_lower(lower_value)
+        query_order = fine_coordinate_order(plan.dim)
+    else:
+        query_order = plane_order(plan.dim)
     lower = (
         upload(lower_value, tt.uint8, dram=True)
         if static_buffers is None
@@ -420,13 +423,8 @@ def build(
         ids = external_tags
     query = external_query
     if query is None:
-        query_order = (
-            fine_coordinate_order(plan.dim)
-            if shared_upper is not None
-            else plane_order(plan.dim)
-        )
         value = torch.zeros(1, 1, 32, plan.dim, dtype=torch.bfloat16)
-        value[0, 0, :4] = cell["q"][:, query_order[:plan.dim]]
+        value[0, 0, :4] = cell["q"][:, query_order[: plan.dim]]
         query = upload(value, tt.bfloat16, tiled=True)
     output = (
         None

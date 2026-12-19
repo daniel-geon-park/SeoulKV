@@ -11,6 +11,7 @@ from functools import lru_cache
 import torch
 
 from seoulkv4._codecs.index import pack2, unpack2
+from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
@@ -35,7 +36,7 @@ def layout(dim=256):
         fields = fields[: 32 * dim]
         physical = fields // 256 * dim + perm[fields % 256]
         row = perm[order[:dim]]
-        fine = torch.cat((row, torch.arange(dim, 256)))[coordinate_order()]
+        fine = torch.cat((row, torch.arange(dim, 256)))[plane_order(dim)]
         return physical, row, fine
     col = torch.arange(32)
     permutation = (
@@ -103,7 +104,4 @@ def prepack_fine_lower(lower):
 
 
 def fine_coordinate_order(dim=256):
-    from seoulkv4._kernels.codegen.plane_tiles import plane_order
-
-    row = layout(dim)[1]
-    return torch.cat((row, torch.arange(dim, 256)))[plane_order(dim)]
+    return layout(dim)[2]
