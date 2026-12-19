@@ -650,33 +650,31 @@ void kernel_main() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_READY_B", 0);
 #endif
-    if(worker%G==0) {
-        auto score_ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_SHARD_SCORES_READY));
-        noc_semaphore_wait(score_ready,G);
-        // Program descriptors and L1 state persist across dispatches.  This
-        // is a per-dispatch equality barrier, not a monotonic global epoch.
+    // Each odd-shard quarter writes *all* four destination heads. A
+    // notification from only the matching quarter would let TopK consume
+    // the other three quarters before the last writer has finished.
+    const uint32_t team = cp3_pair ? 2*G : G;
+    if (worker % team == 0) {
+        auto score_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_semaphore(SKV4_SEM_SHARD_SCORES_READY));
+        noc_semaphore_wait(score_ready, team);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_RESET_B", 0);
 #endif
-        noc_semaphore_set(score_ready,0);
+        noc_semaphore_set(score_ready, 0);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_RESET_E", 0);
 #endif
-        release(worker,G);
+        release(worker, team);
     }
     await_epoch(1);
     if(cp3_pages) cb_push_back(SKV4_CB_LOCAL_SCORE_TILES,cp3_pages);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_READY_E", 0);
 #endif
-    // All native producer frontiers are retained until the head merges finish.
-    if(UNIQUE<=6*1024 && ((worker/G)&1u)==0) {
-        cb_reserve_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
-        auto child_ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-            get_semaphore(SKV4_SEM_TREE_FRONTIERS_READY));
-        noc_semaphore_wait_min(child_ready,1);
-        if((worker/G)!=0) noc_semaphore_set(child_ready,0);
-        cb_push_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
+    if (cp3_pair && cp3_pages) {
+        cb_reserve_back(SKV4_CB_COMPACT_TOPK_INPUT, 1);
+        cb_push_back(SKV4_CB_COMPACT_TOPK_INPUT, 1);
     }
     if(worker<G) {
         auto frontiers=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_FRONTIERS_READY));
@@ -692,9 +690,8 @@ void kernel_main() {
         cb_reserve_back(SKV4_CB_PEER_INDICES,4);
         auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             get_semaphore(SKV4_SEM_TREE_FRONTIERS_READY));
-        // Root retained the odd-shard child-row notification (count 1), then
-        // receives the two completed pair frontiers (counts 2 and 3).
-        noc_semaphore_wait_min(ready,3);
+        // Only the two completed peer pairs signal the root here.
+        noc_semaphore_wait_min(ready,2);
         noc_semaphore_set(ready,0);
         cb_push_back(SKV4_CB_PEER_VALUES,4);
         cb_push_back(SKV4_CB_PEER_INDICES,4);
@@ -1426,8 +1423,6 @@ void kernel_main() {
                     LIVE_KEYS*2);
     }
     noc_async_write_barrier();
-    if(compact_pair && (shard&1u))
-        notify(SKV4_SEM_TREE_FRONTIERS_READY,(shard-1)*G+quarter);
     cb_reserve_back(SKV4_CB_QUERY_READY,1);
     auto compact_control=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_write_ptr(SKV4_CB_QUERY_READY));
@@ -1441,7 +1436,8 @@ void kernel_main() {
     __sync_synchronize();
     cb_push_back(SKV4_CB_QUERY_READY,1);
     cb_pop_front(SKV4_CB_WRITER_CONTROL,1);
-    notify(SKV4_SEM_SHARD_SCORES_READY,shard*G);
+    const uint32_t leader = compact_pair ? (shard & ~1u) * G : shard * G;
+    notify(SKV4_SEM_SHARD_SCORES_READY, leader);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_ROUTE_E", 0);
 #endif
