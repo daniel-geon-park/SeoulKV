@@ -51,6 +51,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
             r0=sink,
             coarse_clusters=coarse_count,
             coarse_ids=coarse_ids,
+            head_dim=dim,
             compact=True,
             queue=queue,
         )

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 
+from seoulkv4._spec import TilePlan
 from . import leaf_routes
 from .dm import cb_descriptors, worker_layout, job_access, packet_args
 from seoulkv4._kernels.common.argument_abi import layout
@@ -37,7 +38,7 @@ READER = r"""
 void kernel_main() {
     constexpr auto ka = TensorAccessorArgs<0>();
     constexpr auto ca = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
-    constexpr uint32_t page = 2048, depth = 8;
+    constexpr uint32_t page = 2048, depth = SKV4_TILES;
     const auto keys = TensorAccessor(ka, LEAF_ARG(LEAF_KEYS), page);
     const auto centers = TensorAccessor(ca, LEAF_ARG(LEAF_CENTERS), page);
     const uint32_t key_start = LEAF_ARG(LEAF_KEY_ROW) / 32;
@@ -46,13 +47,13 @@ void kernel_main() {
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         cb_reserve_back(SKV4_CB_KEYS, depth);
         for (uint32_t k = 0; k < depth; ++k)
-            noc_async_read(get_noc_addr((key_start+b)*depth+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
+            noc_async_read(get_noc_addr((key_start+b)*LEAF_STRIDE+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_KEYS, depth);
         for (uint32_t c = 0; c < columns; ++c) {
             cb_reserve_back(SKV4_CB_CENTERS, depth);
             for (uint32_t k = 0; k < depth; ++k)
-                noc_async_read(get_noc_addr((center_start+c)*depth+k, centers), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
+                noc_async_read(get_noc_addr((center_start+c)*LEAF_STRIDE+k, centers), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
             noc_async_read_barrier();
             cb_push_back(SKV4_CB_CENTERS, depth);
         }
@@ -261,7 +262,7 @@ void kernel_main() {
     const uint32_t columns = (leaves + 31) / 32;
     MATH(SFPU_UNARY_INIT(unused));
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
-        cb_wait_front(keys, 8);
+        cb_wait_front(keys, SKV4_TILES);
         cb_reserve_back(score, 1);
         tile_regs_acquire();
         for (uint32_t c = 0; c < columns;) {
@@ -269,9 +270,9 @@ void kernel_main() {
             constexpr uint32_t group = 64;
             const uint32_t ntiles = remaining >= group ? group/32 : (remaining+31)/32;
             for (uint32_t t = 0; t < ntiles; ++t) {
-                cb_wait_front(centers, 8);
-                for (uint32_t k = 0; k < 8; ++k) matmul_tiles(keys, centers, k, k, t);
-                cb_pop_front(centers, 8);
+                cb_wait_front(centers, SKV4_TILES);
+                for (uint32_t k = 0; k < SKV4_TILES; ++k) matmul_tiles(keys, centers, k, k, t);
+                cb_pop_front(centers, SKV4_TILES);
             }
             if (remaining < group) {
                 MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
@@ -286,7 +287,7 @@ void kernel_main() {
         pack_tile(0, score);
         tile_regs_release();
         cb_push_back(score, 1);
-        cb_pop_front(keys, 8);
+        cb_pop_front(keys, SKV4_TILES);
     }
 }
 """
@@ -372,6 +373,7 @@ class ScoreGroup:
     key_row: int = 0
     center_row: int = 0
     route_page: int = 0
+    head_dim: int = 256
 
 
 def score_program(
@@ -420,13 +422,24 @@ def score_program(
             row[first_word], row[last_word] = first, last
             args.append(coord, row)
 
+    first = groups[0]
+    plan = TilePlan(first.head_dim)
+    stride = int(first.key_tiles.shape[-1]) // 32
+    if any(
+        g.head_dim != plan.dim or int(t.shape[-1]) != stride * 32
+        for g in groups for t in (g.key_tiles, g.center_tiles)
+    ) or stride < plan.tiles:
+        raise ValueError("inconsistent Lloyd operand widths")
+
     def kernel(source, config, tensors):
         compile_args = []
         for tensor in tensors:
             compile_args.extend(tt.TensorAccessorArgs(tensor).get_compile_time_args())
         return tt.KernelDescriptor(
             kernel_source=(
-                f"#define LEAF_TOP_ONE {int(top_one)}\n"
+                plan.defines()
+                + f"#define LEAF_STRIDE {stride}\n"
+                + f"#define LEAF_TOP_ONE {int(top_one)}\n"
                 f"#define COARSE_PACKED_IDS {int(packed_ids)}\n"
                 + job_access(packet is not None)
                 + HEADER
@@ -439,7 +452,6 @@ def score_program(
             config=config,
         )
 
-    first = groups[0]
     kernels = [
         kernel(
             READER, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles)
@@ -463,8 +475,8 @@ def score_program(
     cbs = cb_descriptors(
         *layout_key,
         (
-            (CB.KEYS, tt.bfloat16, 2048, 8),
-            (CB.CENTERS, tt.bfloat16, 2048, 16),
+            (CB.KEYS, tt.bfloat16, 2048, plan.tiles),
+            (CB.CENTERS, tt.bfloat16, 2048, 2 * plan.tiles),
             (CB.SCORE, tt.float32, 4096, 4),
             (CB.LABELS, tt.uint32, 2048, 2),
             (CB.ROUTES, tt.uint32, 64, max_groups),

@@ -18,6 +18,7 @@ class Partition:
     tokens: object
     plan: BucketPlan
     coarse_pairs: int
+    head_dim: int = 256
 
 
 def prepare_cell(
@@ -33,6 +34,7 @@ def prepare_cell(
     coarse_ids=None,
     coarse_labels=None,
     compact=False,
+    head_dim=256,
     queue=None,
 ):
     n = int(x.shape[-2])
@@ -47,6 +49,7 @@ def prepare_cell(
             seed=seed,
             initial_ids=coarse_ids,
             partition_only=True,
+            head_dim=head_dim,
             queue=queue,
         )
     bucketed, tokens, counts = partition(
@@ -62,7 +65,7 @@ def prepare_cell(
         compact=compact,
         queue=queue,
     )
-    return Partition(bucketed, tokens, plan, n * k0 * (coarse_iters + 1))
+    return Partition(bucketed, tokens, plan, n * k0 * (coarse_iters + 1), head_dim)
 
 
 def build_cell(tt, device, x, nc, *, seed, r0, local_iters=10, **options):
@@ -109,7 +112,9 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         )
         work = leaf_work.generate(tt, device, plan.placement, operands)
         local = pool["local"]
-        programs = leaf_replay.body(tt, device, local, operands, r0, local_iters)
+        programs = leaf_replay.body(
+            tt, device, local, operands, r0, local_iters, head_dim=part.head_dim
+        )
         leaf_replay.run(tt, device, programs, local, [work], capture=False)
     else:
         eager(
@@ -125,6 +130,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
             r0,
             local_iters,
             pool,
+            head_dim=part.head_dim,
         )
     if plan.ends and (offset != n or leaf != nc):
         raise RuntimeError("device hierarchy did not cover all keys/leaves")
@@ -155,6 +161,7 @@ def eager(
     r0,
     local_iters,
     pool,
+    head_dim=256,
 ):
     slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
     for start in range(0, len(slices), batch_size):
@@ -166,6 +173,7 @@ def eager(
             initial,
             batch,
             slots=slots,
+            head_dim=head_dim,
             iterations=local_iters,
             defer_sync=True,
         )

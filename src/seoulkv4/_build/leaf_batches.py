@@ -507,7 +507,7 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
         )
 
 
-def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
+def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False, head_dim=256):
     """Score independent leaf buckets and select labels in worker-local SRAM."""
     native = []
     for bucket in buckets:
@@ -543,6 +543,7 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False):
                 bucket.key_row,
                 bucket.center_row,
                 bucket.route_page,
+                head_dim=head_dim,
             )
         )
     grid = device.compute_with_storage_grid_size()
@@ -588,7 +589,7 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
     )
 
 
-def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=False):
+def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=False, head_dim=256):
     buckets = [
         Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3])))
         for i, s in enumerate(slices)
@@ -606,7 +607,7 @@ def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=
         if active and iterations:
             for _ in range(iterations):
                 assignment = assign_batch(
-                    tt, device, active, refining=True, defer_sync=queued
+                    tt, device, active, refining=True, defer_sync=queued, head_dim=head_dim
                 )
                 updates = update_batch(tt, device, active, defer_sync=queued)
                 if queued:
@@ -618,7 +619,7 @@ def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=
                         defer_sync=True,
                     )
                     break
-        assign_batch(tt, device, buckets, defer_sync=queued)
+        assign_batch(tt, device, buckets, defer_sync=queued, head_dim=head_dim)
     except BaseException:
         if queued:
             tt.synchronize_device(device)

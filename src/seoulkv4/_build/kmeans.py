@@ -206,6 +206,7 @@ def spherical(
     id_offset=0,
     epsilon=1e-9,
     partition_only=False,
+    head_dim=256,
     queue=None,
 ):
     if initial_ids is None:
@@ -223,7 +224,7 @@ def spherical(
     center_tiles = (
         queue.tiles(c) if queue else tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
     )
-    group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc)
+    group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc, head_dim=head_dim)
     if iterations == 0:
         leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only)
         return c, labels
