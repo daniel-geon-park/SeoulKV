@@ -156,6 +156,7 @@ def dataflow_program(
     compute=None,
     compute_cbs=(),
     compute_uses_jobs=False,
+    dst_full_sync=False,
     packet=None,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
@@ -244,6 +245,7 @@ def dataflow_program(
                     math_fidelity=tt.MathFidelity.HiFi4,
                     math_approx_mode=False,
                     fp32_dest_acc_en=True,
+                    dst_full_sync_en=dst_full_sync,
                 ),
             )
         )

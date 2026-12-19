@@ -192,6 +192,9 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         compute=vector_codec.COMPUTE,
         compute_cbs=vector_codec.buffers(tt),
         compute_uses_jobs=True,
+        # A one-page input alone still lost a V stripe on repeated whole-layer
+        # trace replay. Protect both Dst halves until the quartet is packed.
+        dst_full_sync=True,
         scratch=3072,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
