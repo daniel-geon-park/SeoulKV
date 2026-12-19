@@ -158,8 +158,16 @@ def dataflow_program(
     compute_uses_jobs=False,
     dst_full_sync=False,
     packet=None,
+    head_dim=None,
 ):
     """Bind independent row ranges on one or both data-movement RISCs per core."""
+    if head_dim is not None:
+        from seoulkv4._spec import TilePlan
+
+        defines = TilePlan(head_dim).defines()
+        preamble = defines + preamble
+        if compute is not None:
+            compute = defines + compute
     if packet is None:
         fields = tuple(jobs[0])
     else:

@@ -10,14 +10,14 @@ class TileCB(IntEnum):
     TILES = 3
 
 
-def buffers(tt):
-    return [(cb, tt.bfloat16, 2048, 8) for cb in TileCB]
+def buffers(tt, dim=256):
+    return [(cb, tt.bfloat16, 2048, dim // 32) for cb in TileCB]
 
 
 HEADER = cpp_defines(TileCB)
 
 TILE_OPERANDS = HEADER + r"""
-constexpr uint32_t row_bytes = 512, tile_bytes = 2048, width = 8;
+constexpr uint32_t row_bytes = 2 * SKV4_DIM, tile_bytes = 2048, width = SKV4_TILES;
 static_assert(MEM_ZEROS_SIZE >= row_bytes);
 const auto src = TensorAccessor(rows_args, LEAF_ARG(BUILD_RT_SRC), row_bytes);
 const auto dst = TensorAccessor(tiles_args, LEAF_ARG(BUILD_RT_DST), tile_bytes);
@@ -52,7 +52,7 @@ COMPUTE = HEADER + r"""
 #include "api/compute/tilize.h"
 
 void kernel_main() {
-    constexpr uint32_t input = SKV4_CB_ROWS, output = SKV4_CB_TILES, width = 8;
+    constexpr uint32_t input = SKV4_CB_ROWS, output = SKV4_CB_TILES, width = SKV4_TILES;
     compute_kernel_hw_startup(input, output);
     tilize_init(input, width, output);
     for (uint32_t b = LEAF_ARG(BUILD_RT_FIRST); b < LEAF_ARG(BUILD_RT_LAST); ++b) {

@@ -15,10 +15,10 @@ UPDATE = (
     + r"""
 // Each data mover owns one block of 32 centroids within a bucket.
 constexpr uint32_t width = 32, batch_rows = 16;
-const auto x = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 512);
+const auto x = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 2*SKV4_DIM);
 const auto owner_routes = TensorAccessor(routes_args, LEAF_ARG(BUILD_RT_ROUTE_BASE), 64);
 const auto tiled = TensorAccessor(tiles_args, LEAF_ARG(BUILD_RT_TILE_BASE), 2048);
-const auto dst = TensorAccessor(output_args, LEAF_ARG(BUILD_RT_OUT_BASE), 512);
+const auto dst = TensorAccessor(output_args, LEAF_ARG(BUILD_RT_OUT_BASE), 2*SKV4_DIM);
 const uint32_t n = LEAF_ARG(BUILD_RT_ROWS);
 auto send = [&](uint32_t word, const tt_l1_ptr uint32_t* members = nullptr) {
     cb_reserve_back(tag_cb, 1);
@@ -101,7 +101,7 @@ for (uint32_t g = 0; g < 8; ++g) {
         cb_reserve_back(input_cb, 1);
         const uint32_t ptr = get_write_ptr(input_cb);
         for (uint32_t i = 0; i < 4 && r < n; ++i) {
-            noc_async_read(get_noc_addr(key_row + r, x), ptr+i*512, 512);
+            noc_async_read(get_noc_addr(key_row + r, x), ptr+i*512, 2*SKV4_DIM);
             word |= owners[r] << (4*i);
             r = links[r];
         }
@@ -140,30 +140,30 @@ cb_wait_front(out_cb, groups);
 // One SFPU face is already one packed 512-byte BF16 row. Rebuild the
 // tile block from live rows and unchanged rows without scalar face edits.
 const uint32_t packed = get_read_ptr(out_cb);
-if (pack_tiles) cb_reserve_back(rows_cb, 8);
+if (pack_tiles) cb_reserve_back(rows_cb, SKV4_TILES);
 for (uint32_t c = 0; c < width; ++c) {
     uint64_t src;
     if (counts[c]) {
         const uint32_t addr = packed + (loc[c/4]*4 + c%4)*512;
-        noc_async_write(addr, get_noc_addr(center_row + first + c, dst), 512);
+        noc_async_write(addr, get_noc_addr(center_row + first + c, dst), 2*SKV4_DIM);
         src = get_noc_addr(addr);
     } else {
         src = get_noc_addr(center_row + first + c, dst);
     }
-    if (pack_tiles) noc_async_read(src, get_write_ptr(rows_cb) + c*512, 512);
+    if (pack_tiles) noc_async_read(src, get_write_ptr(rows_cb) + c*2*SKV4_DIM, 2*SKV4_DIM);
 }
 if (pack_tiles) {
     noc_async_read_barrier();
-    cb_push_back(rows_cb, 8);
+    cb_push_back(rows_cb, SKV4_TILES);
 }
 noc_async_write_barrier();
 cb_pop_front(out_cb, groups);
 if (pack_tiles) {
-    cb_wait_front(tiles_cb, 8);
-    for (uint32_t t = 0; t < 8; ++t)
-        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr((center_row + first) / 32 * 8 + t, tiled), 2048);
+    cb_wait_front(tiles_cb, SKV4_TILES);
+    for (uint32_t t = 0; t < SKV4_TILES; ++t)
+        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr((center_row + first) / 32 * SKV4_TILES + t, tiled), 2048);
     noc_async_write_barrier();
-    cb_pop_front(tiles_cb, 8);
+    cb_pop_front(tiles_cb, SKV4_TILES);
 }
 cb_pop_front(sum_cb, 2*groups);
 """
@@ -200,9 +200,9 @@ def _tiles(tt, device, source):
     )
 
 
-def _buffers(tt, device, size, leaves):
-    keys = allocate(tt, device, size, 256, tt.bfloat16)
-    centers = allocate(tt, device, (leaves + 31) // 32 * 32, 256, tt.bfloat16)
+def _buffers(tt, device, size, leaves, head_dim=256):
+    keys = allocate(tt, device, size, head_dim, tt.bfloat16)
+    centers = allocate(tt, device, (leaves + 31) // 32 * 32, head_dim, tt.bfloat16)
     return dict(
         keys=keys,
         centers=centers,
@@ -215,11 +215,11 @@ def _buffers(tt, device, size, leaves):
     )
 
 
-def arena(tt, device):
+def arena(tt, device, head_dim=256):
     """Six stable interleaved tensors shared across bounded batches."""
     rows = leaf_schedule.KEYS * 32
-    keys = allocate(tt, device, rows, 256, tt.bfloat16)
-    centers = allocate(tt, device, leaf_schedule.CENTERS * 32, 256, tt.bfloat16)
+    keys = allocate(tt, device, rows, head_dim, tt.bfloat16)
+    centers = allocate(tt, device, leaf_schedule.CENTERS * 32, head_dim, tt.bfloat16)
     return dict(
         keys=keys,
         centers=centers,
@@ -236,7 +236,7 @@ def _capacity(n):
     return (n + quantum - 1) // quantum * quantum
 
 
-def workspace(tt, device, slices, batch_size, *, pool=None):
+def workspace(tt, device, slices, batch_size, *, pool=None, head_dim=256):
     """Reuse slots after the emission fence, including across heads of one build."""
     slots = []
     for i in range(min(batch_size, len(slices))):
@@ -247,13 +247,13 @@ def workspace(tt, device, slices, batch_size, *, pool=None):
         if rows > MAX_NATIVE_ROWS:
             slots.append(None)
         elif pool is None:
-            slots.append(_buffers(tt, device, rows, leaves))
+            slots.append(_buffers(tt, device, rows, leaves, head_dim))
         else:
             old_rows, old_leaves, buffers = pool.get(i, (0, 0, None))
             if rows > old_rows or leaves > old_leaves:
                 rows = max(old_rows, _capacity(rows))
                 leaves = max(old_leaves, _capacity(leaves))
-                buffers = _buffers(tt, device, rows, leaves)
+                buffers = _buffers(tt, device, rows, leaves, head_dim)
                 pool[i] = (rows, leaves, buffers)
             slots.append(buffers)
     return slots
@@ -312,6 +312,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
         )
         work.extend(dict(job, cfirst=first) for first in range(0, padded, 32))
     first = buckets[0]
+    dim = int(first.keys.shape[-1])
     # All tensors have identical interleaved page layouts for a given operand.
     # The per-worker addresses select the actual bucket. Keep ALL owners alive
     # until every wave finishes, including outputs from earlier waves.
@@ -338,14 +339,15 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
             device,
             UPDATE,
             witnesses,
-            pages=dict(keys=512, routes=64, tiles=2048, output=512),
+            head_dim=dim,
+            pages=dict(keys=2 * dim, routes=64, tiles=2048, output=2 * dim),
             scalars={},
             jobs=readers,
             writer_jobs=writers or None,
             defer_sync=defer_sync,
             preamble=leaf_routes.HEADER,
             compute=leaf_reduce.compute(bool(writers)),
-            compute_cbs=leaf_reduce.buffers(tt, bool(writers)),
+            compute_cbs=leaf_reduce.buffers(tt, bool(writers), dim),
             # Counts, two uint16 row lists, and one
             # 64-byte membership page per block of 32 keys.
             scratch=128
@@ -357,7 +359,7 @@ def update_batch(tt, device, buckets, *, defer_sync=False):
 
 
 COPY_ROWS = r"""
-constexpr uint32_t row_bytes = 512, depth = 16;
+constexpr uint32_t row_bytes = 2*SKV4_DIM, depth = 16;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t offset = LEAF_ARG(BUILD_RT_OFFSET);
 const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
@@ -428,6 +430,7 @@ def score_ranges(buckets, workers, *, top_one):
 
 
 def extract_keys(tt, device, bucketed, buckets, *, defer_sync=False):
+    dim = int(bucketed.shape[-1])
     sizes = [b.size for b in buckets]
     work = [
         dict(
@@ -445,7 +448,8 @@ def extract_keys(tt, device, bucketed, buckets, *, defer_sync=False):
         device,
         COPY_ROWS,
         dict(keys=bucketed, output=buckets[0].keys, label_rows=buckets[0].labels),
-        pages=dict(keys=512, output=512, label_rows=64),
+        head_dim=dim,
+        pages=dict(keys=2 * dim, output=2 * dim, label_rows=64),
         scalars={},
         jobs=work,
         scratch=16 * 512 + 64,
@@ -454,6 +458,7 @@ def extract_keys(tt, device, bucketed, buckets, *, defer_sync=False):
 
 
 def tile_operands(tt, device, buckets, *, defer_sync=False):
+    dim = int(buckets[0].keys.shape[-1])
     operands = []
 
     for bucket in buckets:
@@ -496,12 +501,13 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
             device,
             TILE_OPERANDS,
             dict(rows=wave[0][0], tiles=wave[0][1]),
-            pages=dict(rows=512, tiles=2048),
+            head_dim=dim,
+            pages=dict(rows=2 * dim, tiles=2048),
             scalars={},
             jobs=jobs,
             scratch=64,
             compute=tiling.COMPUTE,
-            compute_cbs=tiling.buffers(tt),
+            compute_cbs=tiling.buffers(tt, dim),
             compute_uses_jobs=True,
             defer_sync=defer_sync,
         )
@@ -555,14 +561,15 @@ def assign_batch(tt, device, buckets, *, refining=False, defer_sync=False, head_
 
 GATHER_BUCKETS = (
     r"""
-const auto source = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 512);
-const auto dest = TensorAccessor(centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 512);
+const auto source = TensorAccessor(keys_args, LEAF_ARG(BUILD_RT_KEY_BASE), 2*SKV4_DIM);
+const auto dest = TensorAccessor(centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 2*SKV4_DIM);
 """
     + kmeans.GATHER_ROWS
 )
 
 
 def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
+    dim = int(buckets[0].keys.shape[-1])
     jobs = [
         dict(
             first=first,
@@ -581,7 +588,8 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
         device,
         GATHER_BUCKETS,
         dict(keys=buckets[0].keys, indices=initial, centroids=buckets[0].centers),
-        pages=dict(keys=512, indices=64, centroids=512),
+        head_dim=dim,
+        pages=dict(keys=2 * dim, indices=64, centroids=2 * dim),
         scalars={},
         jobs=jobs,
         scratch=576,
@@ -591,7 +599,7 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
 
 def fit(tt, device, bucketed, initial, slices, *, slots, iterations, defer_sync=False, head_dim=256):
     buckets = [
-        Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3])))
+        Bucket(*s, **(slots[i] or _buffers(tt, device, s[2], s[3], head_dim)))
         for i, s in enumerate(slices)
     ]
     active = [b for b in buckets if b.size >= b.leaves]

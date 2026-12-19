@@ -55,7 +55,7 @@ def build(
         ROW_QUANT,
         dict(source=source, rows=rows, ranges=ranges),
         queue=queue,
-        pages=dict(source=512, rows=256, ranges=256),
+        pages=dict(source=2 * int(source.shape[-1]), rows=256, ranges=256),
         scalars=dict(dim=dim),
         jobs=row_jobs,
         writer_jobs=row_jobs,

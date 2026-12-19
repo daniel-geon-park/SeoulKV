@@ -64,12 +64,15 @@ _CONVERGENCE = r"""
 
 
 def body(tt, device, local, x, r0, iterations, *, head_dim=256):
+    row_bytes = 2 * head_dim
+
     def flow(op, source, tensors, pages, scratch, **options):
         return dm.dataflow_program(
             tt,
             device,
             source,
             tensors,
+            head_dim=head_dim,
             pages=dict(zip(tensors, pages, strict=True)),
             scalars=dict(r0=r0) if op == Op.EMIT else {},
             scratch=scratch,
@@ -82,24 +85,24 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
         Op.COPY,
         leaf_batches.COPY_ROWS,
         dict(keys=x["source"], output=x["keys"], label_rows=x["labels"]),
-        (512, 512, 64),
+        (row_bytes, row_bytes, 64),
         16 * 512 + 64,
     )
     gather = flow(
         Op.GATHER,
         leaf_batches.GATHER_BUCKETS,
         dict(keys=x["keys"], indices=x["seeds"], centroids=x["centers"]),
-        (512, 64, 512),
+        (row_bytes, 64, row_bytes),
         576,
     )
     tile = flow(
         Op.TILE,
         tiling.TILE_OPERANDS,
         dict(rows=x["keys"], tiles=x["key_tiles"]),
-        (512, 2048),
+        (row_bytes, 2048),
         64,
         compute=tiling.COMPUTE,
-        compute_cbs=tiling.buffers(tt),
+        compute_cbs=tiling.buffers(tt, head_dim),
         compute_uses_jobs=True,
     )
 
@@ -132,14 +135,14 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             tiles=x["center_tiles"],
             output=x["centers"],
         ),
-        (512, 64, 2048, 512),
+        (row_bytes, 64, 2048, row_bytes),
         max(
             64 * s.WORKERS,
             128 + 64 * ((s.MAX_ROWS + 15) // 16 + (s.MAX_ROWS + 31) // 32),
         ),
         preamble=leaf_routes.HEADER + _CONVERGENCE_HEADER,
         compute=leaf_reduce.compute(True),
-        compute_cbs=leaf_reduce.buffers(tt, True),
+        compute_cbs=leaf_reduce.buffers(tt, True, head_dim),
     )
     emit = flow(
         Op.EMIT,
@@ -151,7 +154,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             centroids=x["result"],
             memberships=x["memberships"],
         ),
-        (64, 64, 512, 512, 64),
+        (64, 64, row_bytes, row_bytes, 64),
         640,
     )
     return (copy, gather, tile) + iterations * (one, update) + (two, emit)
@@ -204,13 +207,13 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
     """Advance the same fixed set of programs across every batch and head."""
     from .leaf_work import local_packets, generate
 
-    buffers = leaf_batches.arena(tt, device)
+    buffers = leaf_batches.arena(tt, device, parts[0].head_dim)
     local = local_packets(tt, device)
     heads, tables = [], []
     for part, seeds in zip(parts, initial, strict=True):
         n = int(part.keys.shape[-2])
         out = dict(
-            centroids=dm.allocate(tt, device, nc, 256, tt.bfloat16),
+            centroids=dm.allocate(tt, device, nc, parts[0].head_dim, tt.bfloat16),
             memberships=dm.allocate(tt, device, n, 16, tt.uint32),
         )
         heads.append(out)

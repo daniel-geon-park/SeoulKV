@@ -155,7 +155,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
     residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
     residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
     kv8 = allocate(tt, device, 4 * context, 2 * dim, tt.fp8_e4m3)
-    normalized = allocate(tt, device, 4 * (r1 - r0), 256, tt.bfloat16)
+    normalized = allocate(tt, device, 4 * (r1 - r0), dim, tt.bfloat16)
     tensors = dict(
         keys=k,
         values=v,
@@ -181,7 +181,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
             residual2=p2,
             residual4=p4,
             kv8=2 * dim,
-            normalized=512,
+            normalized=2 * dim,
             status=64,
         ),
         scalars=dict(
@@ -190,6 +190,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         jobs=work,
         writer_jobs=work,
         compute=vector_codec.COMPUTE,
+        head_dim=dim,
         compute_cbs=vector_codec.buffers(tt),
         compute_uses_jobs=True,
         # A one-page input alone still lost a V stripe on repeated whole-layer

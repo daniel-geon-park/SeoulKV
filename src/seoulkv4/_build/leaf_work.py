@@ -196,6 +196,8 @@ def local_packets(tt, device, words=PACKET):
 
 
 def generate(tt, device, placement, operands, *, queue=None):
+    row_bytes = 2 * int(operands["source"].shape[-1])
+    pages = dict(PAGES, source=row_bytes, result=row_bytes, keys=row_bytes, centers=row_bytes)
     work = dm.allocate(tt, device, s.BATCHES * s.WORKERS, PACKET, tt.uint32)
     dm.launch(
         tt,
@@ -203,7 +205,7 @@ def generate(tt, device, placement, operands, *, queue=None):
         GENERATE,
         dict(placement=placement, work=work, **operands),
         queue=queue,
-        pages=dict(placement=s.SLOTS * 32, work=4 * PACKET, **PAGES),
+        pages=dict(placement=s.SLOTS * 32, work=4 * PACKET, **pages),
         scalars={},
         jobs=[dict(stage=int(op), batch=b) for b in range(s.BATCHES) for op in Op],
         scratch=s.SLOTS * 32 + s.WORKERS * 64,

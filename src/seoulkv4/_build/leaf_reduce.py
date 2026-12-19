@@ -23,7 +23,7 @@ class StreamCB(IntEnum):
     WRITER_TILES = 15
 
 
-def buffers(tt, paired):
+def buffers(tt, paired, dim=256):
     # A RISC submits all eight quartets before waiting for results.
     # Provision all output pages to avoid a circular wait.
     cb = StreamCB
@@ -39,8 +39,8 @@ def buffers(tt, paired):
         # Preserve all FP32 mean bits across UNPACK.
         yield means, tt.uint32, 4096, 8
         yield out, tt.bfloat16, 2048, 8
-        yield rows, tt.bfloat16, 2048, 8
-        yield tiles, tt.bfloat16, 2048, 8
+        yield rows, tt.bfloat16, 2048, dim // 32
+        yield tiles, tt.bfloat16, 2048, dim // 32
         if not paired:
             break
 
@@ -93,7 +93,7 @@ inline void ordered_norms() {
     // Transpose 8-lane subvectors so each register carries all four
     // centers. Dst tile 0 is free after the last scatter in a quartet.
     #pragma GCC unroll 8
-    for (uint32_t j = 0; j < 8; ++j) {
+    for (uint32_t j = 0; j < SKV4_TILES; ++j) {
         sfpi::vFloat a = sfpi::dst_reg[32+j], b = sfpi::dst_reg[40+j];
         sfpi::vFloat c = sfpi::dst_reg[48+j], d = sfpi::dst_reg[56+j];
         sfpi::subvec_transp(a, b, c, d);
@@ -106,7 +106,7 @@ inline void ordered_norms() {
     // Rotate the partial sums, not the input. Lane 0 follows coordinates
     // 0,1,...,255 in order and returns to its starting lane every 16 terms.
     sfpi::vFloat sum = 0.f;
-    for (uint32_t row = 0; row < 16; ++row) {
+    for (uint32_t row = 0; row < 2*SKV4_TILES; ++row) {
         sfpi::vFloat even = sfpi::dst_reg[2*row], odd = sfpi::dst_reg[2*row+1];
         #pragma GCC unroll 8
         for (uint32_t i = 0; i < 8; ++i) {
@@ -133,13 +133,13 @@ inline void scatter(uint32_t codes, uint32_t reset,
         if (!(codes & valid_row)) break;
         const uint32_t dest = (codes & 3) * 8;
         #pragma GCC unroll 8
-        for (uint32_t j = 0; j < 8; ++j) {
+        for (uint32_t j = 0; j < SKV4_TILES; ++j) {
             sfpi::vFloat x = sfpi::dst_reg[src*8+j], p = sfpi::dst_reg[32+dest+j];
             sfpi::dst_reg[32+dest+j] = p + x;
         }
         if (codes & shard_end) {
             #pragma GCC unroll 8
-            for (uint32_t j = 0; j < 8; ++j) {
+            for (uint32_t j = 0; j < SKV4_TILES; ++j) {
                 sfpi::vFloat p = sfpi::dst_reg[32+dest+j], s = sfpi::dst_reg[64+dest+j];
                 sfpi::dst_reg[64+dest+j] = s + p;
                 sfpi::dst_reg[32+dest+j] = 0.f;
@@ -151,7 +151,7 @@ inline void scatter(uint32_t codes, uint32_t reset,
         for (uint32_t f = 0; f < 4; ++f) {
             const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(reciprocal[f]));
             #pragma GCC unroll 8
-            for (uint32_t j = 0; j < 8; ++j) {
+            for (uint32_t j = 0; j < SKV4_TILES; ++j) {
                 sfpi::vFloat sum = sfpi::dst_reg[64+8*f+j];
                 sfpi::vFloat mean = sum * scale;
                 sfpi::dst_reg[64+8*f+j] = mean;
@@ -167,7 +167,7 @@ inline void normalize_rows(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
     for (uint32_t f = 0; f < 4; ++f) {
         sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(scales[f]));
         #pragma GCC unroll 8
-        for (uint32_t j = 0; j < 8; ++j) {
+        for (uint32_t j = 0; j < SKV4_TILES; ++j) {
             sfpi::vFloat x = sfpi::dst_reg[8*f+j];
             // Round once using the same nearest-even rule as to_bf16.
             // Give PACK an exactly BF16-representable FP32 input.
@@ -251,7 +251,7 @@ inline bool rescale() {
 
 template <uint32_t rows, uint32_t tiles>
 inline void tile_centers() {
-    constexpr uint32_t width = 8;
+    constexpr uint32_t width = SKV4_TILES;
     tilize_init_short_with_dt(SKV4_CB_READER_MEANS, rows, width, tiles);
     cb_wait_front(rows, width);
     cb_reserve_back(tiles, width);

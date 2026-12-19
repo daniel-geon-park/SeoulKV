@@ -40,7 +40,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         x = (
             queue.head_rows(encoded["normalized"], head, n)
             if queue
-            else tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, 256))
+            else tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, dim))
         )
         part = hierarchical.prepare_cell(
             tt,

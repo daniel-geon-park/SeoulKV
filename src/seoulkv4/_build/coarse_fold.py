@@ -36,7 +36,7 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
         const uint32_t input = get_write_ptr(in);
         for (uint32_t j = 0; j < live; ++j) {
             const uint32_t page = (w+j)*count + c;
-            noc_async_read(get_noc_addr(page, sums), input + j*1024, 1024);
+            noc_async_read(get_noc_addr(page, sums), input + j*1024, 4*SKV4_DIM);
             noc_async_read(get_noc_addr(page, counts), base + j*64, 64);
         }
         noc_async_read_barrier();
@@ -45,22 +45,22 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     }
     cb_wait_front(out, 1);
     if (!n) {
-        noc_async_read(get_noc_addr(cfirst+c, previous), output_row, 512);
+        noc_async_read(get_noc_addr(cfirst+c, previous), output_row, 2*SKV4_DIM);
         noc_async_read_barrier();
     } else {
         auto sum = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(out));
         float norm = 0;
-        for (uint32_t d = 0; d < 256; ++d) {
+        for (uint32_t d = 0; d < SKV4_DIM; ++d) {
             sum[d] /= float(n);
             norm += sum[d] * sum[d];
         }
         FloatWord epsilon;
         epsilon.u = get_compile_time_arg_val(BUILD_CT_EPSILON_BITS);
         float inv = invnorm(norm, epsilon.f);
-        for (uint32_t d = 0; d < 256; ++d) row[d] = to_bf16(sum[d]*inv);
+        for (uint32_t d = 0; d < SKV4_DIM; ++d) row[d] = to_bf16(sum[d]*inv);
     }
     cb_pop_front(out, 1);
-    noc_async_write(output_row, get_noc_addr(cfirst+c, output), 512);
+    noc_async_write(output_row, get_noc_addr(cfirst+c, output), 2*SKV4_DIM);
     noc_async_write_barrier();
 }
 """
@@ -80,7 +80,7 @@ namespace ckernel::sfpu {
 inline void fold_partials(uint32_t first, uint32_t live) {
     // Tile 0 holds four input faces, tile 1 holds the running sum.
     #pragma GCC unroll 8
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (uint32_t i = 0; i < SKV4_TILES; ++i) {
         sfpi::vFloat acc = first ? sfpi::vFloat(0.0f) : sfpi::vFloat(sfpi::dst_reg[32+i]);
         acc = acc + sfpi::vFloat(sfpi::dst_reg[i]);
         if (live > 1) acc = acc + sfpi::vFloat(sfpi::dst_reg[8+i]);

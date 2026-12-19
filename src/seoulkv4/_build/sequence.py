@@ -143,12 +143,13 @@ class LayerSequence:
         self.report = None
 
     def head_rows(self, source, head, n):
-        out = dm.allocate(self.tt, self.device, n, 256, self.tt.bfloat16)
+        dim = int(source.shape[-1])
+        out = dm.allocate(self.tt, self.device, n, dim, self.tt.bfloat16)
         result = self.add(
             self.tt.slice,
             source,
             (head * n, 0),
-            ((head + 1) * n, 256),
+            ((head + 1) * n, dim),
             output_tensor=out,
         )
         if result.buffer_address() != out.buffer_address():
@@ -159,10 +160,10 @@ class LayerSequence:
         from .kmeans import jobs
 
         tt, device = self.tt, self.device
-        n = int(rows.shape[-2])
+        n, dim = tuple(rows.shape)[-2:]
         blocks = (n + 31) // 32
         output = tt.allocate_tensor_on_device(
-            tt.Shape((blocks * 32, 256)),
+            tt.Shape((blocks * 32, dim)),
             tt.bfloat16,
             tt.TILE_LAYOUT,
             device,
@@ -177,12 +178,13 @@ class LayerSequence:
                 device,
                 tiling.TILE_OPERANDS,
                 dict(rows=rows, tiles=output),
-                pages=dict(rows=512, tiles=2048),
+                head_dim=dim,
+                pages=dict(rows=2 * dim, tiles=2048),
                 scalars={},
                 jobs=jobs(device, blocks, workers=110, extra=lambda _: args),
                 scratch=64,
                 compute=tiling.COMPUTE,
-                compute_cbs=tiling.buffers(tt),
+                compute_cbs=tiling.buffers(tt, dim),
                 compute_uses_jobs=True,
             )
         )

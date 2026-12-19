@@ -120,7 +120,7 @@ for (uint32_t start = first; start < last; start += 4) {
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);
             const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;
-            noc_async_write(src, get_noc_addr(head*(r1-r0) + i-r0, normalized), 512);
+            noc_async_write(src, get_noc_addr(head*(r1-r0) + i-r0, normalized), 2*dim);
         }
     }
     noc_async_write_barrier();
@@ -214,7 +214,7 @@ namespace ckernel::sfpu {
     // owns one key. Rotate the accumulator after each four coordinates so
     // lane zero visits all 256 in the same order as the scalar reference.
     #pragma GCC unroll 4
-    for (uint32_t j = 0; j < 4; ++j) {
+    for (uint32_t j = 0; j < 2*((SKV4_TILES+3)/4); ++j) {
         sfpi::vUInt a = load_word(j), b = load_word(8+j);
         sfpi::vUInt c = load_word(16+j), d = load_word(24+j);
         sfpi::subvec_transp(a, b, c, d);
@@ -225,7 +225,7 @@ namespace ckernel::sfpu {
         sfpi::dst_reg[base+6].mode<sfpi::DataLayout::U32>() = d;
     }
     #pragma GCC unroll 4
-    for (uint32_t i = 0; i < 16; ++i) {
+    for (uint32_t i = 0; i < 2*SKV4_TILES; ++i) {
         auto raw = load_word(32+i);
         sfpi::vFloat x = sfpi::as<sfpi::vFloat>(sfpi::shft(raw, 16));
         sfpi::vFloat y = sfpi::as<sfpi::vFloat>(raw & 0xffff0000u);
@@ -233,7 +233,7 @@ namespace ckernel::sfpu {
         sfpi::dst_reg[97+2*i] = y*y;
     }
     sfpi::vFloat sum = 0.f;
-    for (uint32_t row = 0; row < 8; ++row) {
+    for (uint32_t row = 0; row < SKV4_TILES; ++row) {
         sfpi::vFloat x0 = sfpi::dst_reg[96+4*row];
         sfpi::vFloat x1 = sfpi::dst_reg[97+4*row];
         sfpi::vFloat x2 = sfpi::dst_reg[98+4*row];
@@ -273,7 +273,7 @@ namespace ckernel::sfpu {
     for (uint32_t row = 0; row < 4; ++row) {
         sfpi::vFloat factor = sfpi::dst_reg[32 + row];
         #pragma GCC unroll 4
-        for (uint32_t j = 0; j < 4; ++j) {
+        for (uint32_t j = 0; j < 2*((SKV4_TILES+3)/4); ++j) {
             auto raw = load_word(8*row + j);
             sfpi::vFloat x = sfpi::as<sfpi::vFloat>(sfpi::shft(raw, 16));
             sfpi::vFloat y = sfpi::as<sfpi::vFloat>(raw & 0xffff0000u);
@@ -287,7 +287,7 @@ namespace ckernel::sfpu {
 
 inline void encode_rows() {
     for (uint32_t row = 0; row < 4; ++row) {
-        for (uint32_t half = 0; half < 2; ++half) {
+        for (uint32_t half = 0; half < (SKV4_TILES+3)/4; ++half) {
             const uint32_t i = 8*row + 2*half;
             sfpi::vUInt x = codes(load_word(i), 4*half) |
                             sfpi::shft(codes(load_word(i+1), 4*half+2), 16);
@@ -299,6 +299,7 @@ inline void encode_rows() {
         }
     }
     for (uint32_t i = 0; i < 32; i += 2) {
+        if ((i%4)*2 >= SKV4_TILES) continue;
         sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
             fp8_pair(load_word(i)) | sfpi::shft(fp8_pair(load_word(i+1)), 16);
     }

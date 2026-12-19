@@ -43,12 +43,12 @@ for(uint32_t d=0;d<16;++d) token[d]=0;
 noc_async_read(get_noc_addr(worker,cursors),base,width*4);noc_async_read_barrier();
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
     noc_async_read(get_noc_addr(r,labels),base+width*4,64);
-    noc_async_read(get_noc_addr(r,keys),input,512);noc_async_read_barrier();
+    noc_async_read(get_noc_addr(r,keys),input,2*SKV4_DIM);noc_async_read_barrier();
     uint32_t c=label[0];
     if(c>=width) continue;
     const uint32_t dest=cursor[c]++;
     token[0]=r0+r;
-    noc_async_write(input,get_noc_addr(dest,output),512);
+    noc_async_write(input,get_noc_addr(dest,output),2*SKV4_DIM);
     noc_async_write(packet,get_noc_addr(dest,tokens),64);noc_async_write_barrier();
 }
 """
@@ -72,8 +72,8 @@ for(uint32_t r=LEAF_ARG(BUILD_RT_FIRST);r<LEAF_ARG(BUILD_RT_LAST);++r) {
     noc_async_write(base,get_noc_addr(token[0]-r0,memberships),64);noc_async_write_barrier();
 }
 for(uint32_t c=LEAF_ARG(BUILD_RT_CFIRST);c<LEAF_ARG(BUILD_RT_CLAST);++c) {
-    noc_async_read(get_noc_addr(center_row+c,source_centroids),base+128,512);noc_async_read_barrier();
-    noc_async_write(base+128,get_noc_addr(leaf+c,centroids),512);noc_async_write_barrier();
+    noc_async_read(get_noc_addr(center_row+c,source_centroids),base+128,2*SKV4_DIM);noc_async_read_barrier();
+    noc_async_write(base+128,get_noc_addr(leaf+c,centroids),2*SKV4_DIM);noc_async_write_barrier();
 }
 """
 
@@ -85,7 +85,7 @@ EMIT = (
 EMIT_BUCKETS = (
     r"""
 const auto source_labels = TensorAccessor(labels_args, LEAF_ARG(BUILD_RT_LABEL_BASE), 64);
-const auto source_centroids = TensorAccessor(local_centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 512);
+const auto source_centroids = TensorAccessor(local_centroids_args, LEAF_ARG(BUILD_RT_CENT_BASE), 2*SKV4_DIM);
 """
     + EMIT_ROWS
 )
@@ -120,7 +120,8 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         scratch=max(65536, (workers + 1) * width * 4),
     )
     n = int(x.shape[-2])
-    output = allocate(tt, device, n, 256, tt.bfloat16)
+    dim = int(x.shape[-1])
+    output = allocate(tt, device, n, dim, tt.bfloat16)
     tokens = allocate(tt, device, n, 16, tt.uint32)
     launch(
         tt,
@@ -128,7 +129,8 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         SCATTER,
         dict(keys=x, labels=labels, cursors=cursors, output=output, tokens=tokens),
         queue=queue,
-        pages=dict(keys=512, labels=64, cursors=width * 4, output=512, tokens=64),
+        head_dim=dim,
+        pages=dict(keys=2 * dim, labels=64, cursors=width * 4, output=2 * dim, tokens=64),
         scalars=dict(width=width, r0=r0),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
     )
@@ -136,6 +138,7 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
 
 
 def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc, r0):
+    dim = int(output.shape[-1])
     n = int(labels.shape[-2])
     work = jobs(device, n)
     # Cover all centroid rows independently of the key range on each worker.
@@ -150,8 +153,9 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
             centroids=output,
             memberships=memberships,
         ),
+        head_dim=dim,
         pages=dict(
-            labels=64, tokens=64, local_centroids=512, centroids=512, memberships=64
+            labels=64, tokens=64, local_centroids=2 * dim, centroids=2 * dim, memberships=64
         ),
         scalars=dict(r0=r0),
         jobs=[
@@ -170,6 +174,7 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
 def emit_buckets(
     tt, device, buckets, tokens, centroids, memberships, *, r0, ranges, defer_sync=False
 ):
+    dim = int(centroids.shape[-1])
     jobs = []
     for i, first, last in ranges:
         b = buckets[i]
@@ -198,8 +203,9 @@ def emit_buckets(
             centroids=centroids,
             memberships=memberships,
         ),
+        head_dim=dim,
         pages=dict(
-            labels=64, tokens=64, local_centroids=512, centroids=512, memberships=64
+            labels=64, tokens=64, local_centroids=2 * dim, centroids=2 * dim, memberships=64
         ),
         scalars=dict(r0=r0),
         jobs=jobs,

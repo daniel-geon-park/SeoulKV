@@ -31,8 +31,12 @@ const uint32_t last = 16 * get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t c = first; c < last; c += 8) {
     cb_reserve_back(in, 1);
     const uint32_t tile = get_write_ptr(in);
-    for (uint32_t j = 0; j < 8; ++j)
-        noc_async_read(get_noc_addr(c+j, source), tile + 512*j, 512);
+    constexpr uint32_t bytes = 2*get_compile_time_arg_val(BUILD_CT_DIM);
+    for (uint32_t j = 0; j < 8; ++j) {
+        noc_async_read(get_noc_addr(c+j, source), tile + 512*j, bytes);
+        if constexpr (bytes < 512)
+            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), tile+512*j+bytes, 512-bytes);
+    }
     noc_async_read_barrier();
     constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_DIM)/32;
     if constexpr (width < 8) {

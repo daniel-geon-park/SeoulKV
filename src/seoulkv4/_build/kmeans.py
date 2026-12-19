@@ -25,9 +25,9 @@ for(uint32_t i=first;i<last;++i) {
     if(i<live) {
         const uint32_t pos = LEAF_ARG(BUILD_RT_ID_OFFSET) + i;
         if(pos/16!=cached) {noc_async_read(get_noc_addr(pos/16,indices),base,64);noc_async_read_barrier();cached=pos/16;}
-        noc_async_read(get_noc_addr(key_row+ids[pos%16],source),base+64,512);noc_async_read_barrier();
-    } else for(uint32_t d=0;d<256;++d) row[d]=0;
-    noc_async_write(base+64,get_noc_addr(center_row+i,dest),512);noc_async_write_barrier();
+        noc_async_read(get_noc_addr(key_row+ids[pos%16],source),base+64,2*SKV4_DIM);noc_async_read_barrier();
+    } else for(uint32_t d=0;d<SKV4_DIM;++d) row[d]=0;
+    noc_async_write(base+64,get_noc_addr(center_row+i,dest),2*SKV4_DIM);noc_async_write_barrier();
 }
 """
 
@@ -72,14 +72,16 @@ def jobs(device, n, *, workers=None, extra=None):
 
 def gather(tt, device, x, indices, nc, *, offset=0, queue=None):
     padded = (nc + 31) // 32 * 32
-    centroids = allocate(tt, device, padded, 256, tt.bfloat16)
+    dim = int(x.shape[-1])
+    centroids = allocate(tt, device, padded, dim, tt.bfloat16)
     launch(
         tt,
         device,
         GATHER,
         dict(keys=x, indices=indices, centroids=centroids),
         queue=queue,
-        pages=dict(keys=512, indices=64, centroids=512),
+        head_dim=dim,
+        pages=dict(keys=2 * dim, indices=64, centroids=2 * dim),
         scalars={},
         jobs=jobs(device, padded, extra=lambda _: dict(live=nc, id_offset=offset)),
     )
@@ -102,7 +104,7 @@ def assign(tt, device, x, centroids, *, live, chunk=8192):
     chunk = min(chunk, max(32, ((16 * 2**20 // width) // 32) * 32))
     for start in range(0, n, chunk):
         end = min(n, start + chunk)
-        xx = tt.slice(x, (start, 0), (end, 256))
+        xx = tt.slice(x, (start, 0), (end, int(x.shape[-1])))
         query_tiles = tt.to_layout(xx, tt.TILE_LAYOUT, pad_value=0)
         score_tiles = tt.matmul(
             query_tiles,
@@ -128,7 +130,7 @@ def assign(tt, device, x, centroids, *, live, chunk=8192):
 
 
 def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
-    out = allocate(tt, device, int(previous.shape[-2]), 256, tt.bfloat16)
+    out = allocate(tt, device, int(previous.shape[-2]), int(previous.shape[-1]), tt.bfloat16)
     tiles = tt.to_layout(x, tt.TILE_LAYOUT, pad_value=0)
     updates = _update_programs(tt, device, tiles, labels, previous, out, epsilon)
     repeat_rounds(tt, device, updates, 1)
@@ -137,7 +139,7 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
 
 def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_ids=False):
     """Bind partial and final reductions to a shared, per-call scratch allocation."""
-    padded = int(previous.shape[-2])
+    padded, dim = tuple(previous.shape)[-2:]
     work = jobs(device, int(x.shape[-2]))
     workers = len(work)
     # Shard ends need not be tile aligned. Each tile has one label page
@@ -148,7 +150,7 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
     route_bytes = tiles * (64 + 4 * 4) if packed_ids else 32 * 64
     grid = device.compute_with_storage_grid_size()
     scratch_rows = workers * min(128, padded)
-    sums = allocate(tt, device, scratch_rows, 256, tt.float32)
+    sums = allocate(tt, device, scratch_rows, dim, tt.float32)
     counts = allocate(tt, device, scratch_rows, 16, tt.uint32)
     partial_io = dict(keys=x, labels=labels, sums=sums, counts=counts)
     final_io = dict(sums=sums, counts=counts, previous=previous, output=out)
@@ -160,13 +162,14 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
             device,
             coarse_reduce.DATAFLOW,
             partial_io,
-            pages=dict(keys=2048, labels=64, sums=1024, counts=64),
+            head_dim=dim,
+            pages=dict(keys=2048, labels=64, sums=4 * dim, counts=64),
             scalars=dict(count=count, cfirst=start),
             jobs=[dict(j, worker=w, groups=count // 32) for w, j in enumerate(work)],
             scratch=count * 64 + route_bytes,
             preamble=f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
             compute=coarse_reduce.COMPUTE,
-            compute_cbs=coarse_reduce.buffers(tt),
+            compute_cbs=coarse_reduce.buffers(tt, dim),
             compute_uses_jobs=True,
         )
         finalize = dataflow_program(
@@ -174,7 +177,8 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
             device,
             coarse_fold.DATAFLOW,
             final_io,
-            pages=dict(sums=1024, counts=64, previous=512, output=512),
+            head_dim=dim,
+            pages=dict(sums=4 * dim, counts=64, previous=2 * dim, output=2 * dim),
             scalars=dict(
                 count=count,
                 cfirst=start,
@@ -250,14 +254,15 @@ def spherical(
         device,
         TILE_OPERANDS,
         operands,
-        pages=dict(rows=512, tiles=2048),
+        head_dim=head_dim,
+        pages=dict(rows=2 * head_dim, tiles=2048),
         scalars={},
         jobs=jobs(
             device, padded // 32, workers=grid.x * grid.y, extra=lambda _: tile_args
         ),
         scratch=64,
         compute=tiling.COMPUTE,
-        compute_cbs=tiling.buffers(tt),
+        compute_cbs=tiling.buffers(tt, head_dim),
         compute_uses_jobs=True,
     )
     final_assignment = (

@@ -84,7 +84,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         (end - key, stop - leaf)
         for (key, leaf), (end, stop) in zip(previous, plan.ends)
     ]
-    centroids = allocate(tt, device, nc, 256, tt.bfloat16)
+    centroids = allocate(tt, device, nc, part.head_dim, tt.bfloat16)
     memberships = allocate(tt, device, n, 16, tt.uint32)
     offset = leaf = 0
     slices = []
@@ -100,7 +100,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         if pool is None:
             pool = {}
         if "arena" not in pool:
-            pool["arena"] = leaf_batches.arena(tt, device)
+            pool["arena"] = leaf_batches.arena(tt, device, part.head_dim)
             pool["local"] = leaf_work.local_packets(tt, device)
         operands = dict(
             source=bucketed,
@@ -163,7 +163,7 @@ def eager(
     pool,
     head_dim=256,
 ):
-    slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool)
+    slots = leaf_batches.workspace(tt, device, slices, batch_size, pool=pool, head_dim=head_dim)
     for start in range(0, len(slices), batch_size):
         batch = slices[start : start + batch_size]
         buckets = leaf_batches.fit(
