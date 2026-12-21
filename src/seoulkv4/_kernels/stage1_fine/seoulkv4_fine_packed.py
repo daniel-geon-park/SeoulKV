@@ -510,7 +510,11 @@ def build(
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
+        from seoulkv4._kernels.common.mask_handoff import tag_offset
+
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
+        # Even a thin live slice can span two distant nonempty blocks.
+        cb_specs.append((CB.MASK_DIRECTORY, tt.uint32, tag_offset(n) * 4, 1))
     if shared_upper is not None:
         cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1))
     dual_reader = shared_upper is not None and select

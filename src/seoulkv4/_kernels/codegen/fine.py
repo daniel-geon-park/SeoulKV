@@ -1,6 +1,8 @@
 """Explicit Fine source generation for packed input, live selection and diagnostics."""
 
 from seoulkv4._spec import kernel_layout
+from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
+from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
@@ -52,6 +54,7 @@ def reader(
         + cpp_defines(CB)
         + semaphore_defines(SEM)
         + GATHER
+        + DIRECTORY_DEFINES
         + fine_defines("reader", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
             profile=profile,
@@ -194,9 +197,11 @@ void kernel_main() {
 #if SKV4_CODEGEN_DYNAMIC
     // Program C writes total live count in the first word. Every RISC derives
     // the same 32-entry partition; no host count or per-worker control DMA.
-    noc_async_read(get_noc_addr(0, ids), ip, 64);
+    const uint32_t directory_addr = get_write_ptr(SKV4_CB_MASK_DIRECTORY);
+    auto directory = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(directory_addr);
+    noc_async_read(get_noc_addr(0, ids), directory_addr, SKV4_DIRECTORY_WORDS * 4);
     noc_async_read_barrier();
-    const uint32_t TOTAL_LIVE = selected[0];
+    const uint32_t TOTAL_LIVE = directory[0];
     const uint32_t TOTAL_CHUNKS = (TOTAL_LIVE + 31) / 32;
     const uint32_t WORKER = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER);
     const uint32_t WORKERS = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
@@ -224,34 +229,35 @@ void kernel_main() {
 #if SKV4_CODEGEN_DIRECT_ROWS
     if (CHUNKS) cb_reserve_back(SKV4_CB_SELECTED_TAGS, CHUNKS);
 #endif
+#if SKV4_CODEGEN_DYNAMIC
+"""
+            + ENUMERATE
+            + r"""#else
     uint32_t copied_ids = 0;
-#if SKV4_CODEGEN_DYNAMIC
-    const uint32_t ID_BYTES = CHUNKS * 32 * 4;
-#else
     constexpr uint32_t ID_BYTES = CHUNKS * 32 * 4;
-#endif
     while (copied_ids < ID_BYTES) {
-#if SKV4_CODEGEN_DYNAMIC
-        const uint32_t logical = (16 + FIRST) * 4 + copied_ids;
-#else
         const uint32_t logical = (16 + get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST)) * 4 + copied_ids;
-#endif
         const uint32_t page_left = 4096 - logical % 4096;
         const uint32_t bytes = ID_BYTES - copied_ids < page_left
             ? ID_BYTES - copied_ids : page_left;
         noc_async_read(get_noc_addr(logical / 4096, ids) + logical % 4096,
                        ip + copied_ids, bytes);
         copied_ids += bytes;
-#else
-    for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
-        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
-#endif
-#else
-    for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
-        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
-#endif
     }
     noc_async_read_barrier();
+#endif
+#else
+    for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
+        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
+    }
+    noc_async_read_barrier();
+#endif
+#else
+    for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
+        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
+    }
+    noc_async_read_barrier();
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_R_IDS+=skv_tick()-tp_FP_R_IDS;
     uint32_t tp_FP_R_META_RESERVE=skv_tick();
@@ -309,6 +315,12 @@ void kernel_main() {
     skv_sum_FP_R_TABLE_FETCH+=skv_tick()-tp_FP_R_TABLE_FETCH;
     uint32_t tp_FP_R_FIRST_PLANES_ISSUE=skv_tick();
 #endif
+#if SKV4_CODEGEN_DYNAMIC && SKV4_CODEGEN_DUAL_RISC
+#if SKV4_PROFILE_PACKED_CLOCKS
+    // First issue is part of enumeration in the live dual-reader kernel.
+    uint32_t tp_FP_R_TABLE_COMPACT=skv_tick();
+#endif
+#else
     // Prefetch first residual-plane chunk. Its DMA can progress while this
     // NCRISC compacts the already-resident scale cache below.
 #if SKV4_CODEGEN_SELECT
@@ -563,6 +575,10 @@ void kernel_main() {
     skv_sum_FP_R_FIRST_PLANES_ISSUE+=skv_tick()-tp_FP_R_FIRST_PLANES_ISSUE;
     uint32_t tp_FP_R_TABLE_COMPACT=skv_tick();
 #endif
+#endif
+#endif
+#if SKV4_CODEGEN_DYNAMIC
+    noc_async_write_barrier();
 #endif
     auto table_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     auto cached_pages = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
@@ -1854,6 +1870,7 @@ void kernel_main() {
     noc_async_read_barrier();
     auto coarse_header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     const uint32_t LIVE = coarse_header[0];
+    const uint32_t remap_base = coarse_header[3];
     const uint32_t TOTAL_CHUNKS = (LIVE + 31) / 32;
     const uint32_t WORKER = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER);
     const uint32_t WORKERS = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
@@ -1865,13 +1882,21 @@ void kernel_main() {
     const uint32_t base = TOTAL_CHUNKS * (cohort * 4) / WORKERS * 32;
 #endif
 #endif
+#if SKV4_CODEGEN_DYNAMIC
+    // This RISC never advances the local CB pointer. The NCRISC publishes
+    // each prefix through the upper-job CB before BRISC consumes it.
+    auto masks = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+        get_read_ptr(SKV4_CB_SELECTED_TAGS));
+#else
     auto masks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+#endif
 #if SKV4_CODEGEN_DIRECT_ROWS
     const uint32_t rows_addr = get_read_ptr(SKV4_CB_HEAD_ROWS);
 #else
     const uint32_t rows_addr = scratch + MAX_LOCAL * 4;
     auto row_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_addr);
 #endif
+#if !SKV4_CODEGEN_DYNAMIC
     for (uint32_t copied = 0; copied < N * 4;) {
 #if SKV4_CODEGEN_EXTERNAL_TAGS
         const uint32_t offset = (get_arg_val<uint32_t>(SKV4_ARG_RT_TAG_HEADER) + first * 32) * 4 + copied;
@@ -1885,6 +1910,7 @@ void kernel_main() {
         copied += bytes;
     }
     noc_async_read_barrier();
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
     { DeviceZoneScopedN("FINE_SCORE_ROUTE");
 #endif
@@ -2204,7 +2230,11 @@ void kernel_main() {
     // root.  Slice starts are 2KiB aligned and retain narrow-transfer alignment.
     for (uint32_t copied = 0; copied < owner_keys * 4;) {
 #if SKV4_CODEGEN_EXTERNAL_TAGS
+#if SKV4_CODEGEN_DYNAMIC
+        const uint32_t logical = (remap_base + first_pos) * 4 + copied;
+#else
         const uint32_t logical = (get_arg_val<uint32_t>(SKV4_ARG_RT_TAG_HEADER) + first_pos) * 4 + copied;
+#endif
 #else
         const uint32_t logical = first_pos * 4 + copied;
 #endif

@@ -6,6 +6,7 @@ from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_d
 
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 from seoulkv4._kernels.common.cb_layout import cpp_defines
+from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
 
 from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage1_coarse.abi import coarse_defines
@@ -14,24 +15,30 @@ from seoulkv4._kernels.common.query_metadata import (
 )
 
 
-# The two RISC processors compact non-overlapping, source-ordered spans.
-# In each mask word bits 0..3 describe the even ID and 4..7 the odd ID.
-COMPACT_MASKS = r"""
-FORCE_INLINE uint32_t compact_masks(
-    volatile tt_l1_ptr uint32_t* dst, uint32_t first, uint32_t pos, uint32_t limit) {
-    auto masks = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+# SFPU returns two adjacent four-head masks in the low byte of each word.
+# The two data movers write disjoint, fixed offsets. No survivor loop or
+# prefix-dependent relocation is required on either core.
+DENSE_MASKS = DIRECTORY_DEFINES + r"""
+FORCE_INLINE uint32_t publish_masks(
+    volatile tt_l1_ptr uint32_t* dst, uint32_t begin, uint32_t end, uint32_t live) {
+    const auto masks = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
         get_read_ptr(SKV4_CB_MASK_WORDS));
     uint32_t count = 0;
-    for (; pos + 1 < limit; pos += 2) {
-        const uint32_t both = masks[pos >> 1];
-        const uint32_t even = both & 15u;
-        const uint32_t odd = both >> 4;
-        if (even) dst[count++] = (first + pos) | (even << 28);
-        if (odd) dst[count++] = (first + pos + 1) | (odd << 28);
-    }
-    if (pos < limit) {
-        const uint32_t even = masks[pos >> 1] & 15u;
-        if (even) dst[count++] = (first + pos) | (even << 28);
+    for (uint32_t pos = begin; pos < end; pos += 32) {
+        uint32_t counts = 0;
+        #pragma GCC unroll 4
+        for (uint32_t j = 0; j < 32; j += 8) {
+            const auto p = masks + (pos + j) / 2;
+            uint32_t word = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+            if (pos + j + 8 > live) {
+                word = pos + j >= live ? 0 : word & ((1u << ((live - pos - j) * 4)) - 1);
+            }
+            dst[(pos + j) / 8] = word;
+            // Convert each nonzero nibble to 1, with no inter-nibble carry.
+            counts += ((((word & 0x77777777u) + 0x77777777u) | word) >> 3) & 0x11111111u;
+        }
+        const uint32_t bytes = (counts & 0x0f0f0f0fu) + ((counts >> 4) & 0x0f0f0f0fu);
+        count += (bytes * 0x01010101u) >> 24;
     }
     return count;
 }
@@ -73,7 +80,7 @@ uint32_t skv_sum_CO_R_FRONTIER; uint32_t skv_end_CO_R_FRONTIER; bool skv_valid_C
 uint32_t skv_sum_CO_R_MASK; uint32_t skv_end_CO_R_MASK; bool skv_valid_CO_R_MASK;
 #endif
 """
-            + COMPACT_MASKS
+            + DENSE_MASKS
             + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
@@ -211,7 +218,7 @@ void kernel_main() {
     const uint32_t LIVE = get_arg_val<uint32_t>(SKV4_ARG_RT_LIVE);
     const uint32_t N = CHUNKS * 32;
     // Alias the finished BF16 rows for raw unpack. The writer retains the
-    // original allocation until both consumers have compacted their masks.
+    // original allocation until both consumers have copied their dense masks.
     const uint32_t tiles = (N + SKV4_MASK_SCORES - 1) / SKV4_MASK_SCORES;
     cb_wait_front(SKV4_CB_UPPER_INTERVALS, 1);
     cb_reserve_back(SKV4_CB_UPPER_WORDS, 4 * tiles);
@@ -226,9 +233,8 @@ void kernel_main() {
     const uint32_t first = first_chunk * 32;
     const uint32_t limit = first >= LIVE ? 0 :
         (first + N < LIVE ? N : LIVE - first);
-    const uint32_t split = N / 2;
-    const uint32_t rear_base = 16 + split + 3;
-    const uint32_t count = compact_masks(out + rear_base, first, split, limit);
+    const uint32_t split = (CHUNKS / 2) * 32;
+    const uint32_t count = publish_masks(out + SKV4_DIRECTORY_WORDS, split, N, limit);
     out[2] = count;
     __sync_synchronize();
     noc_semaphore_inc(get_noc_addr(get_semaphore(SKV4_SEM_MASK_REAR_READY)), 1);
@@ -856,7 +862,7 @@ uint32_t skv_sum_CO_W_EXPORT; uint32_t skv_end_CO_W_EXPORT; bool skv_valid_CO_W_
 uint32_t skv_sum_CO_W_REPLAY_CLEANUP; uint32_t skv_end_CO_W_REPLAY_CLEANUP; bool skv_valid_CO_W_REPLAY_CLEANUP;
 #endif
 """
-            + COMPACT_MASKS
+            + DENSE_MASKS
             + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
@@ -1050,16 +1056,13 @@ void kernel_main() {
     skv_sum_CO_W_THRESHOLD+=skv_end_CO_W_THRESHOLD-tp_CO_W_THRESHOLD;
     uint32_t tp_CO_W_MASK=skv_tick();
 #endif
-    // Tags are ascending within each contiguous source range and carry the
-    // four-head eligibility mask in their high nibble. BRISC owns the lower
-    // half; NCRISC concurrently owns the upper half in READER_MASK_TAIL.
     auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     const uint32_t first = first_chunk * 32;
     const uint32_t limit = first >= LIVE ? 0 :
         (first + N < LIVE ? N : LIVE - first);
-    const uint32_t split = limit < N / 2 ? limit : N / 2;
+    const uint32_t split = (N / 64) * 32;
     cb_wait_front(SKV4_CB_MASK_WORDS, mask_tiles);
-    const uint32_t front_count = compact_masks(out + 16, first, 0, split);
+    const uint32_t front_count = publish_masks(out + SKV4_DIRECTORY_WORDS, 0, split, limit);
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_MASK_REAR_READY)), 1);
     __sync_synchronize();
@@ -1067,20 +1070,30 @@ void kernel_main() {
     cb_pop_front(SKV4_CB_UPPER_INTERVALS, 1);
     cb_pop_front(SKV4_CB_LOWER_INTERVALS, 1);
     cb_pop_front(SKV4_CB_MASK_WORDS, mask_tiles);
-    const uint32_t count = front_count + rear_count;
 #if SKV4_PROFILE
     skv_end_CO_W_MASK=skv_tick(); skv_valid_CO_W_MASK=true;
     skv_sum_CO_W_MASK+=skv_end_CO_W_MASK-tp_CO_W_MASK;
     uint32_t tp_CO_W_PREFIX=skv_tick();
 #endif
-    // One 64-byte count packet per worker. Root0 computes globally sorted
-    // destination offsets because worker ranges are source ordered.
+    // Dense masks have known destinations, so publish them together with
+    // the counts. No per-worker prefix reply or unaligned tag shift.
     auto count_slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         ids_control + worker * 64);
-    for (uint32_t i = 0; i < 16; ++i) count_slot[i] = 0;
-    count_slot[0] = count;
+    count_slot[0] = first;
+    count_slot[1] = front_count;
+    count_slot[2] = first + split;
+    count_slot[3] = rear_count;
     noc_async_write(reinterpret_cast<uint32_t>(count_slot),
-        get_noc_addr(root_x, root_y, ids_control + worker * 64), 64);
+        get_noc_addr(root_x, root_y, ids_control + worker * 64), 16);
+    const uint32_t header_bytes = SKV4_DIRECTORY_WORDS * 4;
+    for (uint32_t copied = 0; copied < N / 2;) {
+        const uint32_t logical = header_bytes + first / 2 + copied;
+        const uint32_t left = 4096 - logical % 4096;
+        const uint32_t bytes = N / 2 - copied < left ? N / 2 - copied : left;
+        noc_async_write(scratch + header_bytes + copied,
+            get_noc_addr(logical / 4096, output) + logical % 4096, bytes);
+        copied += bytes;
+    }
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(SKV4_SEM_WORKER_COUNTS_READY)), 1);
     if (worker == 0) {
@@ -1089,69 +1102,29 @@ void kernel_main() {
             workers);
         uint32_t total = 0;
         for (uint32_t w = 0; w < workers; ++w) {
-            auto slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            const auto slot = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
                 ids_control + w * 64);
-            slot[1] = total;
-            total += slot[0];
+            out[16 + 4 * w] = slot[0];
+            total += slot[1];
+            out[17 + 4 * w] = total;
+            out[18 + 4 * w] = slot[2];
+            total += slot[3];
+            out[19 + 4 * w] = total;
         }
-        for (uint32_t w = 0; w < workers; ++w) {
-            const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER_PEERS + w * 2);
-            const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER_PEERS_Y + w * 2);
-            noc_async_write(ids_control + w * 64,
-                get_noc_addr(x, y, ids_control + w * 64), 64);
-        }
-        for (uint32_t i = 0; i < 16; ++i) out[i] = 0xffffffffu;
         out[0] = total;
-        out[1] = 0;
-        noc_async_write(scratch, get_noc_addr(0, output), 64);
-        noc_async_write_barrier();
-        for (uint32_t w = 0; w < workers; ++w)
-            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER_PEERS + w * 2),
-                get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER_PEERS_Y + w * 2), get_semaphore(SKV4_SEM_PREFIX_OFFSETS_READY)), 1);
+        out[1] = workers * 2;
+        out[2] = LIVE;
+        out[3] = SKV4_DIRECTORY_WORDS + ((LIVE + 127) / 128) * 16;
     }
-    noc_semaphore_wait_min(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_PREFIX_OFFSETS_READY)), 1);
 #if SKV4_PROFILE
     skv_end_CO_W_PREFIX=skv_tick(); skv_valid_CO_W_PREFIX=true;
     skv_sum_CO_W_PREFIX+=skv_end_CO_W_PREFIX-tp_CO_W_PREFIX;
     uint32_t tp_CO_W_EXPORT=skv_tick();
 #endif
-    const uint32_t prefix = count_slot[1];
-    const uint32_t front_shift = prefix & 3u;
-    if (front_shift)
-        for (uint32_t i = front_count; i > 0; --i)
-            out[16 + front_shift + i - 1] = out[16 + i - 1];
-    uint32_t copied = 0;
-    uint32_t logical_start = (16 + prefix) * 4;
-    uint32_t source = scratch + (16 + front_shift) * 4;
-    while (copied < front_count * 4) {
-        const uint32_t logical = logical_start + copied;
-        const uint32_t page_left = 4096 - logical % 4096;
-        const uint32_t bytes = front_count * 4 - copied < page_left
-            ? front_count * 4 - copied : page_left;
-        noc_async_write(source + copied,
-            get_noc_addr(logical / 4096, output) + logical % 4096, bytes);
-        copied += bytes;
+    if (worker == 0) {
+        noc_async_write(scratch, get_noc_addr(0, output), 64 + 16 * workers);
+        noc_async_write_barrier();
     }
-    const uint32_t rear_base = 16 + N / 2 + 3;
-    const uint32_t rear_logical_index = 16 + prefix + front_count;
-    const uint32_t rear_shift = (rear_logical_index - rear_base) & 3u;
-    if (rear_shift)
-        for (uint32_t i = rear_count; i > 0; --i)
-            out[rear_base + rear_shift + i - 1] = out[rear_base + i - 1];
-    copied = 0;
-    logical_start = rear_logical_index * 4;
-    source = scratch + (rear_base + rear_shift) * 4;
-    while (copied < rear_count * 4) {
-        const uint32_t logical = logical_start + copied;
-        const uint32_t page_left = 4096 - logical % 4096;
-        const uint32_t bytes = rear_count * 4 - copied < page_left
-            ? rear_count * 4 - copied : page_left;
-        noc_async_write(source + copied,
-            get_noc_addr(logical / 4096, output) + logical % 4096, bytes);
-        copied += bytes;
-    }
-    noc_async_write_barrier();
     // Remote semaphore increments are non-posted NoC atomics.  A program may
     // otherwise report completion while they are still in flight and let the
     // following Fine/Stage1.5 program reuse the same L1 semaphore addresses.
@@ -1161,7 +1134,7 @@ void kernel_main() {
     /*@CO_W_REPLAY_CLEANUP_B*/
     noc_async_atomic_barrier();
     // Semaphores are persistent L1 state; ProgramDescriptor initial values
-    // are not replay initialization.  sem12 is the final all-worker release,
+    // are not replay initialization.  the root joins all count packets,
     // so every local Stage-I dependency has completed before this reset.
     for (uint32_t sem = SKV4_SEM_COHORT_SCORES_READY; sem <= SKV4_SEM_MASK_REAR_READY; ++sem)
         noc_semaphore_set(

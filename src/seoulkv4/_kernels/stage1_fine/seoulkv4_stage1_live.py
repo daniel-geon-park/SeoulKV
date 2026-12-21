@@ -232,7 +232,7 @@ def metadata(state):
     return dict(
         summary_precomputed=True,
         summary_codec="group-scale-32-v1",
-        coarse="live int2-prepacked unsigned-native-BFP4 dot, FP32 recenter/intervals and runtime compact survivor tags",
+        coarse="live int2-prepacked unsigned-native-BFP4 dot, FP32 recenter/intervals and dense head masks with block counts",
         coarse_upper_layout=(
             f"interleaved page pairs ({state['reference_index']._spec.head_dim // 4}B/centroid, "
             "one shared T1 tensor)"

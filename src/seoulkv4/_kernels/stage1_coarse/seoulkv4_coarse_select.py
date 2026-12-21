@@ -1,10 +1,12 @@
 """K512 threshold tree and source-owned survivor masks for Stage-I coarse.
 
-Workers count source-ordered survivors, root0 computes one prefix sum, and the
-workers bulk-write disjoint spans of one compact T1 tag list for Fine.
+Workers write dense head masks at fixed offsets. The root publishes a rank
+directory so Fine can independently enumerate balanced survivor ranges.
 """
 
 from __future__ import annotations
+
+from seoulkv4._kernels.common.mask_handoff import HEADER_WORDS, decode_directory, tag_offset
 
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -546,7 +548,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
     mask_tiles = math.ceil(max_local / MASK_SCORES)
     pitch = mask_tiles * MASK_SCORES
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
-    page_bytes = math.ceil((16 + max_local + 6) * 4 / 64) * 64
+    page_bytes = math.ceil((HEADER_WORDS * 4 + max_local // 2) / 64) * 64
     cores = _ranges(tt, points)
     frontier_specs = (
         [
@@ -590,7 +592,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         tt.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in SEM
     ]
     output = tt.allocate_tensor_on_device(
-        tt.Shape((math.ceil((16 + padded) / 1024), 1024)),
+        tt.Shape((math.ceil((tag_offset(padded) + padded) / 1024), 1024)),
         tt.uint32,
         tt.ROW_MAJOR_LAYOUT,
         device,
@@ -653,6 +655,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         output=output,
         heads=heads,
         page_bytes=page_bytes,
+        live=int(cell["ncentroids"] if "ncentroids" in cell else len(cell["upper"])),
         cbs=cbs,
         cb_specs=specs,
         semaphores=semaphores,
@@ -662,9 +665,5 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
 
 
 def readback(tt, state):
-    """Decode the compact header and globally sorted tag vector."""
-    flat = tt.to_torch(state["output"]).long().flatten()
-    count = int(flat[0])
-    if not 0 <= count <= flat.numel() - 16:
-        raise AssertionError(("invalid compact coarse count", count))
-    return flat[16 : 16 + count]
+    """Reconstruct ordered tags for diagnostics without a Fine launch."""
+    return decode_directory(tt.to_torch(state["output"]), state["live"])
