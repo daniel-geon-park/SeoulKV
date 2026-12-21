@@ -549,8 +549,9 @@ def build_direct(
     cb(CB.UNION_LAYOUT, tt.uint8, 4 * stride + n * 4)
     cb(CB.UNION_CONTROL, tt.uint32, ((workers * 16 + 63) // 64) * 64)
     cb(CB.UNION_RECORDS, tt.uint8, n * 64 + 4 * (n * 4 + 64) + 64)
-    # Aligned helper ID receive area + three disjoint partial-bitmap packets.
-    cb(CB.BITMAP_EXCHANGE, tt.uint32, ((union_m15 + 63) // 64) * 64 + 3 * bitmap_bytes)
+    # Split the list on 64-byte boundaries across all workers for a head.
+    id_bytes = ((union_m15 + 16 * workers - 1) // (16 * workers)) * 64
+    cb(CB.BITMAP_EXCHANGE, tt.uint32, id_bytes + (workers - 1) * bitmap_bytes)
     if debug_snapshots:
         tail = pad - local
         cb(CB.DEBUG_SCRATCH, tt.uint8, ((4 * (n + tail) + tail * 2 + 63) // 64) * 64)

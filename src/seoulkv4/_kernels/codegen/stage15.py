@@ -81,8 +81,9 @@ constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K
 constexpr uint32_t BITMAP_DOMAIN=get_compile_time_arg_val(SKV4_ARG_S15_CT_BITMAP_DOMAIN);
 constexpr uint32_t N15=N*SW,BITMAP_BYTES=((BITMAP_DOMAIN+511)/512)*64;
 constexpr uint32_t FAST_BITMAP_BYTES=((6*1024+511)/512)*64;
-constexpr uint32_t BM_PARTS=4,BM_IDS=M/BM_PARTS,BM_ID_BYTES=((BM_IDS*4+63)/64)*64;
-static_assert(M%BM_PARTS==0 && SW>=G*BM_PARTS);
+constexpr uint32_t BM_PARTS=W, BM_ID_BYTES=((M+16*W-1)/(16*W))*64;
+static_assert(W==6 && M>=16*W && M%16==0);
+inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
 constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
 constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*64,OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
@@ -759,7 +760,7 @@ void kernel_main() {
         const uint32_t part=worker/G,head=worker%G,bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
         auto bm=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
-        fill_bitmap(bm,ids,BM_IDS,BITMAP_DOMAIN);
+        fill_bitmap(bm,ids,bitmap_begin(part+1)-bitmap_begin(part),BITMAP_DOMAIN);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_HELP_FILL_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_B", 0);
@@ -1272,8 +1273,9 @@ constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K
 constexpr uint32_t BITMAP_DOMAIN=get_compile_time_arg_val(SKV4_ARG_S15_CT_BITMAP_DOMAIN);
 constexpr uint32_t N15=N*SW,BITMAP_BYTES=((BITMAP_DOMAIN+511)/512)*64;
 constexpr uint32_t FAST_BITMAP_BYTES=((6*1024+511)/512)*64;
-constexpr uint32_t BM_PARTS=4,BM_IDS=M/BM_PARTS,BM_ID_BYTES=((BM_IDS*4+63)/64)*64;
-static_assert(M%BM_PARTS==0 && SW>=G*BM_PARTS);
+constexpr uint32_t BM_PARTS=W, BM_ID_BYTES=((M+16*W-1)/(16*W))*64;
+static_assert(W==6 && M>=16*W && M%16==0);
+inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
 constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
 constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*64,OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
@@ -1575,8 +1577,10 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_ID_BULK_B", 0);
 #endif
         const uint32_t idp=get_read_ptr(SKV4_CB_MERGED_INDICES),scratch=get_write_ptr(SKV4_CB_BITMAP_EXCHANGE);
-        for(uint32_t part=1;part<BM_PARTS;++part)
-            noc_async_write(idp+part*BM_IDS*4,peer(part*G+worker,scratch),BM_IDS*4);
+        for(uint32_t part=1;part<BM_PARTS;++part) {
+            const uint32_t start=bitmap_begin(part);
+            noc_async_write(idp+start*4,peer(part*G+worker,scratch),(bitmap_begin(part+1)-start)*4);
+        }
         noc_async_write_barrier();
         for(uint32_t part=1;part<BM_PARTS;++part)
             noc_semaphore_inc(peer(part*G+worker,get_semaphore(SKV4_SEM_BITMAP_INPUT_READY)),1);
@@ -1588,7 +1592,7 @@ void kernel_main() {
         const uint32_t bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
         auto bitmap=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idp);
-        fill_bitmap(bitmap,ids,BM_IDS,BITMAP_DOMAIN);
+        fill_bitmap(bitmap,ids,bitmap_begin(1),BITMAP_DOMAIN);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_ROOT_BUILD_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_JOIN_B", 0);
@@ -1602,7 +1606,8 @@ void kernel_main() {
         auto partial=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+BM_ID_BYTES);
         #pragma GCC unroll 4
         for(uint32_t i=0;i<active_bitmap_bytes/4;++i)
-            bitmap[i] |= partial[i] | partial[BITMAP_BYTES/4+i] | partial[2*(BITMAP_BYTES/4)+i];
+            bitmap[i] |= partial[i] | partial[BITMAP_BYTES/4+i] | partial[2*(BITMAP_BYTES/4)+i]
+                | partial[3*(BITMAP_BYTES/4)+i] | partial[4*(BITMAP_BYTES/4)+i];
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_OR_E", 0);
 #endif
