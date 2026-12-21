@@ -16,6 +16,7 @@ import torch
 from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.common.core_ranges import core_ranges
+from seoulkv4._kernels.common.mask_handoff import tag_offset
 
 
 def sources(
@@ -496,6 +497,9 @@ def build(
             for group in kernel_groups.values()
         ]
 
+    # The mask reader and the scale cache never have overlapping lifetimes.
+    # Bound the former for a thin live slice spanning distant nonempty blocks.
+    scale_bytes = max(max_local * 68, tag_offset(n) * 4 if dynamic_external else 0)
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat16, 2048, plan.tiles),
@@ -503,18 +507,14 @@ def build(
         if direct_rows
         else (CB.SELECTED_TAGS, tt.uint32, max_local * 4, 1),
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
-        (CB.SCALES, tt.uint8, max_local * 68, 1),
+        (CB.SCALES, tt.uint8, scale_bytes, 1),
     ]
     if plan.dim != 256:
         cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 4096, 1))
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
-        from seoulkv4._kernels.common.mask_handoff import tag_offset
-
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
-        # Even a thin live slice can span two distant nonempty blocks.
-        cb_specs.append((CB.MASK_DIRECTORY, tt.uint32, tag_offset(n) * 4, 1))
     if shared_upper is not None:
         cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1))
     dual_reader = shared_upper is not None and select

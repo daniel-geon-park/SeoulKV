@@ -47,7 +47,7 @@ ENUMERATE = r"""
                 skip -= n;
                 word = 0;
             } else {
-                while (skip--) word &= ~(15u << (__builtin_ctz(word) & ~3u));
+                for (; skip; --skip) word &= ~(15u << (__builtin_ctz(word) & ~3u));
                 break;
             }
         }

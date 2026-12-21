@@ -192,12 +192,18 @@ void kernel_main() {
 #endif
 #endif
     auto selected = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ip);
+#if SKV4_CODEGEN_DYNAMIC
+    // Consume the directory and masks before filling this same page with
+    // scales. Only selected[] survives into the upper reader and scorer.
+    cb_reserve_back(SKV4_CB_SCALES, 1);
+    const uint32_t meta = get_write_ptr(SKV4_CB_SCALES);
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
     // Program C writes total live count in the first word. Every RISC derives
     // the same 32-entry partition; no host count or per-worker control DMA.
-    const uint32_t directory_addr = get_write_ptr(SKV4_CB_MASK_DIRECTORY);
+    const uint32_t directory_addr = meta;
     auto directory = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(directory_addr);
     noc_async_read(get_noc_addr(0, ids), directory_addr, SKV4_DIRECTORY_WORDS * 4);
     noc_async_read_barrier();
@@ -262,8 +268,10 @@ void kernel_main() {
     skv_sum_FP_R_IDS+=skv_tick()-tp_FP_R_IDS;
     uint32_t tp_FP_R_META_RESERVE=skv_tick();
 #endif
+#if !SKV4_CODEGEN_DYNAMIC
     cb_reserve_back(SKV4_CB_SCALES, 1);
     const uint32_t meta = get_write_ptr(SKV4_CB_SCALES);
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
@@ -313,7 +321,6 @@ void kernel_main() {
     noc_async_read_barrier();
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_R_TABLE_FETCH+=skv_tick()-tp_FP_R_TABLE_FETCH;
-    uint32_t tp_FP_R_FIRST_PLANES_ISSUE=skv_tick();
 #endif
 #if SKV4_CODEGEN_DYNAMIC && SKV4_CODEGEN_DUAL_RISC
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -321,6 +328,9 @@ void kernel_main() {
     uint32_t tp_FP_R_TABLE_COMPACT=skv_tick();
 #endif
 #else
+#if SKV4_PROFILE_PACKED_CLOCKS
+    uint32_t tp_FP_R_FIRST_PLANES_ISSUE=skv_tick();
+#endif
     // Prefetch first residual-plane chunk. Its DMA can progress while this
     // NCRISC compacts the already-resident scale cache below.
 #if SKV4_CODEGEN_SELECT

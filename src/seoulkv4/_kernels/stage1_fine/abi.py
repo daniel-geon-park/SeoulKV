@@ -22,7 +22,6 @@ class FineCB(IntEnum):
     ROW_SCRATCH = 9
     UPPER_JOB = 10
     UPPER_DONE = 11
-    MASK_DIRECTORY = 12
     SCORE_TILES = 16
     HEAD_ROWS = 18
     LOCAL_SCORE_TILES = 19
