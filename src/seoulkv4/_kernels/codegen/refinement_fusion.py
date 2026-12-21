@@ -8,7 +8,6 @@ from seoulkv4._kernels.stage16.fusion_abi import (
     FusionSemaphore,
     ATTENTION_DESTINATION,
     AttentionSemaphore,
-    FRONTIER_HEADER_WORDS,
     FRONTIER_PACKET_BYTES,
     STAGE2_TILES_PER_READER,
     STAGE2_UNION_MAX,
@@ -33,7 +32,6 @@ def header(kind, *, local, id_bits, attention=False):
         + f"#define SKV4_FUSED_LOCAL {local}\n#define SKV4_FUSED_ID_BITS {id_bits}\n"
         + f"#define SKV4_FUSED_LOCAL_M {STAGE16_PER_SHARD}\n"
         + f"#define SKV4_FUSED_M16 {STAGE16_PER_HEAD}\n"
-        + f"#define SKV4_FUSED_LIST_HEADER {FRONTIER_HEADER_WORDS}\n"
         + f"#define SKV4_FUSED_LIST_BYTES {FRONTIER_PACKET_BYTES}\n"
         + f"#define SKV4_FUSED_UNION_MAX {STAGE2_UNION_MAX}\n"
         + f"#define SKV4_FUSED_STAGE2_SCORE_STRIDE {STAGE2_TILES_PER_READER * 32}\n"
@@ -79,7 +77,6 @@ void kernel_main() {
     const auto ids=TensorAccessor(cia,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CANDIDATES),LOCAL*16);
     const auto upper=TensorAccessor(pa,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_PREFIX2),PREFIX_KEYS*64);
     const auto counts=TensorAccessor(ca,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_INPUT_COUNTS),16);
-    const auto handoff=TensorAccessor(ha,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_HANDOFF),META_BYTES);
     const auto middle=TensorAccessor(ma,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_MIDDLE),1024);
     const uint32_t slot=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_SLOT);
     const uint32_t context=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CONTEXT);
@@ -142,17 +139,27 @@ void kernel_main() {
         noc_async_atomic_barrier();
     } else await(SKV4_SEM_MIDDLE_RELEASE,1);
     const uint32_t front=get_write_ptr(SKV4_CB_FRONTIER_INPUT);
-    auto lists=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(front);
+    auto words=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(front);
+    // Every row peer retains its local ranked packet until the Stage II
+    // score exchange, which requires all four readers to finish this loop.
+    const uint32_t ranked_packet=get_write_ptr(SKV4_CB_WRITER_SCRATCH);
+    static_assert(LIST_BYTES >= SKV4_FUSED_LOCAL_M * sizeof(uint32_t));
     cb_reserve_back(SKV4_CB_UNION_META,1);
     auto tags=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_META));
     uint32_t seen[(LOCAL+31)/32]={};
     uint32_t total=0, mine=0, tile=0;
     for(uint32_t h=0;h<4;++h) {
-        await(SKV4_SEM_HEAD0_READY+h,1);
-        noc_async_read(get_noc_addr(slot*4+h,handoff),front+h*LIST_BYTES,LIST_BYTES);
+        // A stable merge consumes a prefix of each sorted input. The
+        // ready counter carries length + 1, including the empty prefix.
+        auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SKV4_SEM_HEAD0_READY+h));
+        noc_semaphore_wait_min(ready,1);
+        const uint32_t take=*ready-1;
+        noc_semaphore_set(ready,0);
+        if(!take) continue;
+        noc_async_read(get_noc_addr(row_x+h,root_y,ranked_packet),front,take*4);
         noc_async_read_barrier();
-        for(uint32_t j=0;j<SKV4_FUSED_M16;++j) {
-            const uint32_t pos=lists[h*(LIST_BYTES/4)+SKV4_FUSED_LIST_HEADER+j];
+        for(uint32_t j=0;j<take;++j) {
+            const uint32_t pos=words[j]&0xffffu;
             const uint32_t local=pos-shard*LOCAL;
             if(local>=live) continue;
             const uint32_t mask=1u<<(local%32);
@@ -467,27 +474,25 @@ void kernel_main() {
         uint32_t w0=fetch(0,0),w1=fetch(1,0),w2=fetch(2,0),w3=fetch(3,0);
         uint16_t s0=ordered(w0>>16),s1=ordered(w1>>16);
         uint16_t s2=ordered(w2>>16),s3=ordered(w3>>16);
-        auto out=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+10240);
-        for(uint32_t j=0;j<SKV4_FUSED_LIST_HEADER;++j) out[j]=j?0:SKV4_FUSED_M16;
         for(uint32_t rank=0;rank<SKV4_FUSED_M16;++rank) {
             const bool a=s1>s0,b=s3>s2;
             const uint16_t sa=a?s1:s0,sb=b?s3:s2;
             const uint32_t winner=sb>sa?(b?3:2):(a?1:0);
             if(winner==0) {
-                out[rank+SKV4_FUSED_LIST_HEADER]=w0&0xffffu; w0=fetch(0,++i0); s0=ordered(w0>>16);
+                w0=fetch(0,++i0); s0=ordered(w0>>16);
             } else if(winner==1) {
-                out[rank+SKV4_FUSED_LIST_HEADER]=w1&0xffffu; w1=fetch(1,++i1); s1=ordered(w1>>16);
+                w1=fetch(1,++i1); s1=ordered(w1>>16);
             } else if(winner==2) {
-                out[rank+SKV4_FUSED_LIST_HEADER]=w2&0xffffu; w2=fetch(2,++i2); s2=ordered(w2>>16);
+                w2=fetch(2,++i2); s2=ordered(w2>>16);
             } else {
-                out[rank+SKV4_FUSED_LIST_HEADER]=w3&0xffffu; w3=fetch(3,++i3); s3=ordered(w3>>16);
+                w3=fetch(3,++i3); s3=ordered(w3>>16);
             }
         }
-        __sync_synchronize();
-        noc_async_write(scratch+10240,get_noc_addr(slot*4+shard,handoff),LIST_BYTES);
-        noc_async_write_barrier();
+        // All source writes are complete. The four cursors describe the
+        // global result without materializing a mixed-shard list.
+        const uint32_t lengths[4]={i0,i1,i2,i3};
         for(uint32_t s=0;s<4;++s) for(uint32_t p=0;p<4;++p)
-            noc_semaphore_inc(get_noc_addr(hx[s]+p,hy[s],sem(SKV4_SEM_HEAD0_READY+shard)),1);
+            noc_semaphore_inc(get_noc_addr(hx[s]+p,hy[s],sem(SKV4_SEM_HEAD0_READY+shard)),lengths[s]+1);
         noc_async_atomic_barrier();
     }
     cb_pop_front(SKV4_CB_SOURCE_IDS,1);

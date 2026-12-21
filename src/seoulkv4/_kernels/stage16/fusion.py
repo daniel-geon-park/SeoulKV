@@ -44,7 +44,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         )
 
     cbs = [
-        cb(CB.FRONTIER_INPUT, tt.uint8, 4 * FRONTIER_PACKET_BYTES),
+        cb(CB.FRONTIER_INPUT, tt.uint8, FRONTIER_PACKET_BYTES),
         cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 2 * tiles),
         cb(CB.TOPK_SECOND_INPUT, tt.bfloat16, 2048),
         cb(CB.COPY_WITNESS, tt.bfloat16, 2048, 2),

@@ -465,7 +465,7 @@ def metadata(state):
         "stage2_intercore_noc": (
             f"Stage1.6 frontier per slot: {state['selector']['stage16_frontier_packets_per_slot']} x "
             f"{state['selector']['stage16_frontier_packet_bytes']} B direct native packets; "
-            "union tags return to original shards; Stage II sends local top100 frontiers to head roots"
+            "winner counts select local shard prefixes; Stage II sends local top100 frontiers to head roots"
         ),
         "stage2_intermediate_scores": "L1 only",
         "topk_handoff": f"persistent {scratch_tier} final-ID mailbox inside fused refinement/attention",
