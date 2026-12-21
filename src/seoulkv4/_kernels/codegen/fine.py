@@ -298,6 +298,9 @@ void kernel_main() {
     // covers 512 centroids. IDs are ascending in production, so each page is
     // fetched once; arbitrary diagnostic order remains correct and merely
     // refetches a page.
+    // Store the selected scale word in the future output slot. Each index
+    // is consumed exactly once before the table overwrites that slot.
+    auto page_index = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     uint32_t page_count = 0;
     uint32_t last_page = 0xffffffffu;
     for (uint32_t key = 0; key < LIVE; ++key) {
@@ -317,6 +320,7 @@ void kernel_main() {
             last_page = page;
             if ((page_count & 31u) == 0) noc_async_read_barrier();
         }
+        page_index[key] = (page_count - 1) * 16 + ((selected[key] >> 5) & 15u);
     }
     noc_async_read_barrier();
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -593,25 +597,8 @@ void kernel_main() {
     auto table_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     auto cached_pages = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         meta + CACHE_OFF);
-    uint32_t page_slot = 0;
-    last_page = 0xffffffffu;
-    for (uint32_t key = 0; key < LIVE; ++key) {
-#if SKV4_CODEGEN_SELECT
-#if SKV4_CODEGEN_EXTERNAL_TAGS
-        const uint32_t page = (selected[key] & 0x0fffffffu) / 512;
-#else
-        const uint32_t page = selected[key] / 512;
-#endif
-#else
-        const uint32_t page = selected[key] / 512;
-#endif
-        if (page != last_page) {
-            if (last_page != 0xffffffffu) ++page_slot;
-            last_page = page;
-        }
-        table_words[key] = cached_pages[
-            page_slot * 16 + ((selected[key] >> 5) & 15u)];
-    }
+    for (uint32_t key = 0; key < LIVE; ++key)
+        table_words[key] = cached_pages[page_index[key]];
     for (uint32_t w = LIVE; w < PADDED; ++w) table_words[w] = 0;
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
@@ -743,8 +730,10 @@ void kernel_main() {
 #endif
         const uint32_t tile = get_write_ptr(SKV4_CB_PACKED_KEY_PLANES);
         if (chunk * 32 + 32 > LIVE) {
-            auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
-            for (uint32_t i = 0; i < 1024; ++i) words[i] = 0;
+            static_assert(4096 % MEM_ZEROS_SIZE == 0);
+            for (uint32_t i = 0; i < 4096; i += MEM_ZEROS_SIZE)
+                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), tile+i, MEM_ZEROS_SIZE);
+            noc_async_read_barrier();
         }
 #if SKV4_PROFILE_PACKED_CLOCKS
         skv_sum_FP_R_TAIL_ZERO+=skv_tick()-tp_FP_R_TAIL_ZERO;
@@ -1038,12 +1027,7 @@ void kernel_main() {
     const uint32_t cohorts = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORTS);
     const uint32_t chunks = (width + 511) / 512;
     cb_reserve_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
-    auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES));
-    // Every 512-score input occupies the first half of one physical tile.
-    // Writers cover the live slots; clear only the final page's short tail.
-    const uint32_t tail = width - (chunks - 1) * 512;
-    for (uint32_t j = tail; j < 512; ++j)
-        row[(chunks - 1) * 1024 + j] = 0xff80;
+    // TopK-XL receives the exact active tail and supplies its own -inf padding.
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 4);
     cb_push_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
@@ -2117,18 +2101,12 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(parent_x, parent_y,
             get_semaphore(SKV4_SEM_FRONTIER_LEVEL_0 + parent_level)), 1);
-    } else {
-        auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
-        auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-        for (uint32_t rank = 0; rank < P; ++rank) {
-            // K512's native rank matrix is 32x16 (K1024 was 64x16).
-            const uint32_t lane = (rank >> 5) + ((rank & 31u) << 4);
-            positions[rank] = native[lane] & 0xffffu;
-#endif
-        }
-#if SKV4_CODEGEN_SELECT
+        cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
     }
-    cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
+#else
+    }
+#endif
+#if SKV4_CODEGEN_SELECT
     // Cohort helpers have already sent their parent notification.  Flush that
     // non-posted atomic before the early kernel exit can expose this core's L1
     // semaphore region to the next program.
@@ -2163,7 +2141,7 @@ void kernel_main() {
 #endif
     /*@FN_DU_BITMAP_B*/
     auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
+    auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
     const uint32_t union_scratch = get_write_ptr(SKV4_CB_UNION_SCRATCH);
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
@@ -2191,13 +2169,24 @@ void kernel_main() {
     constexpr uint32_t OFFSETS_OFF = CONTROL_OFF + 4 * 64;
     constexpr uint32_t HEADER_OFF = OFFSETS_OFF + 64;
     auto own_bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch);
-    for (uint32_t w = 0; w < BITMAP_BYTES / 4; ++w) own_bitmap[w] = 0;
+    for (uint32_t offset = 0; offset < BITMAP_BYTES; offset += MEM_ZEROS_SIZE) {
+        const uint32_t left = BITMAP_BYTES - offset;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), union_scratch + offset,
+                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
     uint32_t local_status = 0;
     for (uint32_t rank = 0; rank < P; ++rank) {
-        const uint32_t i = positions[rank];
+        const uint32_t lane = (rank >> 5) + ((rank & 31u) << 4);
+        // Preserve the diagnostic rank order while scattering in one pass.
+        const uint32_t i = native[lane] & 0xffffu;
+        positions[rank] = i;
         if (i >= LIVE) local_status = 1;
         else own_bitmap[i / 32] |= 1u << (i % 32);
     }
+    cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
+    __sync_synchronize();
+    noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
     noc_async_write_barrier();
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_BITMAP_E", 0);

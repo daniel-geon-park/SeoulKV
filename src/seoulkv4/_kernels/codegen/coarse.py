@@ -178,10 +178,7 @@ void kernel_main() {
     const uint32_t cohorts = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORTS);
     const uint32_t chunks = (width + 511) / 512;
     cb_reserve_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
-    auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES));
-    const uint32_t tail = width - (chunks - 1) * 512;
-    for (uint32_t j = tail; j < 512; ++j)
-        row[(chunks - 1) * 1024 + j] = 0xff80;
+    // TopK-XL receives the exact active tail and supplies its own -inf padding.
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 4);
     cb_push_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);

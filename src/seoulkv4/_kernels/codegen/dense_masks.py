@@ -68,8 +68,10 @@ ENUMERATE = r"""
         const uint32_t first_tile = get_write_ptr(SKV4_CB_PACKED_KEY_PLANES);
         const uint32_t first_live = LIVE < 32 ? LIVE : 32;
         if (first_live < 32) {
-            auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(first_tile);
-            for (uint32_t i = 0; i < 1024; ++i) tile[i] = 0;
+            static_assert(4096 % MEM_ZEROS_SIZE == 0);
+            for (uint32_t i = 0; i < 4096; i += MEM_ZEROS_SIZE)
+                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), first_tile+i, MEM_ZEROS_SIZE);
+            noc_async_read_barrier();
         }
         for (; issued < first_live; ++issued) {
             const uint32_t tag = next_tag();
