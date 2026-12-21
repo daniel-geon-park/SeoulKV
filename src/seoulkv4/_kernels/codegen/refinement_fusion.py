@@ -442,19 +442,30 @@ void kernel_main() {
     cb_wait_front(SKV4_CB_STAGE16_FRONTIER,halves);
     auto ranked=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_STAGE16_FRONTIER));
     auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    uint32_t i0=0,i1=0;
-    for(uint32_t rank=0;rank<SKV4_FUSED_LOCAL_M;++rank) {
-        uint32_t word=0xff80ffffu;
-        if(rank<live) {
-            const uint32_t w0=i0<1024?ranked[(i0>>6)+((i0&63u)<<4)]:0xff800000u;
-            const uint32_t w1=halves==2&&i1<live-1024?
+    if(halves==1) {
+        // One sorted tile. Walk the native 64-rank columns without the
+        // two-list cursor dependency. Keep a fixed packet for short shards.
+        const uint32_t valid=live<SKV4_FUSED_LOCAL_M?live:SKV4_FUSED_LOCAL_M;
+        #pragma GCC unroll 4
+        for(uint32_t rank=0;rank<valid;++rank) {
+            const uint32_t w=ranked[(rank>>6)+((rank&63u)<<4)];
+            packet[rank]=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
+        }
+        for(uint32_t rank=valid;rank<SKV4_FUSED_LOCAL_M;++rank)
+            packet[rank]=0xff80ffffu;
+    } else {
+        // Both lists have live elements and the first can supply all ranks.
+        static_assert(SKV4_FUSED_LOCAL_M<=1024);
+        uint32_t i0=0,i1=0;
+        for(uint32_t rank=0;rank<SKV4_FUSED_LOCAL_M;++rank) {
+            const uint32_t w0=ranked[(i0>>6)+((i0&63u)<<4)];
+            const uint32_t w1=i1<live-1024?
                 ranked[1024+(i1>>6)+((i1&63u)<<4)]:0xff800000u;
             const bool take=ordered(w1>>16)>ordered(w0>>16);
             const uint32_t w=take?w1:w0;
             if(take) ++i1; else ++i0;
-            word=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
+            packet[rank]=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
         }
-        packet[rank]=word;
     }
     cb_pop_front(SKV4_CB_STAGE16_FRONTIER,halves);
     __sync_synchronize();
