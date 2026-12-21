@@ -313,12 +313,20 @@ __attribute__((noinline)) void run() {
         else
             hi = mid;
     }
-    for (uint32_t word = worker * MW; word < (worker + 1) * MW; ++word) {
+    for (uint32_t off = 0; off < MW*4; off += MEM_ZEROS_SIZE) {
+        const uint32_t left = MW*4 - off;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), bp + worker*MW*4 + off,
+                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+    while (!error && cursor < n) {
+        const uint32_t word = f[16+cursor] >> 5;
+        if (word >= (worker+1)*MW) break;
         uint32_t bits = 0;
-        while (!error && cursor < n && (f[16 + cursor] >> 5) == word) {
-            bits |= 1u << (f[16 + cursor] & 31);
+        do {
+            bits |= 1u << (f[16+cursor] & 31);
             ++cursor;
-        }
+        } while (cursor < n && (f[16+cursor] >> 5) == word);
         bitmap[word] = bits;
     }
     __sync_synchronize();
@@ -831,8 +839,12 @@ void kernel_main() {
             const uint32_t at=(h==worker?bitmap+offset:ub+h*STRIDE+bskip)+j*4;
             word |= *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at);
         }
-        for(uint32_t bit=0;bit<32 && j*32+bit<LIVE_KEYS;++bit)
-            if(word&(1u<<bit)) selected[count++]=j*32+bit;
+        if (LIVE_KEYS <= j*32) break;
+        if (LIVE_KEYS-j*32 < 32) word &= (1u << (LIVE_KEYS-j*32)) - 1;
+        while (word) {
+            selected[count++] = j*32 + __builtin_ctz(word);
+            word &= word - 1;
+        }
     }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_UNION_ENUM_E", 0);
@@ -1305,7 +1317,9 @@ void kernel_main() {
     if((s15_compact_pair && s15_shard==0) ||
        (!s15_compact_pair && (s15_shard&1u)==0)) s15_compute_2();
     cb_pop_front(SKV4_CB_QUERY_READY,1);
-    if (s15_shard == 0) merge_bitmap_tiles(32);
+    // Six 1024-bit ranges use 768 bytes in the compact case. One
+    // complete 16x16 face covers that prefix without crossing a face.
+    if (s15_shard == 0) merge_bitmap_tiles(s15_compact_pair ? 8 : 32);
 }"""
         )
     )
@@ -1817,12 +1831,20 @@ void kernel_main() {
         else
             hi = mid;
     }
-    for (uint32_t word = worker * MW; word < (worker + 1) * MW; ++word) {
+    for (uint32_t off = 0; off < MW*4; off += MEM_ZEROS_SIZE) {
+        const uint32_t left = MW*4 - off;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), bp + worker*MW*4 + off,
+                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+    while (!error && cursor < n) {
+        const uint32_t word = f[16+cursor] >> 5;
+        if (word >= (worker+1)*MW) break;
         uint32_t bits = 0;
-        while (!error && cursor < n && (f[16 + cursor] >> 5) == word) {
-            bits |= 1u << (f[16 + cursor] & 31);
+        do {
+            bits |= 1u << (f[16+cursor] & 31);
             ++cursor;
-        }
+        } while (cursor < n && (f[16+cursor] >> 5) == word);
         bitmap[word] = bits;
     }
     __sync_synchronize();
