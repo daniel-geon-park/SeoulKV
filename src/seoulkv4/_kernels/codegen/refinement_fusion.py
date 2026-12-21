@@ -105,9 +105,9 @@ void kernel_main() {
     const uint32_t packed=get_write_ptr(SKV4_CB_PACKED_MIDDLE);
     for(uint32_t c=0;c<count;++c) {
         const uint32_t begin=(first+c)*32;
-        for(uint32_t row=0;row<32;++row) {
-            const uint32_t source=begin+row<live?begin+row:0;
-            const uint32_t key = slot*context + tokens[source];
+        const uint32_t rows = live-begin < 32 ? live-begin : 32;
+        for(uint32_t row=0;row<rows;++row) {
+            const uint32_t key = slot*context + tokens[begin+row];
             mid_rows.issue_middle(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
                            row, packed+c*4096+(row/16)*2048+(row%16)*64);
         }
@@ -118,8 +118,18 @@ void kernel_main() {
             if(valid) noc_async_read(get_noc_addr((slot*4+shard)*PREFIX_PAGES+at/PREFIX_KEYS,upper)
                                      +(at%PREFIX_KEYS)*64,dst,valid*64);
             if(valid<16) {
-                auto tail=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst+valid*64);
-                for(uint32_t j=0;j<(16-valid)*16;++j) tail[j]=0;
+                // Both faces ignore these positions at selection. Avoid dummy
+                // middle-plane GDDR reads and fill the two short suffixes in L1.
+                const auto zeros = get_noc_addr(MEM_ZEROS_BASE);
+                for (uint32_t off=valid*64; off<1024; off+=MEM_ZEROS_SIZE) {
+                    const uint32_t left = 1024-off;
+                    const uint32_t bytes = left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE;
+                    noc_async_read(zeros, dst+off, bytes);
+                    noc_async_read(zeros, dst-1024+off, bytes);
+                }
+                if constexpr (SKV4_PLANE < 64)
+                    for (uint32_t row=valid; row<16; ++row)
+                        mid_rows.source[face*16+row] = 0;
             }
         }
         noc_async_read_barrier();
@@ -159,13 +169,14 @@ void kernel_main() {
         noc_async_read(get_noc_addr(row_x+h,root_y,ranked_packet),front,take*4);
         noc_async_read_barrier();
         for(uint32_t j=0;j<take;++j) {
-            const uint32_t pos=words[j]&0xffffu;
-            const uint32_t local=pos-shard*LOCAL;
+            // All four head lists belong to this source shard. The SFPU
+            // already emitted a shard-local position after sorting.
+            const uint32_t local=words[j]&0xffffu;
             if(local>=live) continue;
             const uint32_t mask=1u<<(local%32);
             if(seen[local/32]&mask) continue;
             seen[local/32]|=mask;
-            const uint32_t tag=(pos<<ID_BITS)|tokens[local];
+            const uint32_t tag=tokens[local];
             tags[1+total]=tag;
             const bool own=(total/32)%4==part;
             ++total;
@@ -495,7 +506,7 @@ void kernel_main() {
         #pragma GCC unroll 4
         for(uint32_t rank=0;rank<valid;++rank) {
             const uint32_t w=ranked[(rank>>6)+((rank&63u)<<4)];
-            packet[rank]=w+shard*LOCAL;
+            packet[rank]=w;
         }
         for(uint32_t rank=valid;rank<SKV4_FUSED_LOCAL_M;++rank)
             packet[rank]=0xff80ffffu;
@@ -510,7 +521,7 @@ void kernel_main() {
             const bool take=ordered(w1>>16)>ordered(w0>>16);
             const uint32_t w=take?w1:w0;
             if(take) ++i1; else ++i0;
-            packet[rank]=w+shard*LOCAL;
+            packet[rank]=w;
         }
     }
     cb_pop_front(SKV4_CB_STAGE16_FRONTIER,halves);

@@ -19,7 +19,7 @@ struct PlaneGather {
             noc_async_read(addr - offset, base, (offset + bytes + 63u) & ~63u);
         }
     }
-    // Stage 1.6 supplies a complete tile, including any dummy rows.
+    // Stage 1.6 zero-fills the unused suffix and clears its scratch pointers.
     // Each row has a private 64-byte slot. For an aligned short row the
     // original line can land there directly. Its padding lanes are ignored.
     inline void issue_middle(uint64_t addr, uint32_t row, uint32_t dst) {

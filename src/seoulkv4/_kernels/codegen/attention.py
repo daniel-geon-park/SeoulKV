@@ -111,9 +111,14 @@ void kernel_main() {
             DeviceTimestampedData("SKV_ATTN_R_IMPORT_TOP100_E", 0);
 #endif
         }
-        for (uint32_t j = 0; j < valid; ++j) {
-            const uint32_t pos = begin + j;
-            indices[j] = pos < sink ? pos : pos < dense ? local_begin + pos - sink : selected[pos - dense];
+        if (begin >= dense) {
+            // Both data movers can consume the imported final IDs in place.
+            indices = selected + (begin - dense);
+        } else {
+            for (uint32_t j = 0; j < valid; ++j) {
+                const uint32_t pos = begin + j;
+                indices[j] = pos < sink ? pos : pos < dense ? local_begin + pos - sink : selected[pos - dense];
+            }
         }
         // Shared on-core index scratch stays live until both gather halves ACK.
         __sync_synchronize();
