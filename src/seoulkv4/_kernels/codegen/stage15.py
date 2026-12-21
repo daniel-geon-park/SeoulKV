@@ -438,8 +438,11 @@ __attribute__((noinline)) void run() {
     cb_reserve_back(SKV4_CB_TOKEN_IDS, 1);
     const uint32_t own_idp = get_write_ptr(SKV4_CB_TOKEN_IDS);
     auto own_ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(own_idp);
-    for (uint32_t k = 0; k < WORKER_CAP; ++k)
-        own_ids[k] = 0xffffffffu;
+    // Only diagnostic dumps inspect slots beyond active. Every live ID is
+    // overwritten below before enumeration can consume the gather.
+    if constexpr (DIAGNOSTICS)
+        for (uint32_t k = active; k < WORKER_CAP; ++k)
+            own_ids[k] = 0xffffffffu;
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
     cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
@@ -485,12 +488,16 @@ __attribute__((noinline)) void run() {
             for (uint32_t k = 0; k < take; ++k)
                 own_ids[dest + k] = in[k];
         }
-    // Only the final partial page needs scalar work. The scorer masks these
-    // rows by ``active``, but zeroing keeps diagnostic snapshots deterministic.
-    auto direct_words = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(direct_base);
-    for (uint32_t key = active; key < publish_chunks * 32; ++key)
-        for (uint32_t word = 0; word < 16; ++word)
-            direct_words[key * 16 + word] = 0;
+    // The last partial page is contiguous. Fill it from the local zero page.
+    if (active < publish_chunks * 32) {
+        for (uint32_t offset = active * 64; offset < publish_chunks * 2048;
+             offset += MEM_ZEROS_SIZE) {
+            const uint32_t left = publish_chunks * 2048 - offset;
+            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), direct_base + offset,
+                           left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+        }
+        noc_async_read_barrier();
+    }
     __sync_synchronize();
     cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
 #if SKV4_PROFILE
