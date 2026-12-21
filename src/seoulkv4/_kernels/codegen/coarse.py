@@ -14,6 +14,30 @@ from seoulkv4._kernels.common.query_metadata import (
 )
 
 
+# The two RISC processors compact non-overlapping, source-ordered spans.
+# In each mask word bits 0..3 describe the even ID and 4..7 the odd ID.
+COMPACT_MASKS = r"""
+FORCE_INLINE uint32_t compact_masks(
+    volatile tt_l1_ptr uint32_t* dst, uint32_t first, uint32_t pos, uint32_t limit) {
+    auto masks = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+        get_read_ptr(SKV4_CB_MASK_WORDS));
+    uint32_t count = 0;
+    for (; pos + 1 < limit; pos += 2) {
+        const uint32_t both = masks[pos >> 1];
+        const uint32_t even = both & 15u;
+        const uint32_t odd = both >> 4;
+        if (even) dst[count++] = (first + pos) | (even << 28);
+        if (odd) dst[count++] = (first + pos + 1) | (odd << 28);
+    }
+    if (pos < limit) {
+        const uint32_t even = masks[pos >> 1] & 15u;
+        if (even) dst[count++] = (first + pos) | (even << 28);
+    }
+    return count;
+}
+"""
+
+
 def reader(*, select, debug_heads, profile, wait_query=False, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
@@ -48,16 +72,9 @@ uint32_t skv_sum_CO_R_UPPER_STREAM; uint32_t skv_end_CO_R_UPPER_STREAM; bool skv
 uint32_t skv_sum_CO_R_FRONTIER; uint32_t skv_end_CO_R_FRONTIER; bool skv_valid_CO_R_FRONTIER;
 uint32_t skv_sum_CO_R_MASK; uint32_t skv_end_CO_R_MASK; bool skv_valid_CO_R_MASK;
 #endif
-FORCE_INLINE uint32_t coarse_ordered_bf16_pair(uint32_t pair) {
-    // Two independent halfword XOR masks, with unsigned wraparound.
-    // Preserve the scalar raw-bit order, including signed zero/NaN/inf.
-    const uint32_t signs = (pair >> 15) & 0x00010001u;
-    return pair ^ (0x80008000u | ((signs << 16) - signs));
-}
-FORCE_INLINE uint16_t coarse_ordered_bf16(uint16_t bits) {
-    return bits ^ (0x8000u | (0u - (bits >> 15)));
-}
-#endif
+"""
+            + COMPACT_MASKS
+            + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -193,62 +210,25 @@ void kernel_main() {
     /*@CO_R_MASK_B*/
     const uint32_t LIVE = get_arg_val<uint32_t>(SKV4_ARG_RT_LIVE);
     const uint32_t N = CHUNKS * 32;
-    const uint32_t threshold_control = get_write_ptr(SKV4_CB_CONTROL);
-    auto threshold = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(threshold_control);
+    // Alias the finished BF16 rows for raw unpack. The writer retains the
+    // original allocation until both consumers have compacted their masks.
+    const uint32_t tiles = (N + SKV4_MASK_SCORES - 1) / SKV4_MASK_SCORES;
+    cb_wait_front(SKV4_CB_UPPER_INTERVALS, 1);
+    cb_reserve_back(SKV4_CB_UPPER_WORDS, 4 * tiles);
+    cb_push_back(SKV4_CB_UPPER_WORDS, 4 * tiles);
+    cb_reserve_back(SKV4_CB_CONTROL, 1);
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_THRESHOLDS_READY)), 1);
-    // NCRISC handles the upper half while BRISC handles the lower half.  The
-    // two ordered tag lists occupy fixed, non-overlapping regions in CB22;
-    // BRISC joins the local count before publishing the existing one-packet
-    // worker count to root0.
+    cb_push_back(SKV4_CB_CONTROL, 1);
+    cb_wait_front(SKV4_CB_MASK_WORDS, tiles);
     const uint32_t scratch = get_write_ptr(SKV4_CB_SELECTOR_SCRATCH);
     auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    auto upper_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        get_read_ptr(SKV4_CB_UPPER_INTERVALS));
-    const uint32_t row_words = N / 2;
-    const auto upper0 = upper_pairs;
-    const auto upper1 = upper_pairs + row_words;
-    const auto upper2 = upper_pairs + 2 * row_words;
-    const auto upper3 = upper_pairs + 3 * row_words;
-    const uint16_t t0 = coarse_ordered_bf16(threshold[0]);
-    const uint16_t t1 = coarse_ordered_bf16(threshold[8]);
-    const uint16_t t2 = coarse_ordered_bf16(threshold[16]);
-    const uint16_t t3 = coarse_ordered_bf16(threshold[24]);
     const uint32_t first = first_chunk * 32;
     const uint32_t limit = first >= LIVE ? 0 :
         (first + N < LIVE ? N : LIVE - first);
     const uint32_t split = N / 2;
     const uint32_t rear_base = 16 + split + 3;
-    uint32_t count = 0;
-    uint32_t pos = split;
-    for (; pos + 1 < limit; pos += 2) {
-        const uint32_t pair = pos >> 1;
-        const uint32_t v0 = coarse_ordered_bf16_pair(upper0[pair]);
-        const uint32_t v1 = coarse_ordered_bf16_pair(upper1[pair]);
-        const uint32_t v2 = coarse_ordered_bf16_pair(upper2[pair]);
-        const uint32_t v3 = coarse_ordered_bf16_pair(upper3[pair]);
-        const uint32_t mask0 =
-            (static_cast<uint32_t>((v0 & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((v1 & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((v2 & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((v3 & 0xffffu) >= t3) << 3);
-        const uint32_t mask1 =
-            (static_cast<uint32_t>((v0 >> 16) >= t0) << 0) |
-            (static_cast<uint32_t>((v1 >> 16) >= t1) << 1) |
-            (static_cast<uint32_t>((v2 >> 16) >= t2) << 2) |
-            (static_cast<uint32_t>((v3 >> 16) >= t3) << 3);
-        if (mask0) out[rear_base + count++] = (first + pos) | (mask0 << 28);
-        if (mask1) out[rear_base + count++] = (first + pos + 1) | (mask1 << 28);
-    }
-    if (pos < limit) {
-        const uint32_t pair = pos >> 1;
-        const uint32_t mask =
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper0[pair]) & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper1[pair]) & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper2[pair]) & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper3[pair]) & 0xffffu) >= t3) << 3);
-        if (mask) out[rear_base + count++] = (first + pos) | (mask << 28);
-    }
+    const uint32_t count = compact_masks(out + rear_base, first, split, limit);
     out[2] = count;
     __sync_synchronize();
     noc_semaphore_inc(get_noc_addr(get_semaphore(SKV4_SEM_MASK_REAR_READY)), 1);
@@ -340,6 +320,40 @@ uint32_t skv_sum_CO_C_TREE;
 #endif
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+// Compare the exact BF16 bits, including signed zeros, using the same
+// monotone unsigned ordering as the selector. The bias makes bit 16 the
+// inclusive comparison result for each halfword, with no cross-lane carry.
+inline uint32_t mask_bias(uint16_t bits) {
+    const uint16_t key = bits ^ (0x8000u | (0u - (bits >> 15)));
+    return 0x10000u - key;
+}
+inline sfpi::vUInt mask_pair(sfpi::vUInt pair, uint32_t bias) {
+    using namespace sfpi;
+    vUInt signs = shft(pair, -15) & 0x00010001u;
+    vUInt ordered = pair ^ (0x80008000u | (shft(signs, 16) - signs));
+    vUInt even = (ordered & 0xffffu) + bias;
+    vUInt odd = shft(ordered, -16) + bias;
+    return shft(even, -16) | shft(shft(odd, -16), 4);
+}
+inline void coarse_head_masks(uint32_t address, uint32_t vectors) {
+    using namespace sfpi;
+    const auto t = reinterpret_cast<const volatile uint16_t*>(address);
+    const uint32_t b0 = mask_bias(t[0]);
+    const uint32_t b1 = mask_bias(t[8]);
+    const uint32_t b2 = mask_bias(t[16]);
+    const uint32_t b3 = mask_bias(t[24]);
+    // Each lane owns two adjacent centroids, with one Dst tile per head.
+    // Overwrite the first tile only after all four words have been read.
+    #pragma GCC unroll 1
+    for (uint32_t i = 0; i < vectors; ++i) {
+        vUInt m0 = mask_pair(dst_reg[i].mode<sfpi::DataLayout::U32>(), b0);
+        vUInt m1 = mask_pair(dst_reg[32 + i].mode<sfpi::DataLayout::U32>(), b1);
+        vUInt m2 = mask_pair(dst_reg[64 + i].mode<sfpi::DataLayout::U32>(), b2);
+        vUInt m3 = mask_pair(dst_reg[96 + i].mode<sfpi::DataLayout::U32>(), b3);
+        dst_reg[i].mode<sfpi::DataLayout::U32>() =
+            m0 | shft(m1, 1) | shft(m2, 2) | shft(m3, 3);
+    }
+}
 inline void global_positions(uint32_t base) {
     #pragma GCC unroll 1
     for (uint32_t i = 0; i < 16; ++i) {
@@ -468,7 +482,7 @@ inline void init_interval_pack(uint32_t row_elements) {
     pack_untilize_dest_init<1, 1>(SKV4_CB_LOWER_INTERVALS);
     PACK({
         // One block row per call. The four PACK rows advance by
-        // N BF16 values in this worker's local interval plane.
+        // Align each head to a full raw tile for the packed comparison.
         const uint32_t stride = row_elements / 8;  // units of 16 bytes
         TT_SETDMAREG(0, LOWER_HALFWORD(stride), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
         TT_SETDMAREG(0, UPPER_HALFWORD(stride), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
@@ -515,6 +529,7 @@ void kernel_main() {
 #endif
 #if SKV4_CODEGEN_SELECT
     const uint32_t N = get_arg_val<uint32_t>(SKV4_ARG_RT_N);
+    const uint32_t mask_tiles = (N + SKV4_MASK_SCORES - 1) / SKV4_MASK_SCORES;
     cb_reserve_back(SKV4_CB_LOWER_INTERVALS, 1);
     cb_reserve_back(SKV4_CB_UPPER_INTERVALS, 1);
 #else
@@ -569,7 +584,7 @@ void kernel_main() {
                     reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
 #if SKV4_CODEGEN_SELECT
-                    init_interval_pack(N);
+                    init_interval_pack(mask_tiles * SKV4_MASK_SCORES);
 #else
                     pack_reconfig_data_format(SKV4_CB_LOWER_SCORE_TILES);
                     pack_init(SKV4_CB_LOWER_SCORE_TILES);
@@ -755,6 +770,39 @@ void kernel_main() {
     cb_push_back(SKV4_CB_FRONTIER_INDICES, 1);
 #endif
     tile_regs_release();
+
+    // TopK no longer needs Dst. Prefetch all four local heads while the
+    // parent cohorts finish reduction and distribute the four thresholds.
+    reconfig_data_format_srca(SKV4_CB_UPPER_WORDS);
+    copy_tile_init(SKV4_CB_UPPER_WORDS);
+    pack_reconfig_data_format(SKV4_CB_MASK_WORDS);
+    pack_init(SKV4_CB_MASK_WORDS);
+    MATH(SFPU_UNARY_INIT(unused));
+    cb_wait_front(SKV4_CB_UPPER_WORDS, 4 * mask_tiles);
+    cb_reserve_back(SKV4_CB_MASK_WORDS, mask_tiles);
+    uint32_t thresholds = 0;
+    for (uint32_t block = 0; block < mask_tiles; ++block) {
+        tile_regs_acquire();
+        for (uint32_t h = 0; h < 4; ++h)
+            copy_tile(SKV4_CB_UPPER_WORDS, h * mask_tiles + block, h);
+        if (block == 0) {
+            cb_wait_front(SKV4_CB_CONTROL, 1);
+            UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
+                get_local_cb_interface(SKV4_CB_CONTROL).fifo_rd_ptr << 4));
+            MATH(thresholds = mailbox_read(ckernel::ThreadId::UnpackThreadId));
+        }
+        const uint32_t left = N - block * SKV4_MASK_SCORES;
+        const uint32_t vectors = left >= SKV4_MASK_SCORES ? 32 : 2 * ((left + 127) / 128);
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+            coarse_head_masks, 0, VectorMode::None, thresholds, vectors));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, SKV4_CB_MASK_WORDS);
+        tile_regs_release();
+    }
+    cb_push_back(SKV4_CB_MASK_WORDS, mask_tiles);
+    cb_pop_front(SKV4_CB_UPPER_WORDS, 4 * mask_tiles);
+    cb_pop_front(SKV4_CB_CONTROL, 1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKVA_CO_C_SCORE",skv_sum_CO_C_SCORE);
     DeviceTimestampedData("SKVA_CO_C_DECODE",skv_sum_CO_C_DECODE);
@@ -807,16 +855,9 @@ uint32_t skv_sum_CO_W_PREFIX; uint32_t skv_end_CO_W_PREFIX; bool skv_valid_CO_W_
 uint32_t skv_sum_CO_W_EXPORT; uint32_t skv_end_CO_W_EXPORT; bool skv_valid_CO_W_EXPORT;
 uint32_t skv_sum_CO_W_REPLAY_CLEANUP; uint32_t skv_end_CO_W_REPLAY_CLEANUP; bool skv_valid_CO_W_REPLAY_CLEANUP;
 #endif
-FORCE_INLINE uint32_t coarse_ordered_bf16_pair(uint32_t pair) {
-    // Two independent halfword XOR masks, with unsigned wraparound.
-    // Preserve the scalar raw-bit order, including signed zero/NaN/inf.
-    const uint32_t signs = (pair >> 15) & 0x00010001u;
-    return pair ^ (0x80008000u | ((signs << 16) - signs));
-}
-FORCE_INLINE uint16_t ordered_bf16(uint16_t bits) {
-    return bits ^ (0x8000u | (0u - (bits >> 15)));
-}
-#endif
+"""
+            + COMPACT_MASKS
+            + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -851,8 +892,8 @@ void kernel_main() {
     cb_wait_front(SKV4_CB_LOWER_INTERVALS, 1);
     cb_wait_front(SKV4_CB_UPPER_INTERVALS, 1);
     const uint32_t lower_addr = get_read_ptr(SKV4_CB_LOWER_INTERVALS);
-    const auto upper_pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        get_read_ptr(SKV4_CB_UPPER_INTERVALS));
+    const uint32_t mask_tiles = (N + SKV4_MASK_SCORES - 1) / SKV4_MASK_SCORES;
+    const uint32_t pitch = mask_tiles * SKV4_MASK_SCORES;
     // This historical INTERVAL_COPY clock now covers readiness and tail padding.
     // Upper-mask readers already exclude padding. The lower threshold tree
     // consumes whole chunks, so neutralize only this shard's padded suffix.
@@ -862,7 +903,7 @@ void kernel_main() {
         const uint32_t live = first_pos < LIVE ? LIVE - first_pos : 0;
         for (uint32_t h = 0; h < 4; ++h) {
             for (uint32_t pos = live; pos < N; ++pos) {
-                lower[h * N + pos] = 0xff80;
+                lower[h * pitch + pos] = 0xff80;
             }
         }
     }
@@ -893,7 +934,7 @@ void kernel_main() {
     for (uint32_t h = 0; h < 4; ++h) {
         const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS + h * 2);
         const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS_Y + h * 2);
-        uint32_t src = lower_addr + h * N * 2;
+        uint32_t src = lower_addr + h * pitch * 2;
         uint32_t offset = first_chunk * 32 - base;
         uint32_t remaining = N;
         while (remaining) {
@@ -988,7 +1029,6 @@ void kernel_main() {
 #endif
     const uint32_t ids_control = get_write_ptr(SKV4_CB_WORKER_COUNTS);
     const uint32_t threshold_control = get_write_ptr(SKV4_CB_CONTROL);
-    auto threshold = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(threshold_control);
     if (worker == 0) {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_THRESHOLD_HEADS_READY)), 4);
@@ -1014,57 +1054,20 @@ void kernel_main() {
     // four-head eligibility mask in their high nibble. BRISC owns the lower
     // half; NCRISC concurrently owns the upper half in READER_MASK_TAIL.
     auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    const uint32_t row_words = N / 2;
-    const auto upper0 = upper_pairs;
-    const auto upper1 = upper_pairs + row_words;
-    const auto upper2 = upper_pairs + 2 * row_words;
-    const auto upper3 = upper_pairs + 3 * row_words;
-    const uint16_t t0 = ordered_bf16(threshold[0]);
-    const uint16_t t1 = ordered_bf16(threshold[8]);
-    const uint16_t t2 = ordered_bf16(threshold[16]);
-    const uint16_t t3 = ordered_bf16(threshold[24]);
     const uint32_t first = first_chunk * 32;
     const uint32_t limit = first >= LIVE ? 0 :
         (first + N < LIVE ? N : LIVE - first);
     const uint32_t split = limit < N / 2 ? limit : N / 2;
-    uint32_t count = 0;
-    uint32_t pos = 0;
-    for (; pos + 1 < split; pos += 2) {
-        const uint32_t pair = pos >> 1;
-        const uint32_t v0 = coarse_ordered_bf16_pair(upper0[pair]);
-        const uint32_t v1 = coarse_ordered_bf16_pair(upper1[pair]);
-        const uint32_t v2 = coarse_ordered_bf16_pair(upper2[pair]);
-        const uint32_t v3 = coarse_ordered_bf16_pair(upper3[pair]);
-        const uint32_t mask0 =
-            (static_cast<uint32_t>((v0 & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((v1 & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((v2 & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((v3 & 0xffffu) >= t3) << 3);
-        const uint32_t mask1 =
-            (static_cast<uint32_t>((v0 >> 16) >= t0) << 0) |
-            (static_cast<uint32_t>((v1 >> 16) >= t1) << 1) |
-            (static_cast<uint32_t>((v2 >> 16) >= t2) << 2) |
-            (static_cast<uint32_t>((v3 >> 16) >= t3) << 3);
-        if (mask0) out[16 + count++] = (first + pos) | (mask0 << 28);
-        if (mask1) out[16 + count++] = (first + pos + 1) | (mask1 << 28);
-    }
-    if (pos < split) {
-        const uint32_t pair = pos >> 1;
-        const uint32_t mask =
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper0[pair]) & 0xffffu) >= t0) << 0) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper1[pair]) & 0xffffu) >= t1) << 1) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper2[pair]) & 0xffffu) >= t2) << 2) |
-            (static_cast<uint32_t>((coarse_ordered_bf16_pair(upper3[pair]) & 0xffffu) >= t3) << 3);
-        if (mask) out[16 + count++] = (first + pos) | (mask << 28);
-    }
-    const uint32_t front_count = count;
+    cb_wait_front(SKV4_CB_MASK_WORDS, mask_tiles);
+    const uint32_t front_count = compact_masks(out + 16, first, 0, split);
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_MASK_REAR_READY)), 1);
     __sync_synchronize();
     const uint32_t rear_count = out[2];
     cb_pop_front(SKV4_CB_UPPER_INTERVALS, 1);
     cb_pop_front(SKV4_CB_LOWER_INTERVALS, 1);
-    count = front_count + rear_count;
+    cb_pop_front(SKV4_CB_MASK_WORDS, mask_tiles);
+    const uint32_t count = front_count + rear_count;
 #if SKV4_PROFILE
     skv_end_CO_W_MASK=skv_tick(); skv_valid_CO_W_MASK=true;
     skv_sum_CO_W_MASK+=skv_end_CO_W_MASK-tp_CO_W_MASK;

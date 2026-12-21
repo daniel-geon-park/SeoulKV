@@ -9,8 +9,8 @@ from __future__ import annotations
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
-from seoulkv4._kernels.stage1_coarse.configuration import format_descriptor
-from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
+from seoulkv4._kernels.stage1_coarse.configuration import format_descriptors
+from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB, MASK_SCORES
 
 import math
 
@@ -543,6 +543,8 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
     if cohorts[-1][0] + cohorts[-1][1] != padded:
         raise ValueError("coarse cohorts do not cover the padded centroid range")
     max_local = max(span * 32 for _, _, span in shards)
+    mask_tiles = math.ceil(max_local / MASK_SCORES)
+    pitch = mask_tiles * MASK_SCORES
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
     page_bytes = math.ceil((16 + max_local + 6) * 4 / 64) * 64
     cores = _ranges(tt, points)
@@ -570,16 +572,17 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
             1,
         ),
         (CB.WORKER_COUNTS, tt.uint8, len(points) * 64, 1),
-        (CB.LOWER_INTERVALS, tt.bfloat16, max_local * 8, 1),
-        (CB.UPPER_INTERVALS, tt.bfloat16, max_local * 8, 1),
+        (CB.LOWER_INTERVALS, tt.bfloat16, pitch * 8, 1),
+        (CB.UPPER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.CONTROL, tt.uint8, 64, 1),
+        (CB.MASK_WORDS, tt.uint32, 4096, mask_tiles),
         *frontier_specs,
     ]
     cbs = [
         tt.CBDescriptor(
             total_size=page * count,
             core_ranges=cores,
-            format_descriptors=[format_descriptor(tt, index, dtype, page)],
+            format_descriptors=format_descriptors(tt, index, dtype, page),
         )
         for index, dtype, page, count in specs
     ]

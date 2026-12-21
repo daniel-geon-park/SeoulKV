@@ -11,12 +11,16 @@ from seoulkv4._kernels.common.selection_abi import (
 
 # Scheduling only: decoded BFP4 tiles per centroid chunk are always eight.
 OPERAND_BATCH = 2
+# One full UInt32 tile aliases 2048 adjacent packed BF16 values.
+MASK_SCORES = 2048
 
 
 @unique
 class CoarseCB(IntEnum):
     QUERY = 0
     DECODED_KEYS = 1
+    UPPER_WORDS = 2
+    MASK_WORDS = 3
     PACKED_UPPER = 5
     METADATA = 6
     LOWER_SCORE_TILES = 16
@@ -116,6 +120,7 @@ def coarse_defines(role, *, select=True, debug_heads=False):
     definitions = (
         rt.cpp_defines("SKV4_ARG_RT")
         + ct.cpp_defines("SKV4_ARG_CT")
+        + f"#define SKV4_MASK_SCORES {MASK_SCORES}\n"
         + f"#define SKV4_COARSE_OPERAND_BATCH {OPERAND_BATCH}\n"
     )
     if role == "reader":

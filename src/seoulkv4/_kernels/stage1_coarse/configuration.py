@@ -4,13 +4,24 @@ from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 
 
-def format_descriptor(tt, index, dtype, page):
+def format_descriptors(tt, index, dtype, page):
     geometry = {}
     if index in (CB.LOWER_INTERVALS, CB.UPPER_INTERVALS):
         geometry["tile"] = tt.TileDescriptor(height=4, width=32)
-    return tt.CBFormatDescriptor(
-        buffer_index=index, data_format=dtype, page_size=page, **geometry
-    )
+    formats = [
+        tt.CBFormatDescriptor(
+            buffer_index=index, data_format=dtype, page_size=page, **geometry
+        )
+    ]
+    if index == CB.UPPER_INTERVALS:
+        # Two CB interfaces over ONE allocation. PACK writes BF16 rows and
+        # UNPACK reloads the identical bits as pairs, without BF16 conversion.
+        formats.append(
+            tt.CBFormatDescriptor(
+                buffer_index=CB.UPPER_WORDS, data_format=tt.uint32, page_size=4096
+            )
+        )
+    return formats
 
 
 def consolidate(tt, states, groups):
@@ -37,7 +48,7 @@ def consolidate(tt, states, groups):
                 tt.CBDescriptor(
                     total_size=page * count,
                     core_ranges=core_ranges(tt, points),
-                    format_descriptors=[format_descriptor(tt, index, dtype, page)],
+                    format_descriptors=format_descriptors(tt, index, dtype, page),
                 )
             )
     merged_sems = {}
