@@ -320,6 +320,24 @@ void kernel_main() {
         cb_wait_front(SKV4_CB_TOPK_SECOND_INPUT,1);
         sort_half<1024,false>(SKV4_CB_TOPK_SECOND_INPUT,SKV4_CB_STAGE16_FRONTIER,live-1024,true);
     }
+    // The head owner receives four 256-entry sorted frontier packets.
+    if (part == 0) {
+        static_assert(SKV4_FUSED_LOCAL_M * 4 == 1024);
+        cb_wait_front(SKV4_CB_STAGE16_MERGE, 1);
+        copy_tile_to_dst_init_short_with_dt(SKV4_CB_SELECTOR_INPUT, SKV4_CB_STAGE16_MERGE);
+        tile_regs_acquire();
+        copy_tile(SKV4_CB_STAGE16_MERGE, 0, 0);
+        topk_xl_init<1024,true>();
+        topk_xl_local_sort<1024>(0,false);
+        tile_regs_commit();
+        cb_reserve_back(SKV4_CB_STAGE16_THRESHOLD, 1);
+        tile_regs_wait();
+        pack_reconfig_data_format(SKV4_CB_STAGE16_THRESHOLD);
+        pack_tile(0, SKV4_CB_STAGE16_THRESHOLD);
+        tile_regs_release();
+        cb_push_back(SKV4_CB_STAGE16_THRESHOLD, 1);
+        cb_pop_front(SKV4_CB_STAGE16_MERGE, 1);
+    }
     // Operation-specific transition; do not run hardware startup again.
     uint32_t output_chunk = 0;
     cb_reserve_back(SKV4_CB_HEAD_SCORE_ROWS,1);
@@ -490,31 +508,41 @@ void kernel_main() {
     if(part==0) {
         await(SKV4_SEM_STAGE16_FRONTIERS_READY,4);
         auto pages=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(merge);
-        const auto fetch=[&](uint32_t s,uint32_t rank)->uint32_t {
-            if(rank>=SKV4_FUSED_LOCAL_M) return 0xff80ffffu;
-            return pages[s*SKV4_FUSED_LOCAL_M+rank];
-        };
-        uint32_t i0=0,i1=0,i2=0,i3=0;
-        uint32_t w0=fetch(0,0),w1=fetch(1,0),w2=fetch(2,0),w3=fetch(3,0);
-        uint16_t s0=ordered(w0>>16),s1=ordered(w1>>16);
-        uint16_t s2=ordered(w2>>16),s3=ordered(w3>>16);
-        for(uint32_t rank=0;rank<SKV4_FUSED_M16;++rank) {
-            const bool a=s1>s0,b=s3>s2;
-            const uint16_t sa=a?s1:s0,sb=b?s3:s2;
-            const uint32_t winner=sb>sa?(b?3:2):(a?1:0);
-            if(winner==0) {
-                w0=fetch(0,++i0); s0=ordered(w0>>16);
-            } else if(winner==1) {
-                w1=fetch(1,++i1); s1=ordered(w1>>16);
-            } else if(winner==2) {
-                w2=fetch(2,++i2); s2=ordered(w2>>16);
-            } else {
-                w3=fetch(3,++i3); s3=ordered(w3>>16);
+        cb_reserve_back(SKV4_CB_STAGE16_MERGE, 1);
+        cb_push_back(SKV4_CB_STAGE16_MERGE, 1);
+        cb_wait_front(SKV4_CB_STAGE16_THRESHOLD, 1);
+        constexpr uint32_t last = SKV4_FUSED_M16 - 1;
+        const auto sorted = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_read_ptr(SKV4_CB_STAGE16_THRESHOLD));
+        const uint16_t threshold = ordered(sorted[(last >> 6) + ((last & 63u) << 4)] >> 16);
+        cb_pop_front(SKV4_CB_STAGE16_THRESHOLD, 1);
+        uint32_t lengths[4];
+        uint32_t total_above = 0;
+        for (uint32_t s = 0; s < 4; ++s) {
+            uint32_t lo = 0, hi = SKV4_FUSED_LOCAL_M;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) / 2;
+                if (ordered(pages[s*SKV4_FUSED_LOCAL_M + mid] >> 16) > threshold)
+                    lo = mid+1;
+                else hi = mid;
             }
+            lengths[s] = lo;
+            total_above += lo;
         }
-        // All source writes are complete. The four cursors describe the
-        // global result without materializing a mixed-shard list.
-        const uint32_t lengths[4]={i0,i1,i2,i3};
+        // Deterministic equal-score order is shard first, then local rank.
+        uint32_t remaining = SKV4_FUSED_M16 - total_above;
+        for (uint32_t s = 0; s < 4 && remaining; ++s) {
+            uint32_t lo = lengths[s], hi = lo + remaining;
+            if (hi > SKV4_FUSED_LOCAL_M) hi = SKV4_FUSED_LOCAL_M;
+            while (lo < hi) {
+                const uint32_t mid = (lo+hi)/2;
+                if (ordered(pages[s*SKV4_FUSED_LOCAL_M + mid] >> 16) >= threshold)
+                    lo = mid+1;
+                else hi = mid;
+            }
+            remaining -= lo - lengths[s];
+            lengths[s] = lo;
+        }
         for(uint32_t s=0;s<4;++s) for(uint32_t p=0;p<4;++p)
             noc_semaphore_inc(get_noc_addr(hx[s]+p,hy[s],sem(SKV4_SEM_HEAD0_READY+shard)),lengths[s]+1);
         noc_async_atomic_barrier();
