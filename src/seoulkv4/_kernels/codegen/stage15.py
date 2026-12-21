@@ -57,6 +57,58 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
 """
 
 
+# Shared by standalone ingestion and the fused reader. The input blocks,
+# survivor IDs and compact prefix rows occupy disjoint L1 ranges.
+COMPACT_POSTINGS = r"""
+    uint32_t live = 0, compact_requests = 0;
+    if constexpr (SKV4_PREFIX_BYTES < 64)
+        noc_async_read_one_packet_set_state(ip_peer(worker, rp), SKV4_PREFIX_BYTES);
+    if (!error) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t cid = f[16 + first + i];
+            auto m = d + i * 16 + (cid % 4) * 4;
+            const uint32_t nk = m[2], meta = ((nk * 8 + 63) / 64) * 64;
+            const uint32_t src = rp + i * BLOCK + meta;
+            auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * BLOCK);
+            uint32_t run = 0;
+            for (uint32_t j = 0; j < nk; ++j) {
+                const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
+                if constexpr (DIAGNOSTICS) {
+                    if (token >= CTX || (mate != 0xffffffffu && mate >= NC) || mate == cid) {
+                        error = 3;
+                        break;
+                    }
+                }
+                const bool keep = mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)));
+                if constexpr (SKV4_PREFIX_BYTES == 64) {
+                    // A gap or the block end closes a full-stride run.
+                    if (keep) {
+                        ids[live++] = token;
+                        ++run;
+                        if (j + 1 < nk) continue;
+                    }
+                    if (!run) continue;
+                    const uint32_t first_posting = j + uint32_t(keep) - run;
+                    noc_async_read(ip_peer(worker, src + first_posting * 64),
+                                   compactp + (live - run) * 64, run * 64);
+                    run = 0;
+                } else {
+                    // Widen the pitch locally. The next worker still reads
+                    // all of its rows from this owner in one bulk transfer.
+                    if (!keep) continue;
+                    ids[live] = token;
+                    noc_async_read_one_packet_with_state(src + j * SKV4_PREFIX_BYTES,
+                                                         compactp + live * 64);
+                    ++live;
+                }
+                if (++compact_requests % BATCH == 0) noc_async_read_barrier();
+            }
+        }
+    }
+    noc_async_read_barrier();
+"""
+
+
 def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
@@ -219,9 +271,8 @@ __attribute__((noinline)) void run() {
     const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_STATUS), 64);
     const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER), base = get_write_ptr(SKV4_CB_INGEST_SCRATCH);
     const uint32_t dp = base + FW * 4, rp = dp + LOCAL * 64;
-    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64,
-                   xp = ip + IDBYTES;
-    const uint32_t bp = xp + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
+    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64;
+    const uint32_t bp = ip + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
     const uint32_t np = gp;
     const uint32_t op = np + (DIRECT_CB ? 0 : OWNER_KEYS * 64);
     const uint32_t tp = op + (DIRECT_CB ? 0 : OWNER_KEYS * 4);
@@ -229,7 +280,6 @@ __attribute__((noinline)) void run() {
     auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(base);
     auto d = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(dp);
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(ip);
-    auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(xp);
     auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(bp);
     auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(cp);
 #if SKV4_PROFILE
@@ -327,44 +377,9 @@ __attribute__((noinline)) void run() {
     DeviceTimestampedData("SKV_DI_FETCH_E", 0);
     DeviceTimestampedData("SKV_DI_COMPACT_B", 0);
 #endif
-    uint32_t live = 0, compact_requests = 0;
-    if (!error)
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t cid = f[16 + first + i];
-            auto m = d + i * 16 + (cid % 4) * 4;
-            const uint32_t nk = m[2], meta = ((nk * 8 + 63) / 64) * 64, begin = live;
-            auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * BLOCK);
-            // Read ALL metadata of this block before in-place compaction can overwrite it.
-            for (uint32_t j = 0; j < nk; ++j) {
-                const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
-                if constexpr (DIAGNOSTICS)
-                    if (token >= CTX || (mate != 0xffffffffu && mate >= NC) || mate == cid) {
-                        error = 3;
-                        continue;
-                    }
-                if (mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)))) {
-                    ids[live] = token;
-                    positions[live] = j;
-                    ++live;
-                }
-            }
-            for (uint32_t k = begin; k < live;) {
-                const uint32_t posting = positions[k];
-                uint32_t run = 1;
-                if constexpr (SKV4_PREFIX_BYTES == 64)
-                    while (k + run < live && positions[k + run] == posting + run)
-                        ++run;
-                // Source blocks remain immutable until the single final join.
-                // Coalesce adjacent records rather than issuing one NoC per key.
-                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * SKV4_PREFIX_BYTES),
-                               compactp + k * 64, run * SKV4_PREFIX_BYTES);
-                k += run;
-                if (++compact_requests % BATCH == 0)
-                    noc_async_read_barrier();
-            }
-        }
-    noc_async_read_barrier();
-#if SKV4_PROFILE
+"""
+            + COMPACT_POSTINGS
+            + r"""#if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_COMPACT_E", 0);
     DeviceTimestampedData("SKV_DI_COUNTS_B", 0);
 #endif
@@ -1716,9 +1731,8 @@ void kernel_main() {
     const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_STATUS), 64);
     const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_WORKER), base = get_write_ptr(SKV4_CB_INGEST_WORKSPACE);
     const uint32_t dp = base + FW * 4, rp = dp + LOCAL * 64;
-    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64,
-                   xp = ip + IDBYTES;
-    const uint32_t bp = xp + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
+    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64;
+    const uint32_t bp = ip + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
     const uint32_t np = gp + OWNER_KEYS * 64;
     const uint32_t op = np + (DIRECT_CB ? 0 : OWNER_KEYS * 64);
     const uint32_t tp = op + (DIRECT_CB ? 0 : OWNER_KEYS * 4);
@@ -1726,7 +1740,6 @@ void kernel_main() {
     auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(base);
     auto d = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(dp);
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(ip);
-    auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(xp);
     auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(bp);
     auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(cp);
     /*@DI_SETUP_B*/
@@ -1816,44 +1829,9 @@ void kernel_main() {
     /*@DI_GDDR_BLOCKS_E*/
     /*@DI_FETCH_E*/
     /*@DI_COMPACT_B*/
-    uint32_t live = 0, compact_requests = 0;
-    if (!error)
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t cid = f[16 + first + i];
-            auto m = d + i * 16 + (cid % 4) * 4;
-            const uint32_t nk = m[2], meta = ((nk * 8 + 63) / 64) * 64, begin = live;
-            auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * BLOCK);
-            // Read ALL metadata of this block before in-place compaction can overwrite it.
-            for (uint32_t j = 0; j < nk; ++j) {
-                const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
-                if constexpr (DIAGNOSTICS)
-                    if (token >= CTX || (mate != 0xffffffffu && mate >= NC) || mate == cid) {
-                        error = 3;
-                        continue;
-                    }
-                if (mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)))) {
-                    ids[live] = token;
-                    positions[live] = j;
-                    ++live;
-                }
-            }
-            for (uint32_t k = begin; k < live;) {
-                const uint32_t posting = positions[k];
-                uint32_t run = 1;
-                if constexpr (SKV4_PREFIX_BYTES == 64)
-                    while (k + run < live && positions[k + run] == posting + run)
-                        ++run;
-                // Source blocks remain immutable until the single final join.
-                // Coalesce adjacent records rather than issuing one NoC per key.
-                noc_async_read(ip_peer(worker, rp + i * BLOCK + meta + posting * SKV4_PREFIX_BYTES),
-                               compactp + k * 64, run * SKV4_PREFIX_BYTES);
-                k += run;
-                if (++compact_requests % BATCH == 0)
-                    noc_async_read_barrier();
-            }
-        }
-    noc_async_read_barrier();
-    /*@DI_COMPACT_E*/
+"""
+            + COMPACT_POSTINGS
+            + r"""    /*@DI_COMPACT_E*/
     /*@DI_COUNTS_B*/
     for (uint32_t i = 0; i < (DIAGNOSTICS ? 8u : 4u); ++i)
         counts[worker * 8 + i] = 0;

@@ -80,7 +80,7 @@ def layout(nc, fw, capacity, workers, block, *, posting_capacity=None):
         + local * 64
         + local * block
         + idcap * 64
-        + 2 * idbytes
+        + idbytes
         + mw * workers * 4
         + workers * 32
         + itmp
