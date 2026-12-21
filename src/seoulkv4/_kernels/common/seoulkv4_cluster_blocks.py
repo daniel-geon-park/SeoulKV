@@ -55,7 +55,9 @@ def local_encounter_union(cell, selected, workers=24):
 def pack_cluster_blocks(cell, token_prefix, page_bytes=16384, *, include_mates=False):
     if token_prefix.device.type != 'cpu' or token_prefix.dtype != torch.uint8:
         raise ValueError('cluster packing requires CPU uint8 token prefixes at prefill')
-    prefix=token_prefix.reshape(cell['context'],-1).contiguous().numpy()
+    # An empty [0, width] prefix has no elements from which to infer -1.
+    width = -1 if cell["context"] else token_prefix.shape[-1]
+    prefix = token_prefix.reshape(cell["context"], width).contiguous().numpy()
     off=cell['offsets'].cpu().numpy().astype(np.int64)
     ids=cell['values'].cpu().numpy().astype(np.int64)
     counts=np.diff(off)
