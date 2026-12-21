@@ -34,6 +34,29 @@ inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
 """
 
 
+# Prefetch independent IDs, but update each bitmap word in order. Several
+# consecutive IDs can set different bits in the same word.
+BITMAP_FILL = r"""
+inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
+                        const volatile tt_l1_ptr uint32_t* ids,
+                        uint32_t count, uint32_t domain) {
+    uint32_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const uint32_t batch[4] = {ids[i], ids[i+1], ids[i+2], ids[i+3]};
+        #pragma GCC unroll 4
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t p = batch[j];
+            if (p < domain) bitmap[p >> 5] |= 1u << (p & 31u);
+        }
+    }
+    for (; i < count; ++i) {
+        const uint32_t p = ids[i];
+        if (p < domain) bitmap[p >> 5] |= 1u << (p & 31u);
+    }
+}
+"""
+
+
 def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
@@ -50,6 +73,7 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_byte
 #include "api/dataflow/dataflow_api.h"
 """
             + COPY_PREFIX_RUNS
+            + BITMAP_FILL
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
@@ -735,10 +759,7 @@ void kernel_main() {
         const uint32_t part=worker/G,head=worker%G,bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
         auto bm=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
-        for(uint32_t i=0;i<BM_IDS;++i) {
-            const uint32_t p=ids[i];
-            if(p<BITMAP_DOMAIN) bm[p>>5] |= 1u<<(p&31u);
-        }
+        fill_bitmap(bm,ids,BM_IDS,BITMAP_DOMAIN);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_HELP_FILL_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_B", 0);
@@ -1243,6 +1264,7 @@ def writer(*, profile, debug=True, head_dim=256):
 #include "api/dataflow/dataflow_api.h"
 """
             + COPY_PREFIX_RUNS
+            + BITMAP_FILL
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
@@ -1556,7 +1578,9 @@ void kernel_main() {
         for(uint32_t part=1;part<BM_PARTS;++part)
             noc_async_write(idp+part*BM_IDS*4,peer(part*G+worker,scratch),BM_IDS*4);
         noc_async_write_barrier();
-        for(uint32_t part=1;part<BM_PARTS;++part) notify(SKV4_SEM_BITMAP_INPUT_READY,part*G+worker);
+        for(uint32_t part=1;part<BM_PARTS;++part)
+            noc_semaphore_inc(peer(part*G+worker,get_semaphore(SKV4_SEM_BITMAP_INPUT_READY)),1);
+        noc_async_atomic_barrier();
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_ID_BULK_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_ROOT_BUILD_B", 0);
@@ -1564,10 +1588,7 @@ void kernel_main() {
         const uint32_t bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
         auto bitmap=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idp);
-        for(uint32_t i=0;i<BM_IDS;++i) {
-            const uint32_t p=ids[i];
-            if(p<BITMAP_DOMAIN) bitmap[p>>5] |= 1u<<(p&31u);
-        }
+        fill_bitmap(bitmap,ids,BM_IDS,BITMAP_DOMAIN);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_ROOT_BUILD_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_JOIN_B", 0);
@@ -1579,6 +1600,7 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_OR_B", 0);
 #endif
         auto partial=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+BM_ID_BYTES);
+        #pragma GCC unroll 4
         for(uint32_t i=0;i<active_bitmap_bytes/4;++i)
             bitmap[i] |= partial[i] | partial[BITMAP_BYTES/4+i] | partial[2*(BITMAP_BYTES/4)+i];
 #if SKV4_PROFILE
