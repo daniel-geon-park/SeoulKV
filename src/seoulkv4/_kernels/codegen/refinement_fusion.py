@@ -108,7 +108,7 @@ void kernel_main() {
         for(uint32_t row=0;row<32;++row) {
             const uint32_t source=begin+row<live?begin+row:0;
             const uint32_t key = slot*context + tokens[source];
-            mid_rows.issue(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
+            mid_rows.issue_middle(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
                            row, packed+c*4096+(row/16)*2048+(row%16)*64);
         }
         for(uint32_t face=0;face<2;++face) {
@@ -123,7 +123,7 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        mid_rows.finish(packed+c*4096,32);
+        mid_rows.finish_middle_tile(packed+c*4096);
         cb_push_back(SKV4_CB_PACKED_MIDDLE,1);
     }
     for(uint32_t face=0;face<count*2;++face)
