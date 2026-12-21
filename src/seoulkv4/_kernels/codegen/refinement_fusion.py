@@ -226,6 +226,21 @@ COMPUTE_HEADERS = r"""
 """
 
 TOPK = r"""
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Decode only after the native sort so BF16 ties behave exactly as before.
+inline void remap_sorted_lanes() {
+    using namespace sfpi;
+    #pragma GCC unroll 4
+    for (uint32_t i = 0; i < 32; ++i) {
+        vUInt w = dst_reg[i].mode<sfpi::DataLayout::U32>();
+        vUInt decoded = shft(w & 0x03c0u,-6) | shft(w & 15u,4)
+            | shft(w & 0x0400u,-2) | shft(w & 16u,5) | shft(w & 0x0800u,-1);
+        dst_reg[i].mode<sfpi::DataLayout::U32>() = (w & 0xffff0000u) | decoded;
+    }
+}
+}
+#endif
 template<uint32_t K, bool SEPARATE>
 void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
     tile_regs_acquire(); topk_xl_copy_tile_init(input);
@@ -240,6 +255,9 @@ void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
         topk_xl_separate_indices_row_major<K>(0);
         topk_xl_separate_indices_row_major_advance_chunk_base<K>();
         topk_xl_init<K,false>(); topk_xl_rebuild<K,false>(0,false);
+    } else {
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+            remap_sorted_lanes,0,VectorMode::None));
     }
     tile_regs_commit(); cb_reserve_back(output,1); tile_regs_wait();
     pack_reconfig_data_format(output); pack_tile(SEPARATE?1:0,output);
@@ -373,11 +391,6 @@ def reader(*, local, id_bits, head_dim=256):
 
 WRITER = r"""
 inline uint16_t ordered(uint16_t v) { return v&0x8000u?uint16_t(~v):uint16_t(v^0x8000u); }
-inline uint32_t decode1024(uint32_t w) {
-    uint32_t v=w&0xffffu;
-    return ((v>>6)&15u)+((v&15u)<<4)+(((v>>10)&1u)<<8)
-        +(((v>>4)&1u)<<9)+(((v>>11)&1u)<<10);
-}
 void kernel_main() {
     constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_RF_CT_DEBUG)!=0;
     constexpr auto oa=TensorAccessorArgs<SKV4_ARG_RF_CT_ACCESSORS>();
@@ -449,7 +462,7 @@ void kernel_main() {
         #pragma GCC unroll 4
         for(uint32_t rank=0;rank<valid;++rank) {
             const uint32_t w=ranked[(rank>>6)+((rank&63u)<<4)];
-            packet[rank]=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
+            packet[rank]=w+shard*LOCAL;
         }
         for(uint32_t rank=valid;rank<SKV4_FUSED_LOCAL_M;++rank)
             packet[rank]=0xff80ffffu;
@@ -464,7 +477,7 @@ void kernel_main() {
             const bool take=ordered(w1>>16)>ordered(w0>>16);
             const uint32_t w=take?w1:w0;
             if(take) ++i1; else ++i0;
-            packet[rank]=(w&0xffff0000u)|(shard*LOCAL+decode1024(w));
+            packet[rank]=w+shard*LOCAL;
         }
     }
     cb_pop_front(SKV4_CB_STAGE16_FRONTIER,halves);
