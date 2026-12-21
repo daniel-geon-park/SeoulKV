@@ -133,7 +133,7 @@ constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K
 constexpr uint32_t BITMAP_DOMAIN=get_compile_time_arg_val(SKV4_ARG_S15_CT_BITMAP_DOMAIN);
 constexpr uint32_t N15=N*SW,BITMAP_BYTES=((BITMAP_DOMAIN+511)/512)*64;
 constexpr uint32_t FAST_BITMAP_BYTES=((6*1024+511)/512)*64;
-constexpr uint32_t BM_PARTS=W, BM_ID_BYTES=((M+16*W-1)/(16*W))*64;
+constexpr uint32_t BM_PARTS=W;
 static_assert(W==6 && M>=16*W && M%16==0);
 inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
@@ -788,7 +788,7 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_B", 0);
 #endif
         __sync_synchronize();
-        noc_async_write(bp,peer(head,get_write_ptr(SKV4_CB_BITMAP_EXCHANGE)+BM_ID_BYTES+(part-1)*BITMAP_BYTES),active_bitmap_bytes);
+        noc_async_write(bp,peer(head,get_write_ptr(SKV4_CB_BITMAP_EXCHANGE)+part*4096),active_bitmap_bytes);
         noc_async_write_barrier(); notify(SKV4_SEM_BITMAP_PARTS_READY,head);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_E", 0);
@@ -1258,6 +1258,44 @@ __attribute__((noinline)) void s15_compute_2() {
 #endif
 }
 #undef get_arg_val
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+inline void bitmap_join(uint32_t vectors) {
+    #pragma GCC unroll 2
+    for (uint32_t i = 0; i < vectors; ++i) {
+        sfpi::vUInt bits = sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
+        #pragma GCC unroll 5
+        for (uint32_t j = 1; j < 6; ++j) {
+            sfpi::vUInt other = sfpi::dst_reg[j*32+i].mode<sfpi::DataLayout::U32>();
+            bits = bits | other;
+        }
+        sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = bits;
+    }
+}
+}
+#endif
+inline void merge_bitmap_tiles(uint32_t vectors) {
+    // The preceding TopK wrote an untilized index pair. Reset PACK before
+    // consuming the six raw UInt32 bitmaps or the union loses members.
+    pack_untilize_uninit(SKV4_CB_MERGED_INDICES);
+    pack_reconfig_data_format(SKV4_CB_UNION_BITMAP);
+    pack_init(SKV4_CB_UNION_BITMAP);
+    cb_wait_front(SKV4_CB_BITMAP_EXCHANGE, 6);
+    cb_reserve_back(SKV4_CB_UNION_BITMAP, 1);
+    copy_tile_to_dst_init_short_with_dt(SKV4_CB_PEER_INDICES, SKV4_CB_BITMAP_EXCHANGE);
+    MATH(SFPU_UNARY_INIT(unused));
+    tile_regs_acquire();
+    for (uint32_t part = 0; part < 6; ++part)
+        copy_tile(SKV4_CB_BITMAP_EXCHANGE, part, part);
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+        bitmap_join, 0, VectorMode::None, vectors));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, SKV4_CB_UNION_BITMAP);
+    tile_regs_release();
+    cb_push_back(SKV4_CB_UNION_BITMAP, 1);
+    cb_pop_front(SKV4_CB_BITMAP_EXCHANGE, 6);
+}
 void kernel_main() {
     s15_compute_0(); s15_compute_1();
     const uint32_t s15_worker=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER);
@@ -1267,6 +1305,7 @@ void kernel_main() {
     if((s15_compact_pair && s15_shard==0) ||
        (!s15_compact_pair && (s15_shard&1u)==0)) s15_compute_2();
     cb_pop_front(SKV4_CB_QUERY_READY,1);
+    if (s15_shard == 0) merge_bitmap_tiles(32);
 }"""
         )
     )
@@ -1295,7 +1334,7 @@ constexpr uint32_t CHUNKS=get_compile_time_arg_val(SKV4_ARG_S15_CT_CHUNKS),G=4,K
 constexpr uint32_t BITMAP_DOMAIN=get_compile_time_arg_val(SKV4_ARG_S15_CT_BITMAP_DOMAIN);
 constexpr uint32_t N15=N*SW,BITMAP_BYTES=((BITMAP_DOMAIN+511)/512)*64;
 constexpr uint32_t FAST_BITMAP_BYTES=((6*1024+511)/512)*64;
-constexpr uint32_t BM_PARTS=W, BM_ID_BYTES=((M+16*W-1)/(16*W))*64;
+constexpr uint32_t BM_PARTS=W;
 static_assert(W==6 && M>=16*W && M%16==0);
 inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
@@ -1576,11 +1615,12 @@ void kernel_main() {
     }
     }
     if(worker<G) {
+        cb_reserve_back(SKV4_CB_BITMAP_EXCHANGE, 6);
         // Global merge is still running on TRISC; clear only our own bitmap.
         const uint32_t active_bitmap_bytes=
             UNIQUE<=6*1024?FAST_BITMAP_BYTES:BITMAP_BYTES;
         {
-            auto zero=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_BITMAP));
+            auto zero=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
             for(uint32_t i=0;i<active_bitmap_bytes/4;++i) zero[i]=0;
         }
         cb_wait_front(SKV4_CB_MERGED_VALUES,1); cb_wait_front(SKV4_CB_MERGED_INDICES,1);
@@ -1611,7 +1651,7 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_ID_BULK_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_ROOT_BUILD_B", 0);
 #endif
-        const uint32_t bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
+        const uint32_t bp=get_write_ptr(SKV4_CB_BITMAP_EXCHANGE);
         auto bitmap=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idp);
         fill_bitmap(bitmap,ids,bitmap_begin(1),BITMAP_DOMAIN);
@@ -1625,11 +1665,10 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_JOIN_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_OR_B", 0);
 #endif
-        auto partial=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+BM_ID_BYTES);
-        #pragma GCC unroll 4
-        for(uint32_t i=0;i<active_bitmap_bytes/4;++i)
-            bitmap[i] |= partial[i] | partial[BITMAP_BYTES/4+i] | partial[2*(BITMAP_BYTES/4)+i]
-                | partial[3*(BITMAP_BYTES/4)+i] | partial[4*(BITMAP_BYTES/4)+i];
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_BITMAP_EXCHANGE, 6);
+        cb_wait_front(SKV4_CB_UNION_BITMAP, 1);
+        cb_pop_front(SKV4_CB_UNION_BITMAP, 1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_OR_E", 0);
 #endif

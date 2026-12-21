@@ -545,13 +545,16 @@ def build_direct(
     cb(CB.SCORE_TILES, tt.bfloat16, 2048, 2)
     bitmap_bytes = ((bitmap_domain + 511) // 512) * 64
     stride = ((n // 32 * 4 + 123) // 64) * 64
-    cb(CB.UNION_BITMAP, tt.uint32, bitmap_bytes)
+    # Each helper receives its ID slice into its own first exchange tile.
+    # At the root each tile is one independent bitmap, at a fixed stride.
+    slice_bytes = ((union_m15 + 16 * workers - 1) // (16 * workers)) * 64
+    if workers != 6 or max(slice_bytes, bitmap_bytes) > 4096:
+        raise ValueError("Stage 1.5 requires six bitmap slices of at most one UInt32 tile")
+    cb(CB.UNION_BITMAP, tt.uint32, 4096)
     cb(CB.UNION_LAYOUT, tt.uint8, 4 * stride + n * 4)
     cb(CB.UNION_CONTROL, tt.uint32, ((workers * 16 + 63) // 64) * 64)
     cb(CB.UNION_RECORDS, tt.uint8, n * 64 + 4 * (n * 4 + 64) + 64)
-    # Split the list on 64-byte boundaries across all workers for a head.
-    id_bytes = ((union_m15 + 16 * workers - 1) // (16 * workers)) * 64
-    cb(CB.BITMAP_EXCHANGE, tt.uint32, id_bytes + (workers - 1) * bitmap_bytes)
+    cb(CB.BITMAP_EXCHANGE, tt.uint32, 4096, workers)
     if debug_snapshots:
         tail = pad - local
         cb(CB.DEBUG_SCRATCH, tt.uint8, ((4 * (n + tail) + tail * 2 + 63) // 64) * 64)
