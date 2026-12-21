@@ -594,6 +594,10 @@ def build(
         writer_tensors["upper"] = upper
     for index, (point, first, local_n, live) in enumerate(shards):
         native_args = selection["args"](index) if select else None
+        # With a live Coarse handoff, loop bounds come from the header.
+        # Use the allocated row capacity for all workers in this cell so
+        # alternating shard lengths do not fragment the kernel multicast.
+        capacity = max_local if dynamic_external else local_n
         worker_fields = (
             dict(worker=index, workers=len(shards)) if dynamic_external else {}
         )
@@ -602,9 +606,9 @@ def build(
             reader_ct.pack(
                 tt,
                 tensors=reader_tensors,
-                capacity=local_n if dynamic_external else live,
+                capacity=capacity if dynamic_external else live,
                 score=int(score),
-                **(dict(chunks=local_n // 32) if select else {}),
+                **(dict(chunks=capacity // 32) if select else {}),
             ),
             tt.ReaderConfigDescriptor(),
             point,
@@ -620,7 +624,7 @@ def build(
         )
         kernel(
             compute_text,
-            compute_ct.pack(tt, tensors={}, n=local_n, phase=2 if score else 3),
+            compute_ct.pack(tt, tensors={}, n=capacity, phase=2 if score else 3),
             tt.ComputeConfigDescriptor(
                 math_fidelity=tt.MathFidelity.HiFi4,
                 math_approx_mode=False,
@@ -635,7 +639,7 @@ def build(
             writer_ct.pack(
                 tt,
                 tensors=writer_tensors,
-                n=local_n,
+                n=capacity,
                 score=1 if select else int(score),
                 **(
                     dict(
