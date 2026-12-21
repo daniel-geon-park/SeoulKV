@@ -228,6 +228,19 @@ COMPUTE_HEADERS = r"""
 TOPK = r"""
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+// Carry the ordered BF16 score with the rebuilt row index. No second
+// scalar lookup of the unranked score row is needed.
+inline void zip_stage2_ranks() {
+    using namespace sfpi;
+    #pragma GCC unroll 4
+    for (uint32_t i = 0; i < 16; ++i) {
+        vUInt score = dst_reg[i].mode<sfpi::DataLayout::U32>();
+        vUInt id = dst_reg[32+i].mode<sfpi::DataLayout::U32>();
+        vUInt sign = shft(score, -31);
+        vUInt key = score ^ (0x80000000u | (vUInt(0u) - sign));
+        dst_reg[32+i].mode<sfpi::DataLayout::U32>() = (key & 0xffff0000u) | id;
+    }
+}
 // Decode only after the native sort so BF16 ties behave exactly as before.
 inline void remap_sorted_lanes() {
     using namespace sfpi;
@@ -255,6 +268,8 @@ void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
         topk_xl_separate_indices_row_major<K>(0);
         topk_xl_separate_indices_row_major_advance_chunk_base<K>();
         topk_xl_init<K,false>(); topk_xl_rebuild<K,false>(0,false);
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+            zip_stage2_ranks,0,VectorMode::None));
     } else {
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
             remap_sorted_lanes,0,VectorMode::None));
@@ -556,7 +571,6 @@ void kernel_main() {
     const uint32_t stage2_rows = get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
     cb_reserve_back(SKV4_CB_SELECTOR_INPUT,1);
     const uint32_t score_page=get_write_ptr(SKV4_CB_SELECTOR_INPUT);
-    auto scores=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(score_page);
     // TopK-XL receives the exact live count for each half.
     for(uint32_t h=0;h<4;++h) for(uint32_t c=0;c<own_chunks;++c)
         noc_async_write(stage2_rows+(h*SKV4_FUSED_STAGE2_SCORE_STRIDE+c*32)*2,
@@ -575,17 +589,29 @@ void kernel_main() {
     cb_push_back(SKV4_CB_SELECTOR_INPUT,1);
     cb_wait_front(SKV4_CB_STAGE2_FRONTIER,total>512?2:1);
     auto indices=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_STAGE2_FRONTIER));
-    uint32_t c0=0,c1=0;
-    for(uint32_t rank=0;rank<100;++rank) {
-        const uint32_t p0=indices[(c0>>5)+((c0&31u)<<4)];
-        const uint32_t p1=total>512?indices[1024+(c1>>5)+((c1&31u)<<4)]+512:0xffffffffu;
-        const uint16_t s0=p0<total&&p0<512?ordered(scores[p0]):ordered(0xff80u);
-        const uint16_t s1=p1<total?ordered(scores[p1]):ordered(0xff80u);
-        const bool second=s1>s0;
-        const uint32_t pos=second?p1:p0;
-        if(second) ++c1; else ++c0;
-        packet[2*rank]=second?s1:s0;
-        packet[2*rank+1]=pos<total?tags[1+pos]&ID_MASK:0xffffffffu;
+    if (total <= 512) {
+        const uint32_t live_ranks = total < 100 ? total : 100;
+        #pragma GCC unroll 4
+        for (uint32_t rank = 0; rank < live_ranks; ++rank) {
+            const uint32_t entry = indices[(rank >> 5) + ((rank & 31u) << 4)];
+            packet[2*rank] = entry >> 16;
+            packet[2*rank+1] = tags[1 + (entry & 0xffffu)] & ID_MASK;
+        }
+        for (uint32_t rank = live_ranks; rank < 100; ++rank) {
+            packet[2*rank] = ordered(0xff80u);
+            packet[2*rank+1] = 0xffffffffu;
+        }
+    } else {
+        uint32_t c0 = 0, c1 = 0;
+        for (uint32_t rank = 0; rank < 100; ++rank) {
+            const uint32_t w0 = indices[(c0>>5)+((c0&31u)<<4)];
+            const uint32_t w1 = indices[1024+(c1>>5)+((c1&31u)<<4)];
+            const bool second = c1 < total - 512 && (w1 >> 16) > (w0 >> 16);
+            const uint32_t pos = second ? 512 + (w1 & 0xffffu) : (w0 & 0xffffu);
+            if (second) ++c1; else ++c0;
+            packet[2*rank] = (second ? w1 : w0) >> 16;
+            packet[2*rank+1] = tags[1+pos] & ID_MASK;
+        }
     }
     cb_pop_front(SKV4_CB_STAGE2_FRONTIER,total>512?2:1);
     const uint32_t receive=get_write_ptr(SKV4_CB_STAGE2_EXCHANGE);
