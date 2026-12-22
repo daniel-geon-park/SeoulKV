@@ -56,7 +56,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         cb(CB.STAGE16_THRESHOLD, tt.uint32, 4096),
         cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, tiles),
         cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, tiles),
-        cb(CB.PACKED_CANDIDATES, tt.uint32, 4096, 6),
+        cb(CB.PACKED_CANDIDATES, tt.uint32, 4096, 4),
         cb(CB.PACKED_MIDDLE, tt.uint32, 4096, quarter),
         cb(CB.SOURCE_IDS, tt.uint32, ((local * 4 + 190) // 64) * 64),
         # One page holds four head-major rows. Both phases reuse it after

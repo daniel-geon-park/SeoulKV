@@ -63,20 +63,27 @@ inline void s16_expand_four_planes() {
 }
 #endif
 
-template <uint32_t FIRST>
-inline void s16_expand_four(uint32_t tile_index) {
+template <uint32_t INPUT, uint32_t OUTPUT, uint32_t FIRST>
+inline void expand_high_batch(uint32_t tile_index) {
     constexpr uint32_t live = SKV4_EXPAND_TILES;
-    cb_reserve_back(24,live);
+    cb_reserve_back(OUTPUT,live);
     tile_regs_acquire();
-    copy_tile(26,tile_index,0);
+    copy_tile(INPUT,tile_index,0);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,s16_expand_four_planes,
         (FIRST),0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
     #pragma GCC unroll 6
-    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,24);
+    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,OUTPUT);
     tile_regs_release();
-    cb_push_back(24,live);
+    cb_push_back(OUTPUT,live);
+}
+
+template <uint32_t INPUT, uint32_t OUTPUT>
+inline void expand_high(uint32_t tile_index) {
+    expand_high_batch<INPUT, OUTPUT, 0>(tile_index);
+    if constexpr (SKV4_TILES > SKV4_EXPAND_TILES)
+        expand_high_batch<INPUT, OUTPUT, SKV4_EXPAND_TILES>(tile_index);
 }
 
 """

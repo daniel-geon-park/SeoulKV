@@ -226,23 +226,25 @@ void kernel_main() {
     // in this same order before the unchanged local TopK.
     for (uint32_t begin = part * 32; begin < total; begin += 4 * 32) {
         const uint32_t rows = total - begin < 32 ? total - begin : 32;
-        cb_reserve_back(SKV4_CB_PACKED_CANDIDATES, 3);
+        // Use the same [middle, upper] face pair as Stage 1.6. The low
+        // nibble occupies the second page of this 32-candidate batch.
+        cb_reserve_back(SKV4_CB_PACKED_CANDIDATES, 2);
         const uint32_t tile = get_write_ptr(SKV4_CB_PACKED_CANDIDATES);
         for (uint32_t row = 0; row < rows; ++row) {
             const uint32_t tag = tags[1 + begin + row];
             const uint32_t local = tag >> ID_BITS;
             const uint32_t lane = (row / 16) * 2048 + (row % 16) * 64;
             noc_async_read(get_noc_addr((slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS, upper)
-                           + (local % PREFIX_KEYS) * 64, tile + lane, 64);
+                           + (local % PREFIX_KEYS) * 64, tile + lane + 1024, 64);
             noc_async_read(get_noc_addr((slot * 4 + shard) * MIDDLE_PAGES + local / 16, middle)
-                           + (local % 16) * 64, tile + 4096 + lane, 64);
+                           + (local % 16) * 64, tile + lane, 64);
             const uint32_t key = slot * context + (tag & ID_MASK);
             const uint64_t low = get_noc_addr(key / SKV4_ROWS4, r4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
-            low_rows.issue(low, row, tile + 8192 + lane);
+            low_rows.issue(low, row, tile + 4096 + lane);
         }
         noc_async_read_barrier();
-        low_rows.finish(tile + 8192, rows);
-        cb_push_back(SKV4_CB_PACKED_CANDIDATES, 3);
+        low_rows.finish(tile + 4096, rows);
+        cb_push_back(SKV4_CB_PACKED_CANDIDATES, 2);
         cb_reserve_back(SKV4_CB_LIVE_CONTROL, 1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL)) = rows;
         cb_push_back(SKV4_CB_LIVE_CONTROL, 1);
@@ -358,8 +360,7 @@ void kernel_main() {
         cb_wait_front(SKV4_CB_PACKED_MIDDLE,c+1);
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODE_SCRATCH,SKV4_CB_PACKED_MIDDLE);
         pack_reconfig_data_format(SKV4_CB_DECODE_SCRATCH);
-        s16_expand_four<0>(c);
-        if constexpr (SKV4_TILES > SKV4_EXPAND_TILES) s16_expand_four<SKV4_EXPAND_TILES>(c);
+        expand_high<SKV4_CB_PACKED_MIDDLE, SKV4_CB_DECODE_SCRATCH>(c);
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
         matmul_init(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,1);
         cb_wait_front(SKV4_CB_DECODE_SCRATCH,SKV4_TILES);
@@ -412,10 +413,11 @@ void kernel_main() {
         const uint32_t n=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
         cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
         if(n==0) break;
-        cb_wait_front(SKV4_CB_PACKED_CANDIDATES,3);
+        cb_wait_front(SKV4_CB_PACKED_CANDIDATES,2);
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_COPY_WITNESS,SKV4_CB_PACKED_CANDIDATES);
         pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
-        union_expand_eight(true,0); union_expand_eight(false,2);
+        expand_high<SKV4_CB_PACKED_CANDIDATES, SKV4_CB_DECODED_KEYS>(0);
+        union_expand_eight(false,1);
         cb_wait_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES);
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS);
         matmul_init(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,1);
@@ -430,7 +432,7 @@ void kernel_main() {
         pack_untilize_uninit(SKV4_CB_HEAD_SCORE_ROWS);
         pack_init(SKV4_CB_DECODED_KEYS);
         tile_regs_release();
-        cb_pop_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES); cb_pop_front(SKV4_CB_PACKED_CANDIDATES,3);
+        cb_pop_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES); cb_pop_front(SKV4_CB_PACKED_CANDIDATES,2);
     }
     cb_push_back(SKV4_CB_HEAD_SCORE_ROWS,1);
     cb_pop_front(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES);
