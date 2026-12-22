@@ -1,9 +1,9 @@
 """Complete distributed Stage1.5 input path, fused into scorer NCRISCs.
 
-Fetch workers compact retained records in-place; page owners gather bulk spans
-from those L1 buffers and write disjoint native pages. No central payload owner,
-no per-token NoC, no second GDDR fetch. Two monotonic semaphore epochs implement
-bitmap/count/output joins. No mailbox or standalone fallback remains.
+Fetch workers compact prefix runs at D/4 bytes per key. Page owners gather
+bulk spans from those L1 buffers without another GDDR fetch. Narrow records
+are widened locally as each scorer tile is published. The scratch allocation
+keeps its 64-byte upper bound and the refinement handoff keeps its 64-byte ABI.
 """
 
 import math

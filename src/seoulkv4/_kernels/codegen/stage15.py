@@ -61,7 +61,7 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
 # survivor IDs and compact prefix rows occupy disjoint L1 ranges.
 COMPACT_POSTINGS = r"""
     uint32_t live = 0, compact_requests = 0;
-    if constexpr (SKV4_PREFIX_BYTES < 64)
+    if constexpr (COMPACT_STRIDE != SKV4_PREFIX_BYTES)
         noc_async_read_one_packet_set_state(ip_peer(worker, rp), SKV4_PREFIX_BYTES);
     if (!error) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -80,8 +80,9 @@ COMPACT_POSTINGS = r"""
                     }
                 }
                 const bool keep = mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)));
-                if constexpr (SKV4_PREFIX_BYTES == 64) {
-                    // A gap or the block end closes a full-stride run.
+                if constexpr (COMPACT_STRIDE == SKV4_PREFIX_BYTES) {
+                    // Flush the maximal contiguous run at a gap or the end
+                    // of this posting block. Widths are multiples of 16 B.
                     if (keep) {
                         ids[live++] = token;
                         ++run;
@@ -89,16 +90,16 @@ COMPACT_POSTINGS = r"""
                     }
                     if (!run) continue;
                     const uint32_t first_posting = j + uint32_t(keep) - run;
-                    noc_async_read(ip_peer(worker, src + first_posting * 64),
-                                   compactp + (live - run) * 64, run * 64);
+                    noc_async_read(ip_peer(worker, src + first_posting * COMPACT_STRIDE),
+                                   compactp + (live - run) * COMPACT_STRIDE,
+                                   run * COMPACT_STRIDE);
                     run = 0;
                 } else {
-                    // Widen the pitch locally. The next worker still reads
-                    // all of its rows from this owner in one bulk transfer.
+                    // Standalone diagnostic ingestion still consumes padded rows.
                     if (!keep) continue;
                     ids[live] = token;
                     noc_async_read_one_packet_with_state(src + j * SKV4_PREFIX_BYTES,
-                                                         compactp + live * 64);
+                                                         compactp + live * COMPACT_STRIDE);
                     ++live;
                 }
                 if (++compact_requests % BATCH == 0) noc_async_read_barrier();
@@ -209,6 +210,7 @@ inline void slot_barrier(uint32_t expected,uint32_t epoch) {
     }
 }
 namespace distributed_input {
+constexpr uint32_t COMPACT_STRIDE = SKV4_PREFIX_BYTES;
 constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
 constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
 constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
@@ -251,6 +253,20 @@ inline void publish() {
 inline void await_phase(uint32_t epoch) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(RELEASE)),
                            epoch);
+}
+inline void publish_peer_query(uint32_t worker) {
+    if (worker == 0) return;
+#if SKV4_PROFILE
+    DeviceTimestampedData("SKV_S15D_QUERY_JOIN_B", 0);
+#endif
+    auto valid = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
+        get_semaphore(SKV4_SEM_QUERY_DATA_READY));
+    noc_semaphore_wait(valid, 1);
+    noc_semaphore_set(valid, 0);
+    cb_push_back(SKV4_CB_QUERY, SKV4_TILES);
+#if SKV4_PROFILE
+    DeviceTimestampedData("SKV_S15D_QUERY_JOIN_E", 0);
+#endif
 }
 __attribute__((noinline)) void run() {
     uint64_t start = 0;
@@ -454,6 +470,11 @@ __attribute__((noinline)) void run() {
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
     cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
+    // UNION_RECORDS remains unused until scoring and selection are complete.
+    // Borrow the same worker's allocation for a dense gather, never for CB storage.
+    static_assert(WORKER_CAP == N);
+    const uint32_t gathered = COMPACT_STRIDE < 64 ?
+        get_write_ptr(SKV4_CB_UNION_RECORDS) : direct_base;
     f[2] = direct_base;
     // Publish scalar controls before the data pages. The compute kernel can
     // wait on CB25 while this NCRISC performs the bulk peer reads.
@@ -483,12 +504,9 @@ __attribute__((noinline)) void run() {
                 continue;
             const uint32_t from = a - src_start, take = b - a,
                            dest = a - lo, skip = (from * 4) & 15u;
-            // One bulk key-record read and one aligned ID read per owning
-            // worker span. Compact key-major source and narrow destination
-            // have the same 64-byte row order, so no intermediate gp copy or
-            // scalar bit/layout rearrangement is needed.
-            noc_async_read(ip_peer(w, compactp + from * 64),
-                           direct_base + dest * 64, take * 64);
+            // One contiguous prefix transfer and one aligned ID read per span.
+            noc_async_read(ip_peer(w, compactp + from * COMPACT_STRIDE),
+                           gathered + dest * COMPACT_STRIDE, take * COMPACT_STRIDE);
             noc_async_read(ip_peer(w, ip + (from * 4 & ~15u)), tp,
                            ((skip + take * 4 + 15) / 16) * 16);
             noc_async_read_barrier();
@@ -506,8 +524,26 @@ __attribute__((noinline)) void run() {
         }
         noc_async_read_barrier();
     }
-    __sync_synchronize();
-    cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
+    if constexpr (COMPACT_STRIDE < 64) {
+        // The final partial tile has already had its inactive rows zeroed.
+        // Only widen the tile being published. The scorer can consume the
+        // first tile while NCRISC prepares subsequent ones.
+        noc_async_read_one_packet_set_state(ip_peer(worker, gathered), COMPACT_STRIDE);
+        for (uint32_t first_row = 0; first_row < publish_chunks * 32; first_row += 32) {
+            const uint32_t end = first_row + 32 < active ? first_row + 32 : active;
+            #pragma GCC unroll 8
+            for (uint32_t j = first_row; j < end; ++j)
+                noc_async_read_one_packet_with_state(gathered + j * COMPACT_STRIDE,
+                                                     direct_base + j * 64);
+            noc_async_read_barrier();
+            __sync_synchronize();
+            cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
+            if (!first_row) publish_peer_query(worker);
+        }
+    } else {
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
+    }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_GATHER_E", 0);
     DeviceTimestampedData("SKV_DI_NATIVE_B", 0);
@@ -696,17 +732,8 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_GDDR_B", 0);
     DeviceTimestampedData("SKV_S15D_GDDR_E", 0);
 #endif
-    if(worker) {
-#if SKV4_PROFILE
-    DeviceTimestampedData("SKV_S15D_QUERY_JOIN_B", 0);
-#endif
-        auto valid=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_QUERY_DATA_READY));
-        noc_semaphore_wait(valid,1); noc_semaphore_set(valid,0);
-        cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
-#if SKV4_PROFILE
-    DeviceTimestampedData("SKV_S15D_QUERY_JOIN_E", 0);
-#endif
-    }
+    if constexpr (SKV4_PREFIX_BYTES == 64)
+        distributed_input::publish_peer_query(worker);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_READY_B", 0);
 #endif
@@ -1729,6 +1756,7 @@ def ingest(*, semaphore=StandaloneIngestSemaphore.INGEST_JOIN, prefix_bytes=64):
         + (
             r"""
 #include "api/dataflow/dataflow_api.h"
+constexpr uint32_t COMPACT_STRIDE = 64;
 constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
 constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
 constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
