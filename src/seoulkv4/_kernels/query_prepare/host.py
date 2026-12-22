@@ -20,13 +20,26 @@ from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
 def prepack_scale_tiles(scales):
-    """Immutable FP32 tile bytes, one contiguous 32-KiB page per GQA group."""
+    """Canonical archive format, eight zero-padded FP32 tiles per GQA group."""
     tiles = torch.zeros(4, 8, 4, 16, 16, dtype=torch.float32)
     # TT tile faces: top-left, top-right, bottom-left, bottom-right.
     scales = torch.nn.functional.pad(scales, (0, 256 - scales.shape[-1]), value=1e-9)
     rows = scales.float().reshape(4, 8, 2, 16)
     tiles[:, :, :2, :4, :] = rows[:, :, :, None, :]
     return tiles.contiguous().view(torch.uint8).reshape(4, 32768)
+
+
+def device_scale_pages(tiles):
+    """Store one 256-byte page per live face, in group/tile/face order."""
+    faces = tiles.reshape(4, 8, 4, 16, 64)
+    return faces[:, :, :2, :4, :].contiguous().view(abi.SCALE_SHAPE)
+
+
+def archive_scale_tiles(pages):
+    """Restore the original tile layout on explicit device index export."""
+    tiles = torch.zeros((4, 8, 4, 16, 64), dtype=torch.uint8)
+    tiles[:, :, :2, :4, :] = pages.reshape(4, 8, 2, 4, 64)
+    return tiles.view(4, 32768)
 
 
 def reference(q, scales, lambdas):
@@ -79,6 +92,8 @@ def build(
         raise ValueError("QueryPrepare supports GQA4x4, matching scale width required")
     if scales is None and static_scale is None:
         raise ValueError("key scale tiles required")
+    if static_scale is not None and tuple(static_scale.shape) != abi.SCALE_SHAPE:
+        raise ValueError("expected compact QueryPrepare scale pages")
     if scales is not None and (not torch.isfinite(scales).all() or (scales <= 0).any()):
         raise ValueError("positive finite key scales required")
 
@@ -98,7 +113,7 @@ def build(
         static_scale
         if static_scale is not None
         else tt.from_torch(
-            prepack_scale_tiles(scales),
+            device_scale_pages(prepack_scale_tiles(scales)),
             dtype=tt.uint8,
             layout=tt.ROW_MAJOR_LAYOUT,
             device=device,

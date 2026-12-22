@@ -234,7 +234,9 @@ def metadata(state):
             "raw_query_tier": "T2/GDDR",
             "derived_query_tier": "T1/L1",
             "derived_query_bytes": 327936 + query_bytes,
-            "static_scale_bytes": 4 * 32768,
+            "static_scale_bytes": (
+                query_prepare_abi.SCALE_SHAPE[0] * query_prepare_abi.SCALE_PAGE_BYTES
+            ),
             "static_zero_bytes": query_prepare_abi.SCRATCH_BYTES,
             "attention_input": f"compact {2 * state['head_dim']}-B L1 row/head; diagonal CB built locally",
         },

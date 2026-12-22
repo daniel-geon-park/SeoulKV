@@ -25,6 +25,11 @@ class QueryPrepareSemaphore(IntEnum):
 
 
 WRITERS_PER_GROUP = 2
+# Store the four live FP32 rows of each top face. Keep a fixed group stride
+# for all supported widths, including the padded tail of the archive.
+SCALE_FACES_PER_GROUP = 8 * 2
+SCALE_PAGE_BYTES = 4 * 16 * 4
+SCALE_SHAPE = (4 * SCALE_FACES_PER_GROUP, SCALE_PAGE_BYTES)
 PACKET_BYTES = 16384 // WRITERS_PER_GROUP
 PACKET_ELEMENTS = PACKET_BYTES // 2
 SCRATCH_BYTES = 5 * PACKET_BYTES + 64

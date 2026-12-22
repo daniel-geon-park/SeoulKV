@@ -82,6 +82,7 @@ def build(cells, k, v):
 
 def upload(tt, device, payload):
     from seoulkv4._native import fp8_from_bytes
+    from seoulkv4._kernels.query_prepare.host import device_scale_pages
 
     def tensor(value, dtype, *, dram=False):
         return tt.from_torch(
@@ -94,7 +95,7 @@ def upload(tt, device, payload):
 
     width = payload["kv8"].shape[-1] // 8
     buffers = {
-        "query_scales": tensor(payload["query_scales"], tt.uint8),
+        "query_scales": tensor(device_scale_pages(payload["query_scales"]), tt.uint8),
         "residual2": tensor(
             payload["residual2"].reshape(1, 1, -1, page_bytes(width)),
             tt.uint8,

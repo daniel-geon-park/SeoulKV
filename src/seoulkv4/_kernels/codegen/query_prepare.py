@@ -8,8 +8,11 @@ from seoulkv4._kernels.common.query_metadata import (
 )
 
 
+# Keep the reader's storage contract visible to historical codegen comparisons.
+SCALE_PAGE_BYTES = abi.SCALE_PAGE_BYTES
+
 PHASES = {
-    "reader": ("R_SETUP", "R_FETCH", "R_ZERO", "R_LAYOUT", "R_PUBLISH"),
+    "reader": ("R_SETUP", "R_FETCH", "R_ZERO", "R_LAYOUT", "R_PUBLISH", "R_SCALE"),
     "compute": ("C_SETUP", "C_WAIT", "C_NORM", "C_PRODUCT", "C_RELEASE"),
     "writer": (
         "W_SETUP",
@@ -66,11 +69,10 @@ void kernel_main() {
     constexpr auto sa = TensorAccessorArgs<qa.next_compile_time_args_offset()>();
     constexpr auto za = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 8 * SKV4_QP_DIM);
-    const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_SCALES), 32768);
+    const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_SCALES), SKV4_QP_SCALE_PAGE_BYTES);
     const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
     cb_reserve_back(SKV4_CB_RAW_QUERY, 1);
-    cb_reserve_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     QP_END(R_SETUP)
     QP_BEGIN(R_FETCH)
     if constexpr (SKV4_QP_DIM == 256) {
@@ -82,7 +84,6 @@ void kernel_main() {
             noc_async_read(get_noc_addr(0, zeros), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
         }
     }
-    noc_async_read(get_noc_addr(group, scales), get_write_ptr(SKV4_CB_SCALE_TILES), SKV4_TILES * 4096);
     noc_async_read_barrier();
     QP_END(R_FETCH)
     QP_BEGIN(R_ZERO)
@@ -110,14 +111,30 @@ void kernel_main() {
     QP_BEGIN(R_PUBLISH)
     __sync_synchronize();
     cb_push_back(SKV4_CB_QUERY_TILES, SKV4_TILES);
-    cb_push_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     cb_push_back(SKV4_CB_RAW_QUERY, 1);
     QP_END(R_PUBLISH)
+    QP_BEGIN(R_SCALE)
+    // Only the product needs scales. Fill its tiles while MATH computes Q norms.
+    cb_reserve_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
+    const uint32_t scale_base = get_write_ptr(SKV4_CB_SCALE_TILES);
+    noc_async_read(get_noc_addr(0, zeros), scale_base, SKV4_TILES * 4096);
+    noc_async_read_barrier();
+    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
+        for (uint32_t face = 0; face < 2; ++face) {
+            const uint32_t page = group * SKV4_QP_SCALE_FACES + tile * 2 + face;
+            const uint32_t dst = scale_base + tile * 4096 + face * 1024;
+            noc_async_read(get_noc_addr(page, scales), dst, SKV4_QP_SCALE_PAGE_BYTES);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
+    QP_END(R_SCALE)
     QP_DUMP(R_SETUP)
     QP_DUMP(R_FETCH)
     QP_DUMP(R_ZERO)
     QP_DUMP(R_LAYOUT)
     QP_DUMP(R_PUBLISH)
+    QP_DUMP(R_SCALE)
 }
 """
 
@@ -192,7 +209,6 @@ void kernel_main() {
     QP_END(C_SETUP)
     QP_BEGIN(C_WAIT)
     cb_wait_front(SKV4_CB_QUERY_TILES, SKV4_TILES);
-    cb_wait_front(SKV4_CB_SCALE_TILES, SKV4_TILES);
     QP_END(C_WAIT)
     QP_BEGIN(C_NORM)
     cb_reserve_back(SKV4_CB_NORM_TILE, 2);
@@ -225,6 +241,7 @@ void kernel_main() {
     cb_push_back(SKV4_CB_NORM_TILE, 2);
     QP_END(C_NORM)
     QP_BEGIN(C_PRODUCT)
+    cb_wait_front(SKV4_CB_SCALE_TILES, SKV4_TILES);
 
     pack_reconfig_data_format(SKV4_CB_PRODUCT_TILES);
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
@@ -606,6 +623,8 @@ def emit(
         + "#define SKV4_QP_DIM SKV4_DIM\n"
         + f"#define SKV4_QP_PROFILE {int(bool(profile))}\n"
         + f"#define SKV4_QP_SCRATCH_BYTES {abi.SCRATCH_BYTES}\n"
+        + f"#define SKV4_QP_SCALE_FACES {abi.SCALE_FACES_PER_GROUP}\n"
+        + f"#define SKV4_QP_SCALE_PAGE_BYTES {SCALE_PAGE_BYTES}\n"
         + f"#define SKV4_QP_PACKET_BYTES {abi.PACKET_BYTES}\n"
         + f"#define SKV4_QP_PACKET_ELEMENTS {abi.PACKET_ELEMENTS}\n"
         + f"#define SKV4_QP_COLUMNS {256 // abi.WRITERS_PER_GROUP}\n"

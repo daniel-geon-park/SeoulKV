@@ -63,6 +63,8 @@ def fp8_from_bytes(tt, device, value):
 
 
 def snapshot(tt, device, buffers, spec):
+    from seoulkv4._kernels.query_prepare.host import archive_scale_tiles
+
     tt.synchronize_device(device)
 
     def read(value):
@@ -76,6 +78,7 @@ def snapshot(tt, device, buffers, spec):
         return result.view(torch.int32) if result.dtype == torch.uint32 else result
 
     out = read(buffers)
+    out["query_scales"] = archive_scale_tiles(out["query_scales"])
     for row in out["fine"]:
         row["lower"] = row["lower"].reshape(-1, spec.head_dim // 4)
     out["residual2"] = out["residual2"].reshape(-1, spec.head_dim // 4)

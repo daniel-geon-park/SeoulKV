@@ -4,6 +4,7 @@ from seoulkv4._spec import page_bytes
 from seoulkv4._build import vector_codec
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
+from seoulkv4._kernels.query_prepare import abi as query_abi
 
 UNTILE = r"""
 constexpr uint32_t dim=get_compile_time_arg_val(BUILD_CT_DIM);
@@ -77,13 +78,18 @@ for(uint32_t shard=0;shard<shards;++shard) {
 }
 for(uint32_t d=0;d<256;++d) if(output[d]<1e-9f) output[d]=1e-9f;
 noc_async_write(base+1024,get_noc_addr(head,scales),1024);
-for(uint32_t d=0;d<8192;++d) packet[d]=0;
-for(uint32_t tile=0;tile<8;++tile)
-    for(uint32_t face=0;face<2;++face)
-        for(uint32_t row=0;row<4;++row)
-            for(uint32_t col=0;col<16;++col)
-                packet[tile*1024+face*256+row*16+col]=output[tile*32+face*16+col];
-noc_async_write(base+2048,get_noc_addr(head,query_scales),32768);noc_async_write_barrier();
+constexpr uint32_t faces = get_compile_time_arg_val(BUILD_CT_SCALE_FACES);
+constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_SCALE_PAGE_BYTES);
+static_assert(page_bytes == 4 * 16 * sizeof(float));
+for (uint32_t face = 0; face < faces; ++face) {
+    // Separate staging slices keep all page writes live until the barrier.
+    for (uint32_t row = 0; row < 4; ++row)
+        for (uint32_t col = 0; col < 16; ++col)
+            packet[face * 64 + row * 16 + col] = output[face * 16 + col];
+    noc_async_write(base + 2048 + face * page_bytes,
+                    get_noc_addr(head * faces + face, query_scales), page_bytes);
+}
+noc_async_write_barrier();
 """
 
 ENCODE = vector_codec.ENCODE
@@ -139,15 +145,23 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
     ]
 
     scales = allocate(tt, device, 4, 256, tt.float32)
-    query_scales = allocate(tt, device, 4, 32768, tt.uint8, l1=True)
+    query_scales = allocate(tt, device, *query_abi.SCALE_SHAPE, tt.uint8, l1=True)
     launch(
         tt,
         device,
         SCALE,
         dict(partials=partials, scales=scales, query_scales=query_scales),
         queue=queue,
-        pages=dict(partials=2 * dim, scales=1024, query_scales=32768),
-        scalars=dict(shards=splits, dim=dim),
+        pages=dict(
+            partials=2 * dim, scales=1024, query_scales=query_abi.SCALE_PAGE_BYTES
+        ),
+        scalars=dict(
+            shards=splits,
+            dim=dim,
+            scale_faces=query_abi.SCALE_FACES_PER_GROUP,
+            scale_page_bytes=query_abi.SCALE_PAGE_BYTES,
+        ),
+        scratch=2048 + query_abi.SCALE_FACES_PER_GROUP * query_abi.SCALE_PAGE_BYTES,
         jobs=[dict(head=h) for h in range(4)],
     )
     prefix = allocate(tt, device, 4 * context, 64, tt.uint8)

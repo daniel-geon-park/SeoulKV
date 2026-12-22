@@ -117,7 +117,11 @@ class SeoulKV4Index:
   tensors on the same single-board MeshDevice. They select the TT-Metal backend;
   omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
   rejected. Both paths construct all key planes, posting blocks, centroid
-  layouts, scale tiles and FP8 `[V|K]` records. No original K/V is retained.
+  layouts, FP32 scales and FP8 `[V|K]` records. No original K/V is retained.
+  On device, Q scaling uses 64 pages of 256 bytes. Each page contains
+  four query rows of a 16-column face. Query preparation scatters those
+  pages into its existing tile buffers while computing query norms.
+  The NPZ format retains the padded scale tiles for compatibility.
   On TTNN inputs the device also generates seeded row IDs, apportions the leaf
   budget, constructs packing maps and reduces validation flags. For the
   bounded 128K path, TT generates worker ranges and argument records from
