@@ -2264,11 +2264,8 @@ void kernel_main() {
 #endif
     /*@FN_DU_EXCHANGE_E*/
     auto lookup = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch + LOOKUP_OFF);
-    // The self slot in REMOTE_OFF is never populated by peer DMA. Cache the
-    // validated accepted union words there so enumeration does not rescan all
-    // four head bitmaps and masks.
-    auto accepted_cache = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        union_scratch + REMOTE_OFF + head * MAX_SLICE_BYTES);
+    // Visit positions in ascending order. Even an all-live bitmap cannot
+    // advance the compact write cursor beyond the current tag.
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_COUNT_B", 0);
 #endif
@@ -2292,7 +2289,6 @@ void kernel_main() {
         const uint32_t word2 = bitmap2[w];
         const uint32_t word3 = bitmap3[w];
         uint32_t remaining = word0 | word1 | word2 | word3;
-        uint32_t accepted = 0;
         const uint32_t global = first_pos + w * 32;
         // A shared position loads its tag once, but retain both outcomes:
         // any eligible selecting head accepts it, while any forbidden
@@ -2303,7 +2299,8 @@ void kernel_main() {
                 local_status = 1;
             } else {
                 const uint32_t local = w * 32 + b;
-                const uint32_t eligible_heads = lookup[local] >> 28;
+                const uint32_t tag = lookup[local];
+                const uint32_t eligible_heads = tag >> 28;
                 const uint32_t selected_heads =
                     ((word0 >> b) & 1u) |
                     (((word1 >> b) & 1u) << 1) |
@@ -2312,12 +2309,10 @@ void kernel_main() {
                 if (selected_heads & ~eligible_heads & 15u)
                     local_status = 1;
                 if (selected_heads & eligible_heads)
-                    accepted |= 1u << b;
+                    lookup[count++] = tag & 0x0fffffffu;
             }
             remaining &= remaining - 1;
         }
-        accepted_cache[w] = accepted;
-        count += __builtin_popcount(accepted);
     }
     auto control = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         union_scratch + CONTROL_OFF + head * 64);
@@ -2369,8 +2364,8 @@ void kernel_main() {
     DeviceTimestampedData("SKV_FN_DU_COUNT_E", 0);
 #endif
     /*@FN_DU_COUNT_E*/
-    // Re-enumerate only this owner's range.  Prefix-padding the local list
-    // keeps the source/destination low address bits equal for narrow writes.
+    // The offset is known only after the count exchange. Align the compact
+    // list for narrow NoC writes without walking the bitmap a second time.
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_ENUM_B", 0);
 #endif
@@ -2378,15 +2373,9 @@ void kernel_main() {
     const uint32_t prefix = offsets[head];
     auto list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         union_scratch + LIST_OFF) + (prefix & 15u);
-    uint32_t emitted = 0;
-    for (uint32_t w = 0; w < owner_pages * 16; ++w) {
-        uint32_t accepted = accepted_cache[w];
-        while (accepted) {
-            const uint32_t b = __builtin_ctz(accepted);
-            list[emitted++] = lookup[w * 32 + b] & 0x0fffffff;
-            accepted &= accepted - 1;
-        }
-    }
+    const uint32_t emitted = count;
+    #pragma GCC unroll 8
+    for (uint32_t i = 0; i < emitted; ++i) list[i] = lookup[i];
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_ENUM_E", 0);
 #endif
