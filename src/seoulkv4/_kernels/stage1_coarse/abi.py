@@ -9,8 +9,9 @@ from seoulkv4._kernels.common.selection_abi import (
     SCORE_COMPUTE_CT,
 )
 
-# Scheduling only: decoded BFP4 tiles per centroid chunk are always eight.
-OPERAND_BATCH = 2
+# Decode up to 12 chunks before switching back to matmul and interval PACK.
+# Each chunk occupies D/32 transient BFP4 tiles. The packed index is unchanged.
+OPERAND_BATCH = 12
 # One full UInt32 tile aliases 2048 adjacent packed BF16 values.
 MASK_SCORES = 2048
 
