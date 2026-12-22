@@ -1501,9 +1501,8 @@ void kernel_main() {
     const uint32_t worker=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER),slot=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
     const uint32_t shard=worker/G,quarter=worker%G;
     const uint32_t base=get_write_ptr(SKV4_CB_HEAD_SCORES);
-    cb_wait_front(SKV4_CB_WRITER_CONTROL,1);
-    const auto live=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_WRITER_CONTROL));
-    const uint32_t LIVE_KEYS=live[0],LIVE_CHUNKS=live[1],UNIQUE=live[2];
+    // The reader reserves Q and signals its destination before fetching
+    // postings. Fan out Q while the readers work on the candidate pool.
     if(worker==0) {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_QUERY_FANOUT_B", 0);
@@ -1535,6 +1534,10 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_QUERY_FANOUT_E", 0);
 #endif
     }
+    // Only score assembly depends on the final per-worker candidate count.
+    cb_wait_front(SKV4_CB_WRITER_CONTROL,1);
+    const auto live=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_WRITER_CONTROL));
+    const uint32_t LIVE_KEYS=live[0],LIVE_CHUNKS=live[1],UNIQUE=live[2];
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_ASSEMBLE_B", 0);
 #endif
