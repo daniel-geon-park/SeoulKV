@@ -516,7 +516,7 @@ def build(
     if dynamic_external:
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
     if shared_upper is not None:
-        cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1))
+        cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1 if plan.dim == 128 else 2))
     dual_reader = shared_upper is not None and select
     if dual_reader:
         cb_specs.extend(

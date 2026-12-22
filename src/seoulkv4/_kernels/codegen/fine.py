@@ -1912,21 +1912,35 @@ void kernel_main() {
 #if SKV4_CODEGEN_DUAL_RISC
     const uint32_t upper_cache = get_write_ptr(SKV4_CB_UPPER_CACHE);
     uint32_t cached_upper_block = 0xffffffffu;
+    constexpr uint32_t block_bytes = 8 * SKV4_DIM;
+    uint32_t slot = 0;
+    auto request_block = [&](uint32_t block, uint32_t offset) {
+        noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * block_bytes,
+                       upper_cache + offset, block_bytes);
+    };
     auto service_upper = [&]() {
         const auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_UPPER_JOB));
         const uint32_t target = job[0];
         const uint32_t input_chunk = job[1];
         const uint32_t count = job[2];
+        const auto tags_in_job = masks + input_chunk * 32;
+        uint32_t next_key = count ? (tags_in_job[0] & 0x0fffffffu) : 0;
+        bool pending = count && (next_key >> 5) != cached_upper_block;
+        if (pending) request_block(next_key >> 5, slot);
         for (uint32_t row = 0; row < count; ++row) {
-            const uint32_t key = masks[input_chunk * 32 + row] & 0x0fffffffu;
+            const uint32_t key = next_key;
             const uint32_t block = key >> 5;
-            if (block != cached_upper_block) {
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
-                               upper_cache, 8 * SKV4_DIM);
-                noc_async_read_barrier();
-                cached_upper_block = block;
+            if (row + 1 < count) next_key = tags_in_job[row + 1] & 0x0fffffffu;
+            if (pending) noc_async_read_barrier();
+            const auto src = reinterpret_cast<const tt_l1_ptr uint32_t*>(upper_cache + slot);
+            cached_upper_block = block;
+            // The next transfer may overlap local reads from the current half.
+            // Never inspect unpublished tags across a job boundary.
+            pending = (next_key >> 5) != block;
+            if (pending) {
+                slot ^= block_bytes;
+                request_block(next_key >> 5, slot);
             }
-            const auto src = reinterpret_cast<const tt_l1_ptr uint32_t*>(upper_cache);
             auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(
                 target + (row / 16) * 2048 + (row % 16) * 64 + 1024);
             const uint32_t k = key & 31u;
