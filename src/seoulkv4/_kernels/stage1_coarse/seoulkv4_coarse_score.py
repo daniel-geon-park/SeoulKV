@@ -1,117 +1,19 @@
-"""Dense 2-bit centroid decode and four-head coarse scoring on Blackhole.
+"""Build Stage-I Coarse kernels for Blackhole.
 
-This is the first Stage-I coarse checkpoint.  It deliberately exports scores
-to DRAM for validation; the production survivor path will keep them in L1.
-Each 2,048-byte input page contains a losslessly prepacked 32-centroid block.
-The SFPU synthesizes native BFP4 levels ``{0,1,2,3}``, the FPU computes four
-BF16-input/FP32-accumulated dot products, and SFPU recenters before row scaling.
+The selector keeps intervals and the dense mask directory in L1. Only
+score-only runs export intervals to DRAM for independent verification.
 """
 
 from __future__ import annotations
 
-from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
-from seoulkv4._kernels.stage1_coarse.abi import OPERAND_BATCH
-from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
-
 import torch
 
-from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
+from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
+from seoulkv4._kernels.stage1_coarse.abi import OPERAND_BATCH
+from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 from seoulkv4._kernels.stage1_coarse.configuration import consolidate
-
-
-READER = (
-    f"#define SKV4_COARSE_OPERAND_BATCH {OPERAND_BATCH}\n"
-    + r"""
-#include "api/dataflow/dataflow_api.h"
-
-void kernel_main() {
-    constexpr uint32_t CHUNKS = get_compile_time_arg_val(0);
-    constexpr auto ua = TensorAccessorArgs<1>();
-    constexpr auto sa = TensorAccessorArgs<ua.next_compile_time_args_offset()>();
-    constexpr auto ra = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
-    constexpr auto na = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
-    constexpr auto qa = TensorAccessorArgs<na.next_compile_time_args_offset()>();
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(0), 4096);
-    const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(1), 64);
-    const auto residual = TensorAccessor(ra, get_arg_val<uint32_t>(2), 64);
-    const auto qnorm = TensorAccessor(na, get_arg_val<uint32_t>(3), 64);
-    const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(4), 2048);
-    const uint32_t first_chunk = get_arg_val<uint32_t>(5);
-
-    // Raw UInt32 row PACK overwrites only native mantissas. All batched BFP4
-    // ring headers are constant, including across trace replay.
-    auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(1));
-    for (uint32_t tile = 0; tile < 8 * SKV4_COARSE_OPERAND_BATCH; ++tile)
-        for (uint32_t word = 0; word < 16; ++word)
-            operand[tile * 144 + word] = 0x80808080u;
-    __sync_synchronize();
-
-    // Scale-sorted physical chunks share one FP32 scale.  One aligned page per
-    // chunk avoids per-column scale selection in MATH.  Residual norms remain
-    // per centroid so the certified conservative interval is unchanged.
-    cb_reserve_back(6, 1);
-    const uint32_t table = get_write_ptr(6);
-    for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-        noc_async_read(get_noc_addr(first_chunk + chunk, scales),
-                       table + chunk * 64, 64);
-        noc_async_read(get_noc_addr(first_chunk + chunk, residual),
-                       table + CHUNKS * 64 + chunk * 64, 64);
-    }
-    noc_async_read(get_noc_addr(0, qnorm), table + CHUNKS * 128, 64);
-
-    cb_reserve_back(0, 8);
-    for (uint32_t tile = 0; tile < 8; ++tile)
-        noc_async_read(get_noc_addr(tile, query),
-                       get_write_ptr(0) + tile * 2048, 2048);
-    noc_async_read_barrier();
-    cb_push_back(6, 1);
-    cb_push_back(0, 8);
-
-    // A physical 4-KiB T1 page contains 64 records.  Each scorer iteration
-    // reads one 2-KiB half in one bulk NoC transaction.
-    for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-        cb_reserve_back(5, 1);
-        const uint32_t global = first_chunk + chunk;
-        noc_async_read(get_noc_addr(global >> 1, upper)
-                           + (global & 1u) * 2048,
-                       get_write_ptr(5), 2048);
-        noc_async_read_barrier();
-        cb_push_back(5, 1);
-    }
-}
-"""
-)
-
-
-WRITER = r"""
-#include "api/dataflow/dataflow_api.h"
-
-void kernel_main() {
-    constexpr uint32_t CHUNKS = get_compile_time_arg_val(0);
-    constexpr auto oa = TensorAccessorArgs<1>();
-    const auto output = TensorAccessor(oa, get_arg_val<uint32_t>(0), 2048);
-    const uint32_t first_chunk = get_arg_val<uint32_t>(1);
-    for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-        cb_wait_front(16, 1);
-        cb_wait_front(17, 1);
-        noc_async_write(get_read_ptr(16),
-                        get_noc_addr((first_chunk + chunk) * 2, output), 2048);
-        noc_async_write(get_read_ptr(17),
-                        get_noc_addr((first_chunk + chunk) * 2 + 1, output), 2048);
-        noc_async_write_barrier();
-        cb_pop_front(16, 1);
-        cb_pop_front(17, 1);
-    }
-}
-"""
-
-
-def compute_source():
-    """Emit the native Coarse interval scorer without adapting another kernel."""
-    from seoulkv4._kernels.codegen.coarse_compute import COMPUTE
-
-    return COMPUTE
+from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
 def _upload(tt, device, value, dtype, *, dram=False, tiled=False):
@@ -286,11 +188,8 @@ def build_cell(
         group["points"].append(point)
         group["rt"][point[0]][point[1]] = runtime
 
-    compute = compute_source()
     selection = None
     semaphores = []
-    reader_text = READER
-    writer_text = WRITER
     if select:
         from seoulkv4._kernels.stage1_coarse import seoulkv4_coarse_select
 
