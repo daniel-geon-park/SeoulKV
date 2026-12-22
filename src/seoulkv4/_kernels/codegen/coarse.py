@@ -376,8 +376,12 @@ inline void fine_sort_chunk(uint32_t dst, uint32_t active, bool ascending) {
     topk_xl_copy_tile_init(SKV4_CB_LOCAL_SCORE_TILES);
     topk_xl_copy_tile<512>(SKV4_CB_LOCAL_SCORE_TILES, dst, 0, active);
     cb_pop_front(SKV4_CB_LOCAL_SCORE_TILES, 1);
+#if SKV4_CODEGEN_DEBUG_HEADS
+    // The rank-P score alone sets the production cutoff. Equal scores
+    // share the same inclusive mask, so only debug needs their positions.
     topk_xl_add_lsb_indices_init();
     topk_xl_add_lsb_indices<512, 0>(dst);
+#endif
     topk_xl_init<512, true>();
     topk_xl_local_sort<512>(dst, ascending);
 #if SKV4_CODEGEN_DEBUG_HEADS
@@ -699,7 +703,7 @@ void kernel_main() {
 #else
     for (uint32_t chunk = 1; chunk < chunks; ++chunk) {
         fine_sort_chunk(1, chunk + 1 == chunks ? tail : 512, true);
-        topk_xl_init<512, true>();
+        // K512 local sort leaves the fused merge MOP and address mods live.
         topk_xl_merge<512, true>(0);
         topk_xl_rebuild<512, true>(0, false);
 #endif
@@ -973,8 +977,7 @@ void kernel_main() {
         noc_async_write(scratch, get_noc_addr(parent_x, parent_y,
             get_write_ptr(SKV4_CB_PEER_FRONTIERS) + parent_level * 3072), 3072);
 #else
-        // One bulk packet carries the native fused K512 frontier.  No local
-        // self-copy and no row-major UInt32 companion payload are needed.
+        // One packet carries the K512 scores in native 32-bit lanes.
         noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_VALUES), get_noc_addr(parent_x, parent_y,
             get_write_ptr(SKV4_CB_PEER_FRONTIERS) + parent_level * 2048), 2048);
 #endif
@@ -993,8 +996,7 @@ void kernel_main() {
         }
         noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
 #else
-        // K512's fused result retains the native 32x16 rank matrix.  The high
-        // half is the BF16 score; the low half is only an internal tie-break.
+        // The high half of each native 32-bit lane is the BF16 score.
 #endif
         const uint32_t rank = P - 1;
         const uint32_t lane = (rank >> 5) + ((rank & 31u) << 4);
