@@ -44,7 +44,6 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
     mask_tiles = math.ceil(max_local / MASK_SCORES)
     pitch = mask_tiles * MASK_SCORES
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
-    page_bytes = math.ceil((HEADER_WORDS * 4 + max_local // 2) / 64) * 64
     cores = _ranges(tt, points)
     frontier_specs = (
         [
@@ -63,17 +62,13 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
     )
     specs = [
         (CB.LOCAL_SCORE_TILES, tt.bfloat16, 2048, chunks),
-        (
-            CB.SELECTOR_SCRATCH,
-            tt.uint8,
-            max(3072 if debug_heads else 2048, p * 4, page_bytes),
-            1,
-        ),
+        # Production sends PACK bytes directly. Only debug stages a 3 KiB frontier.
+        (CB.SELECTOR_SCRATCH, tt.uint8, 3072 if debug_heads else HEADER_WORDS * 4, 1),
         (CB.WORKER_COUNTS, tt.uint8, len(points) * 64, 1),
         (CB.LOWER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.UPPER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.CONTROL, tt.uint8, 64, 1),
-        (CB.MASK_WORDS, tt.uint32, 4096, mask_tiles),
+        (CB.MASK_WORDS, tt.uint8, MASK_SCORES // 2, mask_tiles),
         *frontier_specs,
     ]
     cbs = [
@@ -150,7 +145,6 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         io=[output] + ([heads] if heads is not None else []),
         output=output,
         heads=heads,
-        page_bytes=page_bytes,
         live=int(cell["ncentroids"] if "ncentroids" in cell else len(cell["upper"])),
         cbs=cbs,
         cb_specs=specs,
