@@ -424,29 +424,19 @@ inline void coarse_scale_interval(
     uint32_t scale_address, uint32_t norm_address, uint32_t qnorm_address) {
     const auto scale_words = reinterpret_cast<const uint32_t*>(scale_address);
     const auto norms = reinterpret_cast<const uint16_t*>(norm_address);
-    const auto qnorms = reinterpret_cast<const uint16_t*>(qnorm_address);
-    // SFPI7.69 cannot predicate runtime32-bit immediates. Match the proven
-    // two-halfword norm load below instead of selecting full FP32 bit words.
-    const auto sums = qnorms + 2 * SKV4_QUERY_SUM_WORD_OFFSET;
-    sfpi::vUInt sum_lo = uint32_t(sums[0]);
-    sfpi::vUInt sum_hi = uint32_t(sums[1]);
-    sfpi::vUInt qlo = uint32_t(qnorms[0]);
-    sfpi::vUInt qhi = uint32_t(qnorms[1]);
-    v_if (sfpi::vConstTileId >= 16) {
-        sum_lo = uint32_t(sums[2]); sum_hi = uint32_t(sums[3]);
-        qlo = uint32_t(qnorms[2]); qhi = uint32_t(qnorms[3]);
-    } v_endif;
-    v_if (sfpi::vConstTileId >= 32) {
-        sum_lo = uint32_t(sums[4]); sum_hi = uint32_t(sums[5]);
-        qlo = uint32_t(qnorms[4]); qhi = uint32_t(qnorms[5]);
-    } v_endif;
-    v_if (sfpi::vConstTileId >= 48) {
-        sum_lo = uint32_t(sums[6]); sum_hi = uint32_t(sums[7]);
-        qlo = uint32_t(qnorms[6]); qhi = uint32_t(qnorms[7]);
-    } v_endif;
-    const sfpi::vFloat qn = sfpi::as<sfpi::vFloat>(sfpi::shft(qhi, 16) | qlo);
-    const sfpi::vFloat correction =
-        sfpi::as<sfpi::vFloat>(sfpi::shft(sum_hi, 16) | sum_lo) * 3.0f;
+    // One 8-lane subvector per query head. Transpose four uniform
+    // registers so each subvector contains its own head's FP32 word.
+    const auto qnorms = reinterpret_cast<const uint32_t*>(qnorm_address);
+    const auto load_heads = [](const uint32_t* words) {
+        sfpi::vUInt a = words[0], b = words[1], c = words[2], d = words[3];
+        sfpi::subvec_transp(a, b, c, d);
+        return sfpi::as<sfpi::vFloat>(a);
+    };
+    // SFPTRANSP also transposes the other quartet of LREGs. Park qn
+    // outside the upper interval rows until the second transpose retires.
+    sfpi::dst_reg[63] = load_heads(qnorms);
+    const sfpi::vFloat correction = load_heads(qnorms + SKV4_QUERY_SUM_WORD_OFFSET) * 3.0f;
+    const sfpi::vFloat qn = sfpi::dst_reg[63];
     const sfpi::vFloat scale =
         sfpi::as<sfpi::vFloat>(sfpi::vUInt(scale_words[0]));
     // Only these four upper-row vectors are consumed by the selector.  The
@@ -458,7 +448,8 @@ inline void coarse_scale_interval(
         // norms together, without predicated runtime-u32 SFPI immediates.
         sfpi::vUInt even = uint32_t(norms[face * 16]);
         sfpi::vUInt odd = uint32_t(norms[face * 16 + 1]);
-        #pragma GCC unroll 1
+        // Constant lane thresholds avoid rebuilding seven dynamic predicates.
+        #pragma GCC unroll 7
         for (uint32_t column = 1; column < 8; ++column) {
             v_if ((sfpi::vConstTileId & 15) >= 2 * column) {
                 even = uint32_t(norms[face * 16 + 2 * column]);
