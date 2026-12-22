@@ -58,6 +58,60 @@ inline void await(uint32_t id, uint32_t count) {
 """
 
 READER = r"""
+// Only the source-shard owner consumes the four winning prefixes. Preserve
+// first occurrence in (head, rank) order, including when notifications race.
+inline uint32_t collect_union(
+    uint32_t live, volatile tt_l1_ptr uint32_t* tokens, volatile tt_l1_ptr uint32_t* tags) {
+    static_assert(LOCAL <= (1u << (32 - ID_BITS)));
+    static_assert(LIST_BYTES >= SKV4_FUSED_LOCAL_M * sizeof(uint32_t));
+    static_assert(SKV4_FUSED_UNION_MAX >= 4 * SKV4_FUSED_LOCAL_M);
+    const uint32_t ranked_packet = get_write_ptr(SKV4_CB_WRITER_SCRATCH);
+    // All middle-plane reads have finished. Borrow the high bit of this
+    // private token-ID copy, reloaded from Stage 1.5 on every invocation.
+    // The published word holds [shard-local position | token ID].
+    constexpr uint32_t visited = 1u << 31;
+    static_assert((ID_MASK & visited) == 0);
+    uint32_t total = 0;
+    for (uint32_t h = 0; h < 4; ++h) {
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SKV4_SEM_HEAD0_READY + h));
+        noc_semaphore_wait_min(ready, 1);
+        const uint32_t take = *ready - 1;  // Empty prefixes also signal.
+        noc_semaphore_set(ready, 0);
+        if (!take) continue;
+        const auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            ranked_packet + h * LIST_BYTES);
+        // Fetch independent ranked positions before the dependent L1 loads.
+        // A local TopK lists each position at most once within one head.
+        uint32_t j = 0;
+        for (; j + 4 <= take; j += 4) {
+            uint32_t pos[4], ids[4];
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k) pos[k] = words[j + k] & 0xffffu;
+            if (pos[0] >= live || pos[1] >= live || pos[2] >= live || pos[3] >= live) break;
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k) ids[k] = tokens[pos[k]];
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t token = ids[k];
+                if (token & visited) continue;
+                tokens[pos[k]] = token | visited;
+                tags[++total] = (pos[k] << ID_BITS) | token;
+            }
+        }
+        // A short last group or a sentinel must not index beyond live.
+        for (; j < take; ++j) {
+            const uint32_t local = words[j] & 0xffffu;
+            if (local >= live) continue;
+            const uint32_t token = tokens[local];
+            if (token & visited) continue;
+            tokens[local] = token | visited;
+            tags[++total] = (local << ID_BITS) | token;
+        }
+    }
+    tags[0] = total;
+    return total;
+}
+
 void kernel_main() {
     constexpr auto sq=TensorAccessorArgs<SKV4_ARG_RF_CT_ACCESSORS>();
     constexpr auto r2a=TensorAccessorArgs<sq.next_compile_time_args_offset()>();
@@ -140,79 +194,64 @@ void kernel_main() {
         noc_async_write(packed+face*2048,
             get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face,middle),1024);
     noc_async_write_barrier();
-    noc_semaphore_inc(get_noc_addr(root_x,root_y,sem(SKV4_SEM_MIDDLE_COUNT)),1);
+    // Reserve the same single-page destination everywhere before reporting
+    // that our last middle-plane write has completed.
+    cb_reserve_back(SKV4_CB_UNION_META, 1);
+    const uint32_t union_addr = get_write_ptr(SKV4_CB_UNION_META);
+    auto tags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_addr);
+    noc_semaphore_inc(get_noc_addr(root_x, root_y, sem(SKV4_SEM_MIDDLE_COUNT)), 1);
     noc_async_atomic_barrier();
-    if(part==0) {
-        await(SKV4_SEM_MIDDLE_COUNT,4);
-        for(uint32_t p=1;p<4;++p)
-            noc_semaphore_inc(get_noc_addr(row_x+p,root_y,sem(SKV4_SEM_MIDDLE_RELEASE)),1);
-        noc_async_atomic_barrier();
-    } else await(SKV4_SEM_MIDDLE_RELEASE,1);
-    const uint32_t front=get_write_ptr(SKV4_CB_FRONTIER_INPUT);
-    auto words=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(front);
-    // Every row peer retains its local ranked packet until the Stage II
-    // score exchange, which requires all four readers to finish this loop.
-    const uint32_t ranked_packet=get_write_ptr(SKV4_CB_WRITER_SCRATCH);
-    static_assert(LIST_BYTES >= SKV4_FUSED_LOCAL_M * sizeof(uint32_t));
-    cb_reserve_back(SKV4_CB_UNION_META,1);
-    auto tags=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_META));
-    uint32_t seen[(LOCAL+31)/32]={};
-    uint32_t total=0, mine=0, tile=0;
-    for(uint32_t h=0;h<4;++h) {
-        // A stable merge consumes a prefix of each sorted input. The
-        // ready counter carries length + 1, including the empty prefix.
-        auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SKV4_SEM_HEAD0_READY+h));
-        noc_semaphore_wait_min(ready,1);
-        const uint32_t take=*ready-1;
-        noc_semaphore_set(ready,0);
-        if(!take) continue;
-        noc_async_read(get_noc_addr(row_x+h,root_y,ranked_packet),front,take*4);
-        noc_async_read_barrier();
-        for(uint32_t j=0;j<take;++j) {
-            // All four head lists belong to this source shard. The SFPU
-            // already emitted a shard-local position after sorting.
-            const uint32_t local=words[j]&0xffffu;
-            if(local>=live) continue;
-            const uint32_t mask=1u<<(local%32);
-            if(seen[local/32]&mask) continue;
-            seen[local/32]|=mask;
-            const uint32_t tag=tokens[local];
-            tags[1+total]=tag;
-            const bool own=(total/32)%4==part;
-            ++total;
-            if(!own) continue;
-            const uint32_t row=mine%32;
-            if(row==0) {
-                cb_reserve_back(SKV4_CB_PACKED_CANDIDATES,3);
-                tile=get_write_ptr(SKV4_CB_PACKED_CANDIDATES);
-            }
-            const uint32_t lane=(row/16)*2048+(row%16)*64;
-            noc_async_read(get_noc_addr((slot*4+shard)*PREFIX_PAGES+local/PREFIX_KEYS,upper)
-                           +(local%PREFIX_KEYS)*64,tile+lane,64);
-            noc_async_read(get_noc_addr((slot*4+shard)*MIDDLE_PAGES+local/16,middle)
-                           +(local%16)*64,tile+4096+lane,64);
-            const uint32_t key = slot*context + (tag & ID_MASK);
-            const uint64_t low = get_noc_addr(key/SKV4_ROWS4,r4) + key%SKV4_ROWS4*(2*SKV4_PLANE);
-            low_rows.issue(low, row, tile+8192+lane);
-            ++mine;
-            if(mine%32==0) {
-                noc_async_read_barrier(); low_rows.finish(tile+8192,32);
-                cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
-                cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=32;
-                cb_push_back(SKV4_CB_LIVE_CONTROL,1);
-            }
+    if (part == 0) {
+        await(SKV4_SEM_MIDDLE_COUNT, 4);
+        const uint32_t n = collect_union(live, tokens, tags);
+        __sync_synchronize();
+        // Non-loopback multicast excludes this reader. Even an empty shard
+        // must replace the previous count and wake the other three readers.
+        const uint32_t x0 = noc_index == 0 ? row_x : row_x + 3;
+        const uint32_t x1 = noc_index == 0 ? row_x + 3 : row_x;
+        const uint32_t flag = sem(SKV4_SEM_UNION_READY);
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag), 1);
+        const uint64_t dst = get_noc_multicast_addr(x0, root_y, x1, root_y, union_addr);
+        const uint64_t done = get_noc_multicast_addr(x0, root_y, x1, root_y, flag);
+        noc_async_write_multicast(union_addr, dst, (n + 1) * 4, 3);
+        // Like TT-Metal's matmul multicast sender, order the two FIFOs on
+        // Blackhole before signaling over the SAME NoC, static VC and route.
+        noc_async_writes_flushed();
+        noc_semaphore_set_multicast(flag, done, 3);
+    } else {
+        await(SKV4_SEM_UNION_READY, 1);
+    }
+    const uint32_t total = tags[0];
+    // Only visit this reader's stripes. The writer reassembles score tiles
+    // in this same order before the unchanged local TopK.
+    for (uint32_t begin = part * 32; begin < total; begin += 4 * 32) {
+        const uint32_t rows = total - begin < 32 ? total - begin : 32;
+        cb_reserve_back(SKV4_CB_PACKED_CANDIDATES, 3);
+        const uint32_t tile = get_write_ptr(SKV4_CB_PACKED_CANDIDATES);
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint32_t tag = tags[1 + begin + row];
+            const uint32_t local = tag >> ID_BITS;
+            const uint32_t lane = (row / 16) * 2048 + (row % 16) * 64;
+            noc_async_read(get_noc_addr((slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS, upper)
+                           + (local % PREFIX_KEYS) * 64, tile + lane, 64);
+            noc_async_read(get_noc_addr((slot * 4 + shard) * MIDDLE_PAGES + local / 16, middle)
+                           + (local % 16) * 64, tile + 4096 + lane, 64);
+            const uint32_t key = slot * context + (tag & ID_MASK);
+            const uint64_t low = get_noc_addr(key / SKV4_ROWS4, r4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
+            low_rows.issue(low, row, tile + 8192 + lane);
         }
+        noc_async_read_barrier();
+        low_rows.finish(tile + 8192, rows);
+        cb_push_back(SKV4_CB_PACKED_CANDIDATES, 3);
+        cb_reserve_back(SKV4_CB_LIVE_CONTROL, 1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL)) = rows;
+        cb_push_back(SKV4_CB_LIVE_CONTROL, 1);
     }
-    if(mine%32) {
-        noc_async_read_barrier(); low_rows.finish(tile+8192,mine%32);
-        cb_push_back(SKV4_CB_PACKED_CANDIDATES,3);
-        cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=mine%32;
-        cb_push_back(SKV4_CB_LIVE_CONTROL,1);
+    if (part == 0) {
+        noc_async_write_barrier();
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SKV4_SEM_UNION_READY)), 0);
     }
-    if(total>SKV4_FUSED_UNION_MAX) __builtin_trap();
-    tags[0]=total; __sync_synchronize(); cb_push_back(SKV4_CB_UNION_META,1);
+    cb_push_back(SKV4_CB_UNION_META, 1);
     for(uint32_t message=0;message<2;++message) {
         const uint32_t value=message?total:0;
         cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
@@ -467,6 +506,7 @@ void kernel_main() {
     const uint32_t first=part*(chunks/4)+(part<chunks%4?part:chunks%4);
     const uint32_t count=chunks/4+(part<chunks%4);
     const uint32_t scratch=get_write_ptr(SKV4_CB_WRITER_SCRATCH);
+    const uint32_t final_ids = scratch + 4 * LIST_BYTES;
     cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
     const uint32_t staged = get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
     cb_reserve_back(SKV4_CB_SELECTOR_INPUT,1);
@@ -527,7 +567,12 @@ void kernel_main() {
     cb_pop_front(SKV4_CB_STAGE16_FRONTIER,halves);
     __sync_synchronize();
     const uint32_t merge=get_write_ptr(SKV4_CB_STAGE16_MERGE);
-    noc_async_write(scratch,get_noc_addr(hx[part],hy[part],merge+shard*SKV4_FUSED_LOCAL_M*4),SKV4_FUSED_LOCAL_M*4);
+    // Send each local packet to its head merger and stage a copy at the
+    // source-shard owner at the same time. Its own packet occupies slot 0.
+    // HEAD*_READY is downstream of this barrier, including the remote copy.
+    noc_async_write(scratch, get_noc_addr(hx[part], hy[part], merge + shard * LIST_BYTES), LIST_BYTES);
+    if (part != 0)
+        noc_async_write(scratch, get_noc_addr(row_x, row_y, scratch + part * LIST_BYTES), LIST_BYTES);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(hx[part],hy[part],sem(SKV4_SEM_STAGE16_FRONTIERS_READY)),1);
     noc_async_atomic_barrier();
@@ -569,8 +614,9 @@ void kernel_main() {
             remaining -= lo - lengths[s];
             lengths[s] = lo;
         }
-        for(uint32_t s=0;s<4;++s) for(uint32_t p=0;p<4;++p)
-            noc_semaphore_inc(get_noc_addr(hx[s]+p,hy[s],sem(SKV4_SEM_HEAD0_READY+shard)),lengths[s]+1);
+        // One prefix length per source shard. The owner handles all four heads.
+        for (uint32_t s = 0; s < 4; ++s)
+            noc_semaphore_inc(get_noc_addr(hx[s], hy[s], sem(SKV4_SEM_HEAD0_READY + shard)), lengths[s] + 1);
         noc_async_atomic_barrier();
     }
     cb_pop_front(SKV4_CB_SOURCE_IDS,1);
@@ -636,7 +682,7 @@ void kernel_main() {
         auto p=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
         uint32_t cursor[4] = {};
         uint32_t values[4] = {p[0], p[200], p[400], p[600]};
-        auto final=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch+4096);
+        auto final=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(final_ids);
         for(uint32_t j=100;j<128;++j) final[j]=0xffffffffu;
         for(uint32_t rank=0;rank<100;++rank) {
             const uint32_t a = values[1] > values[0] ? 1 : 0;
@@ -647,10 +693,10 @@ void kernel_main() {
             if (rank + 1 < 100) values[winner] = p[pos + 2];
         }
         __sync_synchronize();
-        noc_async_write(scratch+4096,get_noc_addr(slot*4+shard,handoff),512);
+        noc_async_write(final_ids,get_noc_addr(slot*4+shard,handoff),512);
         if constexpr(DEBUG) {
             final[100]=total; __sync_synchronize();
-            noc_async_write(scratch+4096,get_noc_addr(slot*4+shard,debug),512);
+            noc_async_write(final_ids,get_noc_addr(slot*4+shard,debug),512);
         }
         noc_async_write_barrier();
 #if SKV4_CODEGEN_FUSED_ATTENTION

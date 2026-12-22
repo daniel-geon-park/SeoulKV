@@ -1,8 +1,9 @@
 """Fused refinement and clean-core sparse attention with persistent L1.
 
 The two refinement phases reuse the same workers and explicitly transition
-operation state after one compute startup. Stage II starts consuming each
-head's winning shard prefixes as soon as its merge completes. Upper and middle bits stay in
+operation state after one compute startup. One reader per source shard
+deduplicates winning prefixes and multicasts the ordered union to its three
+peers. All four readers gather disjoint stripes. Upper and middle bits stay in
 allocated L1 pages; only the low nibble is fetched from GDDR in Stage II.
 Attention uses16 disjoint workers, preserving clean TRISC state while hiding Q
 preparation and starting each head when its final100 IDs are ready.

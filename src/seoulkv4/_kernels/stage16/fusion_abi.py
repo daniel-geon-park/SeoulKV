@@ -5,7 +5,7 @@ from seoulkv4._kernels.common.argument_abi import layout
 from seoulkv4.config import STAGE16_PER_HEAD
 
 
-# Upper bound on a source prefix. Actual reads use the winner counts.
+# One fixed packet per head. Only its winning prefix enters the shard union.
 FRONTIER_PACKET_BYTES = STAGE16_PER_HEAD * 4
 STAGE2_UNION_MAX = 4 * STAGE16_PER_HEAD
 # Stage II stripes 32-key score tiles round-robin across four readers.
@@ -24,7 +24,6 @@ class AttentionSemaphore(IntEnum):
 
 @unique
 class FusionCB(IntEnum):
-    FRONTIER_INPUT = 0
     DECODED_KEYS = 1
     TOPK_SECOND_INPUT = 4
     COPY_WITNESS = 5
@@ -50,7 +49,7 @@ class FusionCB(IntEnum):
 @unique
 class FusionSemaphore(IntEnum):
     MIDDLE_COUNT = 0
-    MIDDLE_RELEASE = 1
+    UNION_READY = 1
     HEAD0_READY = 2
     HEAD1_READY = 3
     HEAD2_READY = 4

@@ -44,7 +44,6 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         )
 
     cbs = [
-        cb(CB.FRONTIER_INPUT, tt.uint8, FRONTIER_PACKET_BYTES),
         cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 2 * tiles),
         cb(CB.TOPK_SECOND_INPUT, tt.bfloat16, 2048),
         cb(CB.COPY_WITNESS, tt.bfloat16, 2048, 2),
@@ -68,7 +67,9 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         ),
         cb(CB.STAGE2_EXCHANGE, tt.uint32, 4096),
         cb(CB.SELECTOR_INPUT, tt.bfloat16, 4096),
-        cb(CB.WRITER_SCRATCH, tt.uint8, 16384),
+        # Four head packets on each shard owner, then the final 128 ID slots.
+        # The Stage II exchange reuses the first packet after all gathers.
+        cb(CB.WRITER_SCRATCH, tt.uint8, 4 * FRONTIER_PACKET_BYTES + 512),
     ]
     if head_dim != 256:
         cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, 4096))
