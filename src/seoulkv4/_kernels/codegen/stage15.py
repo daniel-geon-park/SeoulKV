@@ -359,6 +359,7 @@ __attribute__((noinline)) void run() {
     }
     await_phase(1);
 #if SKV4_PROFILE
+    // Keep SETUP_E off line 379 in v0.77 generated code (SDPA S_CORR_FUSED hash).
     DeviceTimestampedData("SKV_DI_SETUP_E", 0);
     DeviceTimestampedData("SKV_DI_FETCH_B", 0);
     DeviceTimestampedData("SKV_DI_DESCRIPTORS_B", 0);
