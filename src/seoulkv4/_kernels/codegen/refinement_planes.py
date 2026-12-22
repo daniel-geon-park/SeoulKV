@@ -35,8 +35,22 @@ struct ResidualRows {
         if constexpr (BYTES % 64 != 0) {
             noc_async_read_one_packet_set_state(
                 get_noc_addr(get_write_ptr(SKV4_CB_ROW_SCRATCH)), BYTES);
-            for (uint32_t i = 0; i < rows; ++i)
-                if (source[i]) noc_async_read_one_packet_with_state(source[i], base + offset_of(i));
+            if constexpr (PAIRED) {
+                // Make the face stride constant. Only the last partial tile
+                // needs to invalidate entries left over from the previous one.
+                for (uint32_t i = rows; i < 32; ++i) source[i] = 0;
+                for (uint32_t face = 0; face < 2; ++face) {
+                    const uint32_t dst = base + offset_of(16 * face);
+                    #pragma GCC unroll 16
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        const uint32_t src = source[16 * face + j];
+                        if (src) noc_async_read_one_packet_with_state(src, dst + j * BYTES);
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < rows; ++i)
+                    if (source[i]) noc_async_read_one_packet_with_state(source[i], base + i * BYTES);
+            }
             noc_async_read_barrier();
         }
     }
