@@ -19,30 +19,7 @@ COPY_PREFIX_RUNS = r"""
 inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
                              uint32_t begin, uint32_t end,
                              uint32_t keys, uint32_t output) {
-    constexpr uint32_t bytes_per_key = 64;
-    constexpr uint32_t input_pitch = SKV4_DIM / 4;
-    if constexpr (input_pitch < bytes_per_key) {
-        // Stage 1.6 still consumes 64-byte slots. Widen only the survivors,
-        // split between the two RISCs, after the final positions are known.
-        if (begin == end) return;
-        noc_async_read_one_packet_set_state(get_noc_addr(keys), input_pitch);
-        // Load independent positions before issuing their dependent reads.
-        uint32_t j = begin;
-        for (; j + 4 <= end; j += 4) {
-            uint32_t pos[4];
-            #pragma GCC unroll 4
-            for (uint32_t k = 0; k < 4; ++k) pos[k] = selected[j + k];
-            #pragma GCC unroll 4
-            for (uint32_t k = 0; k < 4; ++k)
-                noc_async_read_one_packet_with_state(keys + pos[k] * input_pitch,
-                                                     output + (j + k) * bytes_per_key);
-        }
-        for (; j < end; ++j)
-            noc_async_read_one_packet_with_state(keys + selected[j] * input_pitch,
-                                                 output + j * bytes_per_key);
-        noc_async_read_barrier();
-        return;
-    }
+    constexpr uint32_t bytes_per_key = SKV4_DIM / 4;
     for (uint32_t next = begin; next < end;) {
         const uint32_t start = next++;
         const uint32_t first_key = selected[start];
@@ -162,7 +139,7 @@ static_assert(W==6 && M>=16*W && M%16==0);
 inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
 constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
-constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*64,OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
+constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*(SKV4_DIM/4),OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
 constexpr uint32_t PEERS=SKV4_ARG_S15_RT_END,ADDR=PEERS+SW*2;
 constexpr auto qa=TensorAccessorArgs<SKV4_ARG_S15_CT_ACCESSORS>();
 constexpr auto ka=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
@@ -711,7 +688,7 @@ void kernel_main() {
     const auto clusters=TensorAccessor(cla,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_CLUSTERS),64);
     const auto ids_out=TensorAccessor(oa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_IDS),G*M*4);
     constexpr uint32_t PAGES=(M+1023)/1024;
-    const auto prefix_out=TensorAccessor(pa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_PREFIX),65536);
+    const auto prefix_out=TensorAccessor(pa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_PREFIX),1024*(SKV4_DIM/4));
     const auto counts_out=TensorAccessor(cta,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_COUNTS),G*4);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_QUERY_IDS_B", 0);
@@ -944,8 +921,8 @@ void kernel_main() {
             for(uint32_t sent=0;sent<take;) {
                 const uint32_t at=out_begin+sent,room=1024-at%1024;
                 const uint32_t n=take-sent<room?take-sent:room;
-                noc_async_write(out+(src_begin+sent)*64,
-                    get_noc_addr((slot*G+owner)*PAGES+at/1024,prefix_out)+(at%1024)*64,n*64);
+                noc_async_write(out+(src_begin+sent)*(SKV4_DIM/4),
+                    get_noc_addr((slot*G+owner)*PAGES+at/1024,prefix_out)+(at%1024)*(SKV4_DIM/4),n*(SKV4_DIM/4));
                 sent+=n;
             }
         }
@@ -1427,7 +1404,7 @@ static_assert(W==6 && M>=16*W && M%16==0);
 inline uint32_t bitmap_begin(uint32_t part) { return (M/16*part/W)*16; }
 constexpr uint32_t WORDS=N/32,STRIDE=((WORDS*4+123)/64)*64;
 constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
-constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*64,OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
+constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*(SKV4_DIM/4),OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
 constexpr uint32_t PEERS=SKV4_ARG_S15_RT_END,ADDR=PEERS+SW*2;
 constexpr auto qa=TensorAccessorArgs<SKV4_ARG_S15_CT_ACCESSORS>();
 constexpr auto ka=TensorAccessorArgs<qa.next_compile_time_args_offset()>();

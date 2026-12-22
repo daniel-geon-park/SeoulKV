@@ -14,7 +14,6 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 )
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
 from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROWS
-from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4.config import STAGE16_PER_HEAD, STAGE16_PER_SHARD
@@ -124,14 +123,24 @@ void kernel_main() {
     constexpr auto ca=TensorAccessorArgs<pa.next_compile_time_args_offset()>();
     constexpr auto ha=TensorAccessorArgs<ca.next_compile_time_args_offset()>();
     constexpr auto ma=TensorAccessorArgs<ha.next_compile_time_args_offset()>();
-    PlaneGather<SKV4_PLANE> mid_rows;
+    constexpr uint32_t ROW = SKV4_PLANE;
+    constexpr uint32_t FACE = 16 * ROW;
+    constexpr uint32_t PAGE = 4 * FACE;
+    using PairedRows = ResidualRows<ROW, true>;
+    PairedRows mid_rows;
+#if SKV4_RETAINED_DRAM && SKV4_TILES < 8
+    // In append mode both retained planes may be unaligned GDDR gathers.
+    // Keep their scratch disjoint from the low-nibble buffer.
+    ResidualRows<ROW, true, 4096> upper_rows;
+    ResidualRows<ROW, true, 8192> saved_rows;
+#endif
     ResidualRows<2 * SKV4_PLANE> low_rows;
     const auto r2=TensorAccessor(r2a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL2),SKV4_PAGE2);
     const auto r4=TensorAccessor(r4a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL4),SKV4_PAGE4);
     const auto ids=TensorAccessor(cia,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CANDIDATES),LOCAL*16);
-    const auto upper=TensorAccessor(pa,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_PREFIX2),PREFIX_KEYS*64);
+    const auto upper=TensorAccessor(pa,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_PREFIX2),PREFIX_KEYS*ROW);
     const auto counts=TensorAccessor(ca,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_INPUT_COUNTS),16);
-    const auto middle=TensorAccessor(ma,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_MIDDLE),1024);
+    const auto middle=TensorAccessor(ma,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_MIDDLE),FACE);
     const uint32_t slot=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_SLOT);
     const uint32_t context=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CONTEXT);
     const uint32_t shard=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_SHARD);
@@ -162,37 +171,34 @@ void kernel_main() {
         const uint32_t rows = live-begin < 32 ? live-begin : 32;
         for(uint32_t row=0;row<rows;++row) {
             const uint32_t key = slot*context + tokens[begin+row];
-            mid_rows.issue_middle(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
-                           row, packed+c*4096+(row/16)*2048+(row%16)*64);
+            mid_rows.issue(get_noc_addr(key/SKV4_ROWS2,r2) + key%SKV4_ROWS2*SKV4_PLANE,
+                           row, packed + c * PAGE);
         }
         for(uint32_t face=0;face<2;++face) {
             const uint32_t at=begin+face*16;
             const uint32_t valid=at<live?(live-at<16?live-at:16):0;
-            const uint32_t dst=packed+c*4096+face*2048+1024;
+            const uint32_t dst=packed + c * PAGE + (2 * face + 1) * FACE;
             if(valid) noc_async_read(get_noc_addr((slot*4+shard)*PREFIX_PAGES+at/PREFIX_KEYS,upper)
-                                     +(at%PREFIX_KEYS)*64,dst,valid*64);
+                                     +(at%PREFIX_KEYS)*ROW,dst,valid*ROW);
             if(valid<16) {
                 // Both faces ignore these positions at selection. Avoid dummy
                 // middle-plane GDDR reads and fill the two short suffixes in L1.
                 const auto zeros = get_noc_addr(MEM_ZEROS_BASE);
-                for (uint32_t off=valid*64; off<1024; off+=MEM_ZEROS_SIZE) {
-                    const uint32_t left = 1024-off;
+                for (uint32_t off=valid*ROW; off<FACE; off+=MEM_ZEROS_SIZE) {
+                    const uint32_t left = FACE-off;
                     const uint32_t bytes = left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE;
                     noc_async_read(zeros, dst+off, bytes);
-                    noc_async_read(zeros, dst-1024+off, bytes);
+                    noc_async_read(zeros, dst-FACE+off, bytes);
                 }
-                if constexpr (SKV4_PLANE < 64)
-                    for (uint32_t row=valid; row<16; ++row)
-                        mid_rows.source[face*16+row] = 0;
             }
         }
         noc_async_read_barrier();
-        mid_rows.finish_middle_tile(packed+c*4096);
+        mid_rows.finish(packed + c * PAGE, rows);
         cb_push_back(SKV4_CB_PACKED_MIDDLE,1);
     }
     for(uint32_t face=0;face<count*2;++face)
-        noc_async_write(packed+face*2048,
-            get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face,middle),1024);
+        noc_async_write(packed+face*2*FACE,
+            get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face,middle),FACE);
     noc_async_write_barrier();
     // Reserve the same single-page destination everywhere before reporting
     // that our last middle-plane write has completed.
@@ -233,17 +239,30 @@ void kernel_main() {
         for (uint32_t row = 0; row < rows; ++row) {
             const uint32_t tag = tags[1 + begin + row];
             const uint32_t local = tag >> ID_BITS;
-            const uint32_t lane = (row / 16) * 2048 + (row % 16) * 64;
-            noc_async_read(get_noc_addr((slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS, upper)
-                           + (local % PREFIX_KEYS) * 64, tile + lane + 1024, 64);
-            noc_async_read(get_noc_addr((slot * 4 + shard) * MIDDLE_PAGES + local / 16, middle)
-                           + (local % 16) * 64, tile + lane, 64);
+            const uint64_t hi = get_noc_addr(
+                (slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS, upper)
+                + (local % PREFIX_KEYS) * ROW;
+            const uint64_t mid = get_noc_addr(
+                (slot * 4 + shard) * MIDDLE_PAGES + local / 16, middle)
+                + (local % 16) * ROW;
+#if SKV4_RETAINED_DRAM && SKV4_TILES < 8
+            upper_rows.issue(hi, row, tile + FACE);
+            saved_rows.issue(mid, row, tile);
+#else
+            const uint32_t lane = tile + PairedRows::offset_of(row);
+            noc_async_read(hi, lane + FACE, ROW);
+            noc_async_read(mid, lane, ROW);
+#endif
             const uint32_t key = slot * context + (tag & ID_MASK);
             const uint64_t low = get_noc_addr(key / SKV4_ROWS4, r4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
-            low_rows.issue(low, row, tile + 4096 + row * (2 * SKV4_PLANE));
+            low_rows.issue(low, row, tile + PAGE);
         }
         noc_async_read_barrier();
-        low_rows.finish(tile + 4096, rows);
+#if SKV4_RETAINED_DRAM && SKV4_TILES < 8
+        upper_rows.finish(tile + FACE, rows);
+        saved_rows.finish(tile, rows);
+#endif
+        low_rows.finish(tile + PAGE, rows);
         cb_push_back(SKV4_CB_PACKED_CANDIDATES, 2);
         cb_reserve_back(SKV4_CB_LIVE_CONTROL, 1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL)) = rows;
@@ -462,14 +481,14 @@ def compute(*, local, id_bits, head_dim=256):
     )
 
 
-def reader(*, local, id_bits, head_dim=256):
+def reader(*, local, id_bits, head_dim=256, retained_dram=False):
     from seoulkv4._spec import kernel_layout
 
     return (
         kernel_layout(head_dim)
+        + f"#define SKV4_RETAINED_DRAM {int(retained_dram)}\n"
         + header("reader", local=local, id_bits=id_bits)
         + DATAFLOW
-        + GATHER
         + RESIDUAL_ROWS
         + READER
     )

@@ -15,7 +15,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 from seoulkv4._kernels.stage16.fusion_abi import FusionSemaphore as SEM
 
 
-def combine(tt, a, b, *, n16, context, head_dim=256):
+def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False):
     tiles = head_dim // 32
     local = n16 // 4
     if local > 2048 or n16 % 4:
@@ -56,8 +56,8 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         cb(CB.STAGE16_THRESHOLD, tt.uint32, 4096),
         cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, tiles),
         cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, tiles),
-        cb(CB.PACKED_CANDIDATES, tt.uint32, 4096, 4),
-        cb(CB.PACKED_MIDDLE, tt.uint32, 4096, quarter),
+        cb(CB.PACKED_CANDIDATES, tt.uint32, 16 * head_dim, 4),
+        cb(CB.PACKED_MIDDLE, tt.uint32, 16 * head_dim, quarter),
         cb(CB.SOURCE_IDS, tt.uint32, ((local * 4 + 190) // 64) * 64),
         # One page holds four head-major rows. Both phases reuse it after
         # all outbound score reads have completed, including empty quarters.
@@ -72,7 +72,10 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
         cb(CB.WRITER_SCRATCH, tt.uint8, 4 * FRONTIER_PACKET_BYTES + 512),
     ]
     if head_dim != 256:
-        cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, 4096))
+        # The append path also reads the two retained planes from GDDR.
+        # Each live gather needs an independent 32 x 128-byte staging area.
+        scratch = 4096 * (3 if retained_dram else 1)
+        cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, scratch))
     kernels = []
     for kind, donor in zip(
         ("reader", "compute", "writer"), (old[0], old[1], b["descriptor"].kernels[2])
@@ -83,6 +86,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256):
                     local=local,
                     id_bits=ids,
                     head_dim=head_dim,
+                    **({"retained_dram": retained_dram} if kind == "reader" else {}),
                 ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,

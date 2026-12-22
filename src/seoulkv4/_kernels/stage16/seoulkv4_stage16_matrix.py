@@ -7,6 +7,7 @@ CB24 holds exact BF16 4-bit keys, CB23 the first eight union-query tiles.
 Four bulk score writes per worker transpose candidate ownership to head ownership.
 """
 
+from seoulkv4._kernels.codegen.refinement_planes import DENSE_UNPACK
 from seoulkv4._kernels.common.refinement_abi import RefinementSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
@@ -20,7 +21,7 @@ def tile_partition(chunks, part):
 
 def native_helpers():
     """Independently declared kernel fragment; no source adaptation."""
-    return r"""#ifdef TRISC_MATH
+    return DENSE_UNPACK + r"""#ifdef TRISC_MATH
 namespace ckernel::sfpu {
 inline void s16_clear_score() {
     #pragma GCC unroll 32
@@ -68,7 +69,7 @@ inline void expand_high_batch(uint32_t tile_index) {
     constexpr uint32_t live = SKV4_EXPAND_TILES;
     cb_reserve_back(OUTPUT,live);
     tile_regs_acquire();
-    copy_tile(INPUT,tile_index,0);
+    dense_to_dst<false, INPUT>(tile_index);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,s16_expand_four_planes,
         (FIRST),0,VectorMode::None));
     tile_regs_commit();

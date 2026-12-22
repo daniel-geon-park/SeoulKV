@@ -3,12 +3,19 @@
 # GDDR reads need matching low six address bits. For a mismatch, stage the
 # complete aligned line(s) and copy only live bytes to the densely packed CB.
 RESIDUAL_ROWS = r"""
-template<uint32_t BYTES>
+template<uint32_t BYTES, bool PAIRED = false, uint32_t SCRATCH = 0>
 struct ResidualRows {
-    static_assert(BYTES == 64 || BYTES == 96 || BYTES == 128);
+    static_assert(BYTES == 32 || BYTES == 48 || BYTES == 64 || BYTES == 96 || BYTES == 128);
+    static_assert(BYTES <= 64 || !PAIRED);
+
+    // One plane in [middle0, upper0, middle1, upper1] or plain low rows.
+    static constexpr uint32_t offset_of(uint32_t row) {
+        return (row + (PAIRED ? row / 16 * 16 : 0)) * BYTES;
+    }
     uint32_t source[32];
 
-    inline void issue(uint64_t addr, uint32_t row, uint32_t dst) {
+    inline void issue(uint64_t addr, uint32_t row, uint32_t plane) {
+        const uint32_t dst = plane + offset_of(row);
         if constexpr (BYTES % 64 == 0) {
             noc_async_read(addr, dst, BYTES);
         } else {
@@ -17,9 +24,9 @@ struct ResidualRows {
                 source[row] = 0;
                 noc_async_read(addr, dst, BYTES);
             } else {
-                const uint32_t base = get_write_ptr(SKV4_CB_ROW_SCRATCH) + row * 128;
+                const uint32_t base = get_write_ptr(SKV4_CB_ROW_SCRATCH) + SCRATCH + row * 128;
                 source[row] = base + offset;
-                noc_async_read(addr - offset, base, 128);
+                noc_async_read(addr - offset, base, (offset + BYTES + 63u) & ~63u);
             }
         }
     }
@@ -29,35 +36,48 @@ struct ResidualRows {
             noc_async_read_one_packet_set_state(
                 get_noc_addr(get_write_ptr(SKV4_CB_ROW_SCRATCH)), BYTES);
             for (uint32_t i = 0; i < rows; ++i)
-                if (source[i]) noc_async_read_one_packet_with_state(source[i], base + i * BYTES);
+                if (source[i]) noc_async_read_one_packet_with_state(source[i], base + offset_of(i));
             noc_async_read_barrier();
         }
     }
 };
 """
 
-LOW_NIBBLE = r"""
-inline void copy_low_rows() {
+DENSE_UNPACK = r"""
+// The high nibble uses four faces [middle0, upper0, middle1, upper1].
+// Keep the low nibble row-major in L1, one key per 64/96/128-byte row.
+template<bool LOW, uint32_t INPUT>
+inline void dense_to_dst(uint32_t tile_index) {
+    // A full-width pair already matches the regular four-face UNPACK.
+    if constexpr (!LOW && SKV4_TILES == 8) {
+        copy_tile(INPUT, tile_index, 0);
+        return;
+    }
 #ifdef TRISC_UNPACK
-    constexpr uint32_t words = SKV4_DIM / 8;
+    constexpr uint32_t words = SKV4_DIM / (LOW ? 8 : 16);
     constexpr uint32_t inc_y = (1u << 6) | (1u << 2);
     constexpr uint32_t row = TT_OP_UNPACR(SrcA, inc_y, 0, 0, 0, 1, 0,
                                           p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
     cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(
         words | (words << 16));
-    // Read the first 16 words of every row, then only the remaining
-    // columns. Rewind input Y, keeping the Dst Y cursor at row 32.
-    TTI_SETADCXX(p_setadc::UNP_A, 15, 0);
-    ckernel::ckernel_template rows(words > 16 ? 2 : 1, 32, row);
-    if constexpr (words > 16) {
-        rows.set_end_ops(TT_OP_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0010),
-                         TT_OP_SETADCXX(p_setadc::UNP_A, words - 1, 16));
+    if constexpr (LOW) {
+        TTI_SETADCXX(p_setadc::UNP_A, 15, 0);
+        // First 16 words of all 32 rows, then the remaining 8 or 16.
+        ckernel::ckernel_template rows(words > 16 ? 2 : 1, 32, row);
+        if constexpr (words > 16) {
+            rows.set_end_ops(TT_OP_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b0010),
+                             TT_OP_SETADCXX(p_setadc::UNP_A, words - 1, 16));
+        }
+        rows.program();
+    } else {
+        TTI_SETADCXX(p_setadc::UNP_A, words - 1, 0);
+        ckernel::ckernel_template rows(4, 16, row);
+        rows.program();
     }
-    rows.program();
     TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
 #endif
-    copy_tile(SKV4_CB_PACKED_CANDIDATES, 1, 0);
+    copy_tile(INPUT, tile_index, 0);
 #ifdef TRISC_UNPACK
     TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
@@ -66,6 +86,9 @@ inline void copy_low_rows() {
     TTI_SETADCXX(p_setadc::UNP_A, 255, 0);
 #endif
 }
+"""
+
+LOW_NIBBLE = r"""
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 // Same low-nibble fields as union_expand<false>, with column-major
@@ -112,7 +135,7 @@ inline void expand_low_batch() {
     constexpr uint32_t out = SKV4_CB_DECODED_KEYS;
     cb_reserve_back(out, SKV4_EXPAND_TILES);
     tile_regs_acquire();
-    copy_low_rows();
+    dense_to_dst<true, SKV4_CB_PACKED_CANDIDATES>(1);
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,dense_low,
                          (FIRST),0,VectorMode::None));
     tile_regs_commit();

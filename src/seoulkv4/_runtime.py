@@ -452,7 +452,7 @@ def metadata(state):
         "candidate_pool_scope": "Stage-1.5 GQA union, then Stage-1.6/Stage-II GQA union",
         "stage16_handoff": state.get("selector", {}).get("stage16_handoff"),
         "stage2_prefix_handoff_l1_bytes": (
-            state["slots"] * state["selector15"]["stage15_candidates"] * 64
+            state["selector15"]["stage15_prefix_bytes"]
             if scratch_tier == "L1"
             else 0
         ),

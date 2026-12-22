@@ -428,8 +428,14 @@ def build_direct(
             tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
         )
 
+    widths = {layout.get("prefix_bytes", 64) * 4 for layout in cluster_ingest["layouts"]}
+    if len(widths) != 1:
+        raise ValueError("stage 1.5 requires one width across all posting lists")
+    dim = widths.pop()
+    row_bytes = dim // 4
+    prefix_pages = slots * 4 * ((union_m15 + 1023) // 1024)
     ids = alloc(slots, 4 * union_m15, tt.uint32)
-    prefix = alloc(slots * 4 * ((union_m15 + 1023) // 1024), 65536, tt.uint8)
+    prefix = alloc(prefix_pages, 1024 * row_bytes, tt.uint8)
     counts = alloc(slots, 4, tt.uint32)
     shapes = [
         (slots * workers * 4, pad, tt.bfloat16),
@@ -486,10 +492,6 @@ def build_direct(
                 shard=worker // 4,
                 live=local,
             )
-    widths = {layout.get("prefix_bytes", 64) * 4 for layout in cluster_ingest["layouts"]}
-    if len(widths) != 1:
-        raise ValueError("stage 1.5 requires one width across all posting lists")
-    dim = widths.pop()
     compute, cct = compute_source(n, workers, debug_snapshots, head_dim=dim)
 
     def kernel(src, config, cta, rta):
@@ -553,7 +555,7 @@ def build_direct(
     cb(CB.UNION_BITMAP, tt.uint32, 4096)
     cb(CB.UNION_LAYOUT, tt.uint8, 4 * stride + n * 4)
     cb(CB.UNION_CONTROL, tt.uint32, ((workers * 16 + 63) // 64) * 64)
-    cb(CB.UNION_RECORDS, tt.uint8, n * 64 + 4 * (n * 4 + 64) + 64)
+    cb(CB.UNION_RECORDS, tt.uint8, n * row_bytes + 4 * (n * 4 + 64) + 64)
     cb(CB.BITMAP_EXCHANGE, tt.uint32, 4096, workers)
     if debug_snapshots:
         tail = pad - local
@@ -632,6 +634,7 @@ def build_direct(
         ids=ids,
         scores=None,
         prefix2=prefix,
+        stage15_prefix_bytes=prefix_pages * 1024 * row_bytes,
         union_counts=counts,
         descriptor=descriptor,
         io=io,

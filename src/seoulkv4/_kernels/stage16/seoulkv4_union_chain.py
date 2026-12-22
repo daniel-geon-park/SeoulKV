@@ -41,9 +41,11 @@ def build_chain(builder, ttnn, device, inputs, options):
         device,
         memory,
     )
+    dim = inputs[-1].shape[-1] // 2
+    middle_page_bytes = 16 * (dim // 4)
     middle_pages = ((local + 31) // 32) * 2
     middle = ttnn.allocate_tensor_on_device(
-        ttnn.Shape((1, 1, options["slots"] * options["workers"] * middle_pages, 256)),
+        ttnn.Shape((1, 1, options["slots"] * options["workers"] * middle_pages, middle_page_bytes // 4)),
         ttnn.uint32,
         ttnn.ROW_MAJOR_LAYOUT,
         device,
@@ -94,7 +96,8 @@ def build_chain(builder, ttnn, device, inputs, options):
         b,
         n16=options["n16"],
         context=options["context"],
-        head_dim=inputs[-1].shape[-1] // 2,
+        head_dim=dim,
+        retained_dram=visible_end is not None,
     )
 
     combined = combine_attention(
@@ -133,7 +136,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         middle_cache_l1_bytes=options["slots"]
         * options["workers"]
         * middle_pages
-        * 1024
+        * middle_page_bytes
         if visible_end is None
         else 0,
         stage2_middle_source=("L1" if visible_end is None else "GDDR")

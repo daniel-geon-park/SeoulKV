@@ -19,36 +19,6 @@ struct PlaneGather {
             noc_async_read(addr - offset, base, (offset + bytes + 63u) & ~63u);
         }
     }
-    // Stage 1.6 zero-fills the unused suffix and clears its scratch pointers.
-    // Each row has a private 64-byte slot. For an aligned short row the
-    // original line can land there directly. Its padding lanes are ignored.
-    inline void issue_middle(uint64_t addr, uint32_t row, uint32_t dst) {
-        static_assert(bytes <= 64);
-        if constexpr (bytes < 64) {
-            if ((static_cast<uint32_t>(addr) & 63u) == 0) {
-                source[row] = 0;  // Scratch addresses are always nonzero.
-                noc_async_read(addr, dst, 64);
-                return;
-            }
-        }
-        issue(addr, row, dst);
-    }
-    inline void finish_middle_tile(uint32_t tile) {
-        static_assert(bytes <= 64);
-        if constexpr (bytes < 64) {
-            noc_async_read_one_packet_set_state(
-                get_noc_addr(get_write_ptr(SKV4_CB_ROW_SCRATCH)), bytes);
-            for (uint32_t face = 0; face < 2; ++face) {
-                #pragma GCC unroll 16
-                for (uint32_t row = 0; row < 16; ++row) {
-                    const uint32_t src = source[face * 16 + row];
-                    if (src) noc_async_read_one_packet_with_state(
-                        src, tile + face * 2048 + row * 64);
-                }
-            }
-            noc_async_read_barrier();
-        }
-    }
     inline void finish(uint32_t tile, uint32_t live) {
         if constexpr (bytes % 64 != 0) {
             for (uint32_t row = 0; row < live; ++row) {
