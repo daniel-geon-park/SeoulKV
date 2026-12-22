@@ -13,7 +13,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
     STAGE2_UNION_MAX,
 )
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
-from seoulkv4._kernels.stage16.seoulkv4_union_matrix import EXPAND
+from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROWS
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
@@ -125,7 +125,7 @@ void kernel_main() {
     constexpr auto ha=TensorAccessorArgs<ca.next_compile_time_args_offset()>();
     constexpr auto ma=TensorAccessorArgs<ha.next_compile_time_args_offset()>();
     PlaneGather<SKV4_PLANE> mid_rows;
-    PlaneGather<2*SKV4_PLANE> low_rows;
+    ResidualRows<2 * SKV4_PLANE> low_rows;
     const auto r2=TensorAccessor(r2a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL2),SKV4_PAGE2);
     const auto r4=TensorAccessor(r4a,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_RESIDUAL4),SKV4_PAGE4);
     const auto ids=TensorAccessor(cia,get_arg_val<uint32_t>(SKV4_ARG_RF_RT_CANDIDATES),LOCAL*16);
@@ -240,7 +240,7 @@ void kernel_main() {
                            + (local % 16) * 64, tile + lane, 64);
             const uint32_t key = slot * context + (tag & ID_MASK);
             const uint64_t low = get_noc_addr(key / SKV4_ROWS4, r4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
-            low_rows.issue(low, row, tile + 4096 + lane);
+            low_rows.issue(low, row, tile + 4096 + row * (2 * SKV4_PLANE));
         }
         noc_async_read_barrier();
         low_rows.finish(tile + 4096, rows);
@@ -417,12 +417,12 @@ void kernel_main() {
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_COPY_WITNESS,SKV4_CB_PACKED_CANDIDATES);
         pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
         expand_high<SKV4_CB_PACKED_CANDIDATES, SKV4_CB_DECODED_KEYS>(0);
-        union_expand_eight(false,1);
+        expand_low();
         cb_wait_front(SKV4_CB_DECODED_KEYS,2*SKV4_TILES);
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS);
         matmul_init(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,1);
         tile_regs_acquire();
-        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,union_clear,0,VectorMode::None));
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,s16_clear_score,0,VectorMode::None));
         reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS);
         for(uint32_t k=0;k<2*SKV4_TILES;++k) matmul_tiles(SKV4_CB_STAGE2_QUERY,SKV4_CB_DECODED_KEYS,k,k,0);
         tile_regs_commit(); tile_regs_wait();
@@ -456,7 +456,7 @@ def compute(*, local, id_bits, head_dim=256):
         + COMPUTE_HEADERS
         + COMPACT_PLANE
         + native_helpers()
-        + EXPAND
+        + LOW_NIBBLE
         + TOPK
         + COMPUTE
     )
@@ -470,6 +470,7 @@ def reader(*, local, id_bits, head_dim=256):
         + header("reader", local=local, id_bits=id_bits)
         + DATAFLOW
         + GATHER
+        + RESIDUAL_ROWS
         + READER
     )
 
