@@ -10,13 +10,14 @@ def attach(scorer, ingest):
     """Attach metadata for ingestion fused into the scorer program."""
     if not scorer.get("cluster_ingest_fused"):
         raise ValueError("real Stage1.5 must include ingestion in the scorer program")
+    width = ingest["layouts"][0].get("prefix_bytes", 64)
     return dict(
         scorer,
         cluster_ingest=ingest,
         stage15_cluster_size=None,
         stage15_cluster_fetch_bytes=None,
-        stage15_key_prefix_bytes=ingest["layouts"][0].get("prefix_bytes", 64),
-        stage15_scorer_page_bytes=256,
+        stage15_key_prefix_bytes=width,
+        stage15_scorer_page_bytes=scorer["stage15_keys_per_packed_tile"] * width,
         stage15_prefix_physical_page_bytes=PREFIX_PAGE_BYTES,
         stage15_input_contract=(
             "cluster IDs/counts; Stage1.5 bulk-fetches cluster blocks then "

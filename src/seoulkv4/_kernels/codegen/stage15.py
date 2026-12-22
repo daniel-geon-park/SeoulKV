@@ -20,6 +20,29 @@ inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
                              uint32_t begin, uint32_t end,
                              uint32_t keys, uint32_t output) {
     constexpr uint32_t bytes_per_key = 64;
+    constexpr uint32_t input_pitch = SKV4_DIM / 4;
+    if constexpr (input_pitch < bytes_per_key) {
+        // Stage 1.6 still consumes 64-byte slots. Widen only the survivors,
+        // split between the two RISCs, after the final positions are known.
+        if (begin == end) return;
+        noc_async_read_one_packet_set_state(get_noc_addr(keys), input_pitch);
+        // Load independent positions before issuing their dependent reads.
+        uint32_t j = begin;
+        for (; j + 4 <= end; j += 4) {
+            uint32_t pos[4];
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k) pos[k] = selected[j + k];
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k)
+                noc_async_read_one_packet_with_state(keys + pos[k] * input_pitch,
+                                                     output + (j + k) * bytes_per_key);
+        }
+        for (; j < end; ++j)
+            noc_async_read_one_packet_with_state(keys + selected[j] * input_pitch,
+                                                 output + j * bytes_per_key);
+        noc_async_read_barrier();
+        return;
+    }
     for (uint32_t next = begin; next < end;) {
         const uint32_t start = next++;
         const uint32_t first_key = selected[start];
@@ -471,11 +494,10 @@ __attribute__((noinline)) void run() {
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
     cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
-    // UNION_RECORDS remains unused until scoring and selection are complete.
-    // Borrow the same worker's allocation for a dense gather, never for CB storage.
+    // The input CB owns the dense bytes through selection. No intermediate
+    // gather buffer and no local copy for each input key.
     static_assert(WORKER_CAP == N);
-    const uint32_t gathered = COMPACT_STRIDE < 64 ?
-        get_write_ptr(SKV4_CB_UNION_RECORDS) : direct_base;
+    constexpr uint32_t page_bytes = 32 * COMPACT_STRIDE;
     f[2] = direct_base;
     // Publish scalar controls before the data pages. The compute kernel can
     // wait on CB25 while this NCRISC performs the bulk peer reads.
@@ -507,7 +529,7 @@ __attribute__((noinline)) void run() {
                            dest = a - lo, skip = (from * 4) & 15u;
             // One contiguous prefix transfer and one aligned ID read per span.
             noc_async_read(ip_peer(w, compactp + from * COMPACT_STRIDE),
-                           gathered + dest * COMPACT_STRIDE, take * COMPACT_STRIDE);
+                           direct_base + dest * COMPACT_STRIDE, take * COMPACT_STRIDE);
             noc_async_read(ip_peer(w, ip + (from * 4 & ~15u)), tp,
                            ((skip + take * 4 + 15) / 16) * 16);
             noc_async_read_barrier();
@@ -517,34 +539,17 @@ __attribute__((noinline)) void run() {
         }
     // The last partial page is contiguous. Fill it from the local zero page.
     if (active < publish_chunks * 32) {
-        for (uint32_t offset = active * 64; offset < publish_chunks * 2048;
+        for (uint32_t offset = active * COMPACT_STRIDE; offset < publish_chunks * page_bytes;
              offset += MEM_ZEROS_SIZE) {
-            const uint32_t left = publish_chunks * 2048 - offset;
+            const uint32_t left = publish_chunks * page_bytes - offset;
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), direct_base + offset,
                            left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
         }
         noc_async_read_barrier();
     }
-    if constexpr (COMPACT_STRIDE < 64) {
-        // The final partial tile has already had its inactive rows zeroed.
-        // Only widen the tile being published. The scorer can consume the
-        // first tile while NCRISC prepares subsequent ones.
-        noc_async_read_one_packet_set_state(ip_peer(worker, gathered), COMPACT_STRIDE);
-        for (uint32_t first_row = 0; first_row < publish_chunks * 32; first_row += 32) {
-            const uint32_t end = first_row + 32 < active ? first_row + 32 : active;
-            #pragma GCC unroll 8
-            for (uint32_t j = first_row; j < end; ++j)
-                noc_async_read_one_packet_with_state(gathered + j * COMPACT_STRIDE,
-                                                     direct_base + j * 64);
-            noc_async_read_barrier();
-            __sync_synchronize();
-            cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
-            if (!first_row) publish_peer_query(worker);
-        }
-    } else {
-        __sync_synchronize();
-        cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
-    }
+    __sync_synchronize();
+    cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
+    if constexpr (COMPACT_STRIDE < 64) publish_peer_query(worker);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_GATHER_E", 0);
     DeviceTimestampedData("SKV_DI_NATIVE_B", 0);
@@ -582,12 +587,13 @@ __attribute__((noinline)) void run() {
         // Debug-only mirror for the untimed replay verifier.  Production
         // keeps the direct CB25/CB7 handoff and compiles these T1 writes out.
         const uint32_t scorer_first = SLOT * CAP + worker * WORKER_CAP;
-        for (uint32_t chunk = 0; chunk < publish_chunks; ++chunk) {
-            const uint32_t logical = scorer_first * 64 + chunk * 2048;
-            noc_async_write(
-                direct_base + chunk * 2048,
-                get_noc_addr(logical / 4096, prefix) + logical % 4096,
-                2048);
+        // Mirror into the diagnostic's independent 64B slots only.
+        constexpr uint32_t step = COMPACT_STRIDE == 64 ? 32 : 1;
+        for (uint32_t j = 0; j < active; j += step) {
+            const uint32_t logical = (scorer_first + j) * 64;
+            noc_async_write(direct_base + j * COMPACT_STRIDE,
+                            get_noc_addr(logical / 4096, prefix) + logical % 4096,
+                            step * COMPACT_STRIDE);
         }
         for (uint32_t copied = 0; copied < active * 4;) {
             const uint32_t logical = scorer_first * 4 + copied;
@@ -959,6 +965,43 @@ void kernel_main() {
     )
 
 
+DENSE_PREFIX_UNPACK = r"""
+// Blackhole UInt32 unpack-to-Dst. Keep copy_tile's normal context switch and
+// destination semaphore. Only the row start and row length are nonstandard.
+inline void copy_prefix_to_dst() {
+#if SKV4_TILES < 8
+#ifdef TRISC_UNPACK
+    constexpr uint32_t words = SKV4_DIM / 16;
+    // ch0.Y advances Tile_x_dim words in L1. ch1.Y advances a full 16-word
+    // Dst row. compact_plane overwrites the inactive columns before use.
+    constexpr uint32_t inc_y = (1u << 6) | (1u << 2);
+    constexpr uint32_t row = TT_OP_UNPACR(SrcA, inc_y, 0, 0, 0, 1, 0,
+                                          p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(
+        words | (words << 16));
+    TTI_SETADCXX(p_setadc::UNP_A, words - 1, 0);
+    ckernel::ckernel_template rows(2, 16, row);
+    rows.program();
+    TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
+#endif
+#endif
+    copy_tile(SKV4_CB_PACKED_PREFIX, 0, 0);
+#if SKV4_TILES < 8
+#ifdef TRISC_UNPACK
+    // The following matmul programs its own MOP, but uses the canonical
+    // context widths and counters. Restore both input contexts first.
+    TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TTI_WRCFG(p_gpr_unpack::FACE_DIM_16x16, p_cfg::WRCFG_32b,
+              THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32);
+    TTI_SETADCXX(p_setadc::UNP_A, 255, 0);
+#endif
+#endif
+}
+"""
+
+
 def compute(*, profile, n, head_dim=256):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
@@ -984,6 +1027,9 @@ def compute(*, profile, n, head_dim=256):
 #include "sfpi.h"
 #include <cstdint>
 #include "api/compute/pack_untilize.h"
+"""
+            + DENSE_PREFIX_UNPACK
+            + r"""
 template<typename T> inline T s15_compute_0_arg(uint32_t i) { return get_arg_val<T>(SKV4_ARG_S15_RT_CHUNKS+i); }
 #define get_arg_val s15_compute_0_arg
 #ifdef TRISC_MATH
@@ -1025,7 +1071,7 @@ inline void expand_four() {
     constexpr uint32_t live = SKV4_EXPAND_TILES;
     cb_reserve_back(SKV4_CB_DECODED_KEYS,live);
     tile_regs_acquire();
-    copy_tile(SKV4_CB_PACKED_PREFIX,0,0);
+    copy_prefix_to_dst();
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,expand_four_planes,
         (FIRST),0,VectorMode::None));
     tile_regs_commit();

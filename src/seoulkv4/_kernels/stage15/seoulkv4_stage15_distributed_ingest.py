@@ -1,9 +1,9 @@
 """Complete distributed Stage1.5 input path, fused into scorer NCRISCs.
 
 Fetch workers compact prefix runs at D/4 bytes per key. Page owners gather
-bulk spans from those L1 buffers without another GDDR fetch. Narrow records
-are widened locally as each scorer tile is published. The scratch allocation
-keeps its 64-byte upper bound and the refinement handoff keeps its 64-byte ABI.
+bulk spans from those L1 buffers directly into the scorer's dense input CB.
+UNPACK maps each row to 16 Dst words. The selected prefix handoff and
+the debug mirror still use 64-byte slots.
 """
 
 import math

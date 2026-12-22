@@ -529,7 +529,7 @@ def build_direct(
     cb(
         CB.PACKED_PREFIX,
         tt.uint32,
-        2048,
+        32 * (dim // 4),
         n // 32,
         tile=tt.TileDescriptor(height=32, width=16),
     )
@@ -655,9 +655,9 @@ def build_direct(
         stage15_cluster_fetch_bytes=4
         * cluster_ingest["layouts"][0].get("prefix_bytes", 64),
         stage15_keys_per_packed_tile=32,
-        stage15_compact_query_tiles=8,
+        stage15_compact_query_tiles=dim // 32,
         stage15_aggregate_centering=False,
-        stage15_record_layout="narrow-key-major-v1",
+        stage15_record_layout="dense-key-major-v2",
         stage15_conversion_epoch=None,
         stage15_conversion_batch=1,
         stage15_early_compact=True,
@@ -686,5 +686,6 @@ def build_direct(
         persistent_tensor_count=3,
         snapshot_tensor_count=len(debug),
         scratch_bytes_per_core=scratch_bytes,
-        retained_input_bytes_per_core=n * (128 + 4),
+        # The dense input and token IDs stay live through local selection.
+        retained_input_bytes_per_core=n * (dim // 4 + 4),
     )
