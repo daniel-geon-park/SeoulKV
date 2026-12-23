@@ -88,7 +88,6 @@ def build_stage15(
     device,
     q15,
     prefix2,
-    candidates,
     cluster_ids,
     *,
     slots,
@@ -114,8 +113,6 @@ def build_stage15(
     """
     if posting_lists is None:
         raise ValueError("production Stage1.5 requires Stage-I posting lists")
-    if candidates is not None:
-        raise ValueError("cluster input must not also supply a token pool")
     if len(posting_lists) != slots or any(
         cell["context"] != context for cell in posting_lists
     ):
@@ -158,21 +155,12 @@ def build_stage15(
         posting_bound_fn=posting_bound_fn,
         scratch_in_dram=scratch_in_dram,
     )
-    prefix2, candidates, cluster_ids = (
-        ingest["prefix"],
-        ingest["ids"],
-        ingest["clusters"],
-    )
-
     from seoulkv4._kernels.stage15.seoulkv4_stage15_direct import build_direct
 
     scorer = build_direct(
         ttnn,
         device,
         q15,
-        prefix2,
-        candidates,
-        cluster_ids,
         groups=groups,
         slots=slots,
         context=context,

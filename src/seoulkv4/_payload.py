@@ -58,9 +58,7 @@ def build(cells, k, v):
     codec = _stage15_key_codec(k)
     planes = encode_planes(codec, 1, 4)
     prefix = planes.pop("prefix2_token").reshape(4, k.shape[1], k.shape[-1] // 4)
-    packs = [
-        pack_cluster_blocks(c, p, include_mates=True) for c, p in zip(cells, prefix)
-    ]
+    packs = [pack_cluster_blocks(c, p) for c, p in zip(cells, prefix)]
     # Store canonical E4M3 bytes, without retaining original BF16 K/V. Clamp
     # explicitly to match TT-Metal's saturating finite float8 conversion.
     records = torch.empty((4, 1, k.shape[1], k.shape[-1] * 2), dtype=torch.uint8)
@@ -126,6 +124,7 @@ def upload(tt, device, payload):
             {
                 "descriptors": tensor(p["descriptors"], tt.uint32),
                 "pages": tensor(p["pages"], tt.uint8, dram=True),
+                "token_rows": tensor(p["token_rows"], tt.uint8, dram=True),
             }
             for p in payload["postings"]
         ],
@@ -138,17 +137,11 @@ def upload(tt, device, payload):
 
 
 def reference_prefix(cells, payload):
-    """Explicit debug-only reconstruction from stored cluster blocks."""
-    from seoulkv4._native import posting_entries
-
+    """Expand the retrieval-only token table for a debug reference."""
     width = payload["kv8"].shape[-1] // 8
     out = torch.zeros(4, cells[0]["context"], width, dtype=torch.uint8)
-    for h, (cell, pack) in enumerate(zip(cells, payload["postings"])):
-        _, ids, _, _, starts = posting_entries(pack)
-        flat = pack["pages"].flatten()
-        # Bound the expanded indexing workspace for 128K+ explicit inspection.
-        for first in range(0, len(ids), 8192):
-            stop = first + 8192
-            at = starts[first:stop, None] + torch.arange(width)
-            out[h, ids[first:stop]] = flat[at]
+    for h, (cell, pack) in enumerate(zip(cells, payload["postings"], strict=True)):
+        lo, hi = cell["r0"], cell["r1"]
+        start = lo - pack["stats"]["first_token"]
+        out[h, lo:hi] = pack["token_rows"].view(-1, width)[start : start + hi - lo]
     return out

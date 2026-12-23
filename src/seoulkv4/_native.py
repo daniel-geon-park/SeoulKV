@@ -111,12 +111,7 @@ def posting_entries(pack):
     words = pack["pages"].flatten().view(torch.int32)
     values = words[starts // 4 + 2 * rank].long()
     mates = words[starts // 4 + 2 * rank + 1].long()
-    prefix_at = (
-        starts
-        + ((counts[owners] * 8 + 63) // 64) * 64
-        + rank * pack["stats"].get("prefix_bytes", 64)
-    )
-    return offsets, values, mates, owners, prefix_at
+    return offsets, values, mates, owners
 
 
 def inspect(spec, payload):
@@ -143,7 +138,7 @@ def inspect(spec, payload):
         fine_scale = fine.repeat_interleave(32)
         coarse_odd = (2 * upper.float() - 3).bfloat16()
         decoded = (fine_scale[:, None].float() * odd.float()).bfloat16()
-        offsets, values, _, _, _ = posting_entries(pack)
+        offsets, values, _, _ = posting_entries(pack)
         cells.append(
             dict(
                 **info.runtime(),

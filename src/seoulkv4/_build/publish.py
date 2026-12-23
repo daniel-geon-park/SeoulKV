@@ -111,6 +111,7 @@ def snapshot(tt, device, buffers, spec):
         dict(
             descriptors=allocate(block["descriptors"]),
             pages=allocate(block["pages"], pages=stats["pages"]),
+            token_rows=allocate(block["token_rows"]),
         )
         for block, stats in zip(buffers["postings"], spec.postings, strict=True)
     ]

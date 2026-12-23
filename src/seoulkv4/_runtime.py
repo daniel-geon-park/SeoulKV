@@ -57,9 +57,7 @@ def initialize(ttnn, device, q, index, args):
     stage1_state = stage1_live.prepare(
         ttnn, device, q, args, index=index, static_buffers=static
     )
-    stage15_candidates = stage1_state["candidates"]
-    candidates = stage15_candidates
-    stage15_lookup = None
+    candidates = stage1_state["candidates"]
     stage15_cluster_lookup = stage1_state["cluster_ids"]
 
     stage16_inputs = {
@@ -67,11 +65,8 @@ def initialize(ttnn, device, q, index, args):
         "residual4": static["residual4"],
         "prefix2": None,
     }
-    # Stage1.5 prefill duplicates upper bits into cluster blocks; do not
-    # upload or retain a second token-major GDDR copy.
     if args.skv4_debug_indices:
-        # Debug-only host reference. Production keeps the stage-start
-        # cluster gather in distributed L1.
+        # The host mirror is only needed to verify the live L1 rows.
         cells, payload = index._reference_bundle()
         prefix = _payload.reference_prefix(cells, payload)
         stage16_inputs["prefix2"] = prefix
@@ -90,7 +85,6 @@ def initialize(ttnn, device, q, index, args):
         device,
         stage16_inputs["q15"],
         stage16_inputs["prefix2"],
-        stage15_lookup,
         stage15_cluster_lookup,
         slots=slots,
         context=context,
@@ -248,7 +242,7 @@ def metadata(state):
             "stage2",
             "sparse_attention",
         ],
-        "stage15_input": "cluster IDs/counts from merged fine; Stage1.5 fetches spill2 cluster blocks then deduplicates tokens",
+        "stage15_input": "cluster IDs/counts from Fine; deduplicate token/mate headers before reading prefix rows",
         "stage15_cluster_ingest": {
             "owner": "stage1.5",
             "spill": 2,
@@ -260,6 +254,8 @@ def metadata(state):
             "status": state["selector15"].get("cluster_ingest_status"),
             "dedup": "local spill2 mate ownership with selected-cluster bitmap; first-occurrence order",
             "key_prefix_bytes": state["head_dim"] // 4,
+            "prefix_block_rows": state["selector15"]["stage15_prefix_block_rows"],
+            "prefix_fetch_bytes": state["selector15"]["stage15_prefix_fetch_bytes"],
             "internal_l1_page_bytes": (
                 state["selector15"]["cluster_ingest"]["prefix_page_bytes"]
                 if scratch_tier == "L1"
@@ -271,16 +267,17 @@ def metadata(state):
             "ingest_workers_per_cell": state["selector15"]["cluster_ingest"].get(
                 "workers_per_cell"
             ),
-            "ingest_handoff": "distributed in-place compaction; bulk L1 spans to disjoint4KiB page owners",
-            "gddr_request": "one contiguous block per nonempty cluster, IDs plus duplicated prefixes",
+            "ingest_handoff": "bulk ID spans to scorers, token-major prefix delivery to packed input CB",
+            "gddr_request": "one metadata block per nonempty cluster, one prefix block per run per scorer",
             "status_columns": [
                 "unique_keys",
                 "error",
                 "postings",
                 "clusters",
                 "prefix_bytes",
-                "block_read_bytes",
-                "block_requests",
+                "metadata_read_bytes",
+                "metadata_requests",
+                "start_low", "start_high", "end_low", "end_high", "prefix_requests",
             ],
             "cluster_layout": state["selector15"]["cluster_ingest"]["layouts"],
             "input_prefix_verified": state["selector15"]["cluster_ingest"].get(

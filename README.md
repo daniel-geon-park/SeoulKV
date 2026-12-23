@@ -82,12 +82,18 @@ multiples of 16 between 16 and 512, bounded by the centroid count. The default
 is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;
 a small or concentrated cache can need a larger probe budget.
 
-`dump(path)` saves a complete NPZ without the original K/V. Torch-built indexes
-use version 7. Device-built indexes use version 6 and record the centroid packing
-layout alongside the native buffers. Exporting a device index synchronizes and
-reads back its static buffers. `load()` also accepts older complete indexes and
-reorders their two-bit centroid data once, without reclustering. Older Stage-I-only files require explicit conversion
-with `SeoulKV4Index.from_legacy(path, k, v)`.
+Stage 1.5 stores a token ID and its other cluster ID in each posting. The
+two memberships share a single 2-bit key prefix. After deduplication each
+worker reads four consecutive tokens per GDDR request and selects the rows
+it needs in local SRAM. At head dimension 256 each request is 256 bytes.
+
+`dump(path)` writes a complete NPZ without the original K/V. Torch-built
+indexes use version 10 and device-built indexes use version 11. Both record
+the head dimension and posting layout. Device export synchronizes and reads
+back the static buffers. `load()` converts complete versions 5–9 in memory
+without reclustering or modifying the file. Save the converted index once
+to skip conversion on future loads. For Stage-I-only archives use
+`SeoulKV4Index.from_legacy(path, k, v)`.
 
 A CPU-resident index uploads static buffers once on first use, or explicitly with
 `index.to(device)`. Sequential attention instances on that device reuse them.

@@ -1,9 +1,9 @@
-"""Version-six native index archives, independent of TTNN and original K/V."""
+"""Versioned native index archives, independent of TTNN and original K/V."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
-from os import replace
+from os import replace as atomic_replace
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -17,14 +17,15 @@ from seoulkv4._codecs.complete import (
     interleave_legacy_centroids,
 )
 from seoulkv4._spec import CellSpec, IndexSpec
-from seoulkv4._native import posting_bounds, posting_entries
+from seoulkv4._native import posting_bounds
+from seoulkv4._codecs.postings import restore_postings
+from seoulkv4._kernels.common.seoulkv4_cluster_blocks import POSTING_LAYOUT
 
-VERSION = 6
-COMPACT = 9
+VERSION = 11
 RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
 
 
-def validate(spec, payload):
+def validate(spec, payload, *, legacy=False):
     if (
         len(spec.cells) != 4
         or len(spec.postings) != 4
@@ -126,56 +127,12 @@ def validate(spec, payload):
         ):
             if not torch.isfinite(x).all() or (x < 0).any():
                 raise ValueError("invalid centroid scales/norms")
-        if set(pack) != {"descriptors", "pages", "stats"} or pack["stats"] != stats:
+        if pack["stats"] != stats:
             raise ValueError("invalid posting manifest")
-        page_bytes, pages = stats["page_bytes"], stats["pages"]
-        if (
-            type(page_bytes) is not int
-            or page_bytes < 16384
-            or page_bytes % 64
-            or type(pages) is not int
-            or pages < 1
-        ):
-            raise ValueError("invalid native pages")
-        tensor(pack["descriptors"], (nc // 4, 16), torch.int32)
-        tensor(pack["pages"], (pages, page_bytes), torch.uint8)
-        d = pack["descriptors"].reshape(-1, 4).long()
-        count, size = d[:, 2], d[:, 3]
-        if (
-            (d < 0).any()
-            or (d[:, 0] >= pages).any()
-            or (d[:, 1] % 64).any()
-            or (d[:, 1] + size > page_bytes).any()
-            or not torch.equal(
-                size,
-                ((8 * count + 63) // 64) * 64 + ((count * (dim // 4) + 63) // 64) * 64,
-            )
-            or int(count.sum()) != 2 * (info.r1 - info.r0)
-        ):
-            raise ValueError("invalid native posting descriptors")
-        if stats.get("prefix_bytes", 64) != dim // 4:
-            raise ValueError("posting width mismatch")
-        linear = d[:, 0] * page_bytes + d[:, 1]
-        if (linear[1:] < linear[:-1] + size[:-1]).any():
-            raise ValueError("overlapping posting blocks")
-        _, values, mates, owners, _ = posting_entries(pack)
-        if (
-            (values < info.r0).any()
-            or (values >= info.r1).any()
-            or (mates < 0).any()
-            or (mates >= nc).any()
-            or (mates == owners).any()
-        ):
-            raise ValueError("invalid posting membership/mate")
-        order = values.argsort(stable=True)
-        pairs = order.reshape(-1, 2)
-        if (
-            not torch.equal(values[pairs[:, 0]], torch.arange(info.r0, info.r1))
-            or not torch.equal(values[pairs[:, 0]], values[pairs[:, 1]])
-            or not torch.equal(mates[pairs[:, 0]], owners[pairs[:, 1]])
-            or not torch.equal(mates[pairs[:, 1]], owners[pairs[:, 0]])
-        ):
-            raise ValueError("invalid spill-2 pairing")
+        restored = restore_postings(pack, info, dim // 4, legacy=legacy)
+        if legacy:
+            pack.clear()
+            pack.update(restored)
         tensor(bounds, (33, 16), torch.int32)
         if not torch.equal(bounds, posting_bounds(pack)):
             raise ValueError("invalid posting allocation bounds")
@@ -185,14 +142,13 @@ def dump(path, spec, payload):
     validate(spec, payload)
     arrays = {}
     meta = dict(
-        version=VERSION if spec.head_dim == 256 else COMPACT,
+        version=VERSION,
+        posting_layout=POSTING_LAYOUT,
         layout=LAYOUT,
         record_codec=RECORD_CODEC,
         spec=asdict(spec),
         payload=_flatten(payload, arrays),
     )
-    if spec.head_dim == 256:
-        meta["spec"].pop("head_dim")
     arrays["metadata"] = np.array(json.dumps(meta))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +159,7 @@ def dump(path, spec, payload):
         ) as f:
             temp = Path(f.name)
             np.savez(f, **arrays)
-        replace(temp, path)
+        atomic_replace(temp, path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
@@ -214,21 +170,28 @@ def load(path):
         with np.load(path, allow_pickle=False) as archive:
             meta = json.loads(str(archive["metadata"]))
             if (
-                meta.get("version") not in (VERSION, COMPACT)
+                meta.get("version") not in (6, 9, VERSION)
                 or meta.get("record_codec") != RECORD_CODEC
                 or meta.get("layout") not in (LAYOUT, LEGACY_CENTROID_LAYOUT)
             ):
                 raise ValueError("unsupported native index format")
+            legacy = meta["version"] != VERSION
+            if not legacy and meta.get("posting_layout") != POSTING_LAYOUT:
+                raise ValueError("unsupported posting layout")
             raw = meta["spec"]
             spec = IndexSpec(
                 tuple(CellSpec(**c) for c in raw["cells"]),
                 tuple(raw["postings"]),
                 raw["backend"],
                 raw.get("seed"),
-                raw["head_dim"] if meta["version"] == COMPACT else 256,
+                raw["head_dim"] if meta["version"] != 6 else 256,
             )
             payload = _restore(meta["payload"], archive)
-        validate(spec, payload)
+        validate(spec, payload, legacy=legacy)
+        if legacy:
+            spec = replace(
+                spec, postings=tuple(p["stats"] for p in payload["postings"])
+            )
         if meta["layout"] == LEGACY_CENTROID_LAYOUT:
             interleave_legacy_centroids(payload)
         return spec, payload

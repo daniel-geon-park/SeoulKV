@@ -1,25 +1,14 @@
-"""Complete distributed Stage1.5 input path, fused into scorer NCRISCs.
+"""Metadata-only postings and a token table for the fused Stage 1.5 scorer.
 
-Fetch workers compact prefix runs at D/4 bytes per key. Page owners gather
-bulk spans from those L1 buffers directly into the scorer's dense input CB.
-UNPACK maps each row to 16 Dst words. The selected prefix handoff and
-the debug mirror still use 64-byte slots.
+Fine hands off cluster IDs. The same fused program deduplicates IDs and
+reads one aligned four-token page per adjacent run on each scorer.
 """
 
 import math
 
 import torch
-from seoulkv4._kernels.stage15.abi import StandaloneIngestSemaphore as SEM
 
-from seoulkv4._kernels.stage15.abi import (
-    INGEST_CT,
-    INGEST_INPUT,
-    StandaloneIngestCB,
-    ingest_runtime,
-)
-from seoulkv4._kernels.codegen import stage15 as source_codegen
-
-from seoulkv4._kernels.common.seoulkv4_cluster_blocks import pack_cluster_blocks
+from seoulkv4._kernels.stage15.abi import ingest_abi
 
 
 def balanced_worker_ranges(unique, workers, capacity):
@@ -64,13 +53,8 @@ def posting_bound(offsets, selected_clusters):
 
 def layout(nc, fw, capacity, workers, block, *, posting_capacity=None):
     local = math.ceil((fw - 16) / workers)
-    # A cluster block includes 8B of token/mate metadata per 64B prefix.
-    # Even with aligned metadata, floor(block/72) bounds the posting count.
-    idcap = (
-        local * (block // (64 + 2 * 4))
-        if posting_capacity is None
-        else posting_capacity
-    )
+    # The block contains only token/mate pairs.
+    idcap = local * (block // 8) if posting_capacity is None else posting_capacity
     idbytes = math.ceil(idcap * 4 / 64) * 64
     mw = math.ceil(math.ceil(nc / 32) / (workers * 16)) * 16
     own = math.ceil((capacity // 64) / workers) * 64
@@ -79,7 +63,6 @@ def layout(nc, fw, capacity, workers, block, *, posting_capacity=None):
         fw * 4
         + local * 64
         + local * block
-        + idcap * 64
         + idbytes
         + mw * workers * 4
         + workers * 32
@@ -105,8 +88,6 @@ def build(
     posting_bound_fn=None,
     scratch_in_dram=False,
 ):
-    from seoulkv4._kernels.topk.tt_topk_large_fixed import _ranges
-
     if capacity <= 0 or capacity % 64:
         raise ValueError("capacity must be a positive multiple of64")
     if len(cells) != len(groups) or len(cells) != len(cluster_ids):
@@ -124,20 +105,15 @@ def build(
         if token_prefix is None
         else token_prefix.reshape(len(cells), cells[0]["context"], -1)
     )
-    if prepacked is None:
-        if host is None or host.device.type != "cpu":
-            raise ValueError("prefill prefixes must be CPU tensors")
-        packs = [
-            pack_cluster_blocks(c, p, include_mates=True) for c, p in zip(cells, host)
-        ]
-    else:
-        packs = prepacked
-        if (
-            len(packs) != len(cells)
-            or device_blocks is None
-            or len(device_blocks) != len(cells)
-        ):
-            raise ValueError("precomputed posting blocks must match the index cells")
+    if (
+        prepacked is None
+        or device_blocks is None
+        or len(prepacked) != len(cells)
+        or len(device_blocks) != len(cells)
+        or any("token_rows" not in row for row in device_blocks)
+    ):
+        raise ValueError("expected metadata and a token prefix table per cell")
+    packs = prepacked
     specs = []
     for slot, (c, h, g, pack) in enumerate(zip(cells, cluster_ids, groups, packs)):
         if not g:
@@ -178,8 +154,9 @@ def build(
             tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
         )
 
-    ids = alloc(slots * capacity // 16, 16, tt.uint32)
-    prefix = alloc(slots * capacity // 64, 4096, tt.uint8)
+    runtime_abi, compile_abi = ingest_abi(diagnostics)
+    ids = alloc(slots * capacity // 16, 16, tt.uint32) if diagnostics else None
+    prefix = alloc(slots * capacity // 64, 4096, tt.uint8) if diagnostics else None
     status = tt.from_torch(
         torch.zeros(slots, 16, dtype=torch.int32),
         device=device,
@@ -187,53 +164,26 @@ def build(
         layout=tt.ROW_MAJOR_LAYOUT,
         memory_config=tt.L1_MEMORY_CONFIG,
     )
-    clusters = tt.from_torch(
-        torch.arange(capacity // 4)
-        .int()
-        .expand(slots, -1)
-        .contiguous()
-        .reshape(-1, 16),
-        device=device,
-        dtype=tt.uint32,
-        layout=tt.ROW_MAJOR_LAYOUT,
-        memory_config=tt.L1_MEMORY_CONFIG,
-    )
-    storage = [ids, prefix, status, clusters]
+    storage = [status]
+    if diagnostics:
+        storage.extend([ids, prefix])
     parts = []
-    kernels = []
-    cbs = []
     for slot, (c, h, g, pack, spec) in enumerate(
         zip(cells, cluster_ids, groups, packs, specs)
     ):
         fw, block, local, scratch, posting_capacity = spec
         st = pack["stats"]
-        d = (
-            device_blocks[slot]["descriptors"]
-            if device_blocks is not None
-            else tt.from_torch(
-                pack["descriptors"],
-                device=device,
-                dtype=tt.uint32,
-                layout=tt.ROW_MAJOR_LAYOUT,
-                memory_config=tt.L1_MEMORY_CONFIG,
-            )
-        )
-        b = (
-            device_blocks[slot]["pages"]
-            if device_blocks is not None
-            else tt.from_torch(
-                pack["pages"],
-                device=device,
-                dtype=tt.uint8,
-                layout=tt.ROW_MAJOR_LAYOUT,
-                memory_config=tt.DRAM_MEMORY_CONFIG,
-            )
-        )
-        io = [h, d, b, ids, prefix, status]
+        row = device_blocks[slot]
+        d, b, table = row["descriptors"], row["pages"], row["token_rows"]
+        io = [h, d, b, status, table]
+        if diagnostics:
+            io.extend([ids, prefix])
         posting = dict(
             nc=(c["ncentroids"] if "ncentroids" in c else len(c["offsets"]) - 1),
             context=c["context"],
             pages=st["pages"],
+            first_token=st["first_token"],
+            row_count=st["token_rows"],
             block_bytes=block,
             posting_capacity=posting_capacity,
         )
@@ -245,12 +195,10 @@ def build(
             page_bytes=st["page_bytes"],
             workers=len(g),
             local=local,
-            diagnostics=int(diagnostics),
-            direct_cb=1,
         )
-        named_tensors = dict(zip(INGEST_CT.tensors, io))
-        constants = INGEST_CT.scalars.pack(**scalar_fields)
-        ct = INGEST_CT.pack(tt, tensors=named_tensors, **scalar_fields)
+        named_tensors = dict(zip(compile_abi.tensors, io))
+        constants = compile_abi.scalars.pack(**scalar_fields)
+        ct = compile_abi.pack(tt, tensors=named_tensors, **scalar_fields)
         input_fields = {
             name: tensor.buffer_address() for name, tensor in named_tensors.items()
         }
@@ -261,83 +209,34 @@ def build(
                 constants=constants,
                 compile=ct,
                 tensors=named_tensors,
-                input_args=INGEST_INPUT.pack(**input_fields),
+                input_args=runtime_abi.pack(**input_fields),
                 scratch=scratch,
             )
         )
-        storage.extend([d, b])
-        rt = tt.RuntimeArgs()
-        physical = [device.worker_core_from_logical_core(tt.CoreCoord(*p)) for p in g]
-        peers = [v for p in physical for v in (p.x, p.y)]
-        runtime_abi = ingest_runtime(len(g))
-        for w, (x, y) in enumerate(g):
-            rt[x][y] = runtime_abi.pack(
-                **input_fields,
-                worker=w,
-                peers=peers,
-            )
-        cores = _ranges(tt, g)
-        kernels.append(
-            tt.KernelDescriptor(
-                kernel_source=source_codegen.ingest(
-                    semaphore=SEM.INGEST_JOIN, prefix_bytes=st.get("prefix_bytes", 64)
-                ),
-                source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=cores,
-                compile_time_args=ct,
-                runtime_args=rt,
-                config=tt.ReaderConfigDescriptor(),
-            )
+        storage.extend([d, b, table])
+    live_descriptors = slots
+    if scratch_in_dram:
+        live_descriptors = sum(
+            tt.get_memory_config(p["tensors"]["descriptors"]).buffer_type
+            == tt.BufferType.L1
+            for p in parts
         )
-        cbs.append(
-            tt.CBDescriptor(
-                total_size=scratch,
-                core_ranges=cores,
-                format_descriptors=[
-                    tt.CBFormatDescriptor(
-                        buffer_index=StandaloneIngestCB.INGEST_WORKSPACE,
-                        data_format=tt.uint8,
-                        page_size=scratch,
-                    )
-                ],
-            )
-        )
-    allcores = _ranges(tt, [p for g in groups for p in g])
-    desc = tt.ProgramDescriptor(
-        kernels=kernels,
-        cbs=cbs,
-        semaphores=[
-            tt.SemaphoreDescriptor(id=i, core_ranges=allcores, initial_value=0)
-            for i in SEM
-        ],
-    )
-    io = [t for p in parts for t in p["io"]]
     return dict(
         kind="distributed",
-        run=lambda: tt.generic_op(io, desc),
-        descriptor=desc,
         ids=ids,
         prefix=prefix,
         counts=status,
-        clusters=clusters,
         storage=storage,
         input_clusters=cluster_ids,
         program_count=1,
         capacity=capacity,
-        internal_l1_tensor_count=(
-            2
-            + sum(
-                tt.get_memory_config(part["tensors"]["descriptors"]).buffer_type
-                == tt.BufferType.L1
-                for part in parts
-            )
-            if scratch_in_dram
-            else 4 + slots
-        ),
+        internal_l1_tensor_count=1
+        + live_descriptors
+        + 2 * int(diagnostics and not scratch_in_dram),
         layouts=[p["stats"] for p in packs],
         host_prefix=host,
         parts=parts,
-        prefix_page_bytes=4096,
+        prefix_page_bytes=4096 if diagnostics else 0,
         workers_per_cell=[len(g) for g in groups],
         scorer_layout="fixed-worker-live-prefix-v1",
         prefix_layout="narrow-key-major-v1",

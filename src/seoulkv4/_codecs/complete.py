@@ -11,6 +11,9 @@ import torch
 
 from seoulkv4._codecs.index import COMPLETE_VERSION as VERSION
 from seoulkv4._codecs.index import _archive_arrays, load_index
+from seoulkv4._codecs.postings import restore_postings
+from seoulkv4._kernels.common.seoulkv4_cluster_blocks import POSTING_LAYOUT
+from seoulkv4._spec import IndexSpec, validate_dim
 
 CENTROID_LAYOUT = "blackhole-native-group32-interleaved-v2"
 LEGACY_CENTROID_LAYOUT = "blackhole-native-group32-v1"
@@ -65,16 +68,10 @@ def _restore(value, archive):
     return value
 
 
-COMPACT = 8
-
-
 def dump(path, cells, metadata, payload):
     dim = cells[0]["centroids"].shape[-1]
-    if dim != 256:
-        metadata = dict(metadata, head_dim=dim)
-    arrays = _archive_arrays(
-        cells, metadata, version=VERSION if dim == 256 else COMPACT
-    )
+    metadata = dict(metadata, head_dim=dim, posting_layout=POSTING_LAYOUT)
+    arrays = _archive_arrays(cells, metadata, version=VERSION)
     meta = json.loads(str(arrays["metadata"]))
     meta["payload"] = _flatten(payload, arrays)
     meta["record_codec"] = "fp8-e4m3fn-ftz-saturate-v1"
@@ -105,14 +102,23 @@ def load(path):
         if (meta.get("version"), meta.get("layout")) not in (
             (5, None),
             (VERSION, CENTROID_LAYOUT),
-            (COMPACT, CENTROID_LAYOUT),
+            (7, CENTROID_LAYOUT),
+            (8, CENTROID_LAYOUT),
         ) or meta.get("record_codec") != "fp8-e4m3fn-ftz-saturate-v1":
             raise ValueError("unsupported complete index format")
         payload = _restore(meta["payload"], archive)
         if meta["version"] == 5:
             interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
-    dim = meta.get("head_dim") if meta["version"] == COMPACT else 256
-    if any(c["centroids"].shape[-1] != dim for c in cells):
+    dim = validate_dim(meta.get("head_dim") if meta["version"] in (8, VERSION) else 256)
+    if len(cells) != 4 or any(c["centroids"].shape[-1] != dim for c in cells):
         raise ValueError("complete archive head dimension mismatch")
+    legacy = meta["version"] != VERSION
+    if not legacy and meta.get("posting_layout") != POSTING_LAYOUT:
+        raise ValueError("unsupported posting layout")
+    spec = IndexSpec.from_host(cells, payload)
+    payload["postings"] = [
+        restore_postings(pack, info, dim // 4, legacy=legacy, csr=cell)
+        for pack, info, cell in zip(payload["postings"], spec.cells, cells, strict=True)
+    ]
     return cells, meta, payload

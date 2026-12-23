@@ -115,7 +115,7 @@ class SeoulKV4Index:
         self._bound_cache = {}
         self._build_report = None
         self._inspection = None
-        self._format_version = complete.VERSION if d == 256 else complete.COMPACT
+        self._format_version = complete.VERSION
         self._borrowers = 0
         self._append_owner = False
         self._closed = False
@@ -147,7 +147,7 @@ class SeoulKV4Index:
         obj._bound_cache = {}
         obj._build_report = None
         obj._inspection = None
-        obj._format_version = native.VERSION if spec.head_dim == 256 else native.COMPACT
+        obj._format_version = native.VERSION
         obj._borrowers = 0
         obj._append_owner = False
         obj._closed = False
@@ -167,7 +167,7 @@ class SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
         with np.load(path, allow_pickle=False) as archive:
             version = json.loads(str(archive["metadata"])).get("version")
-        if version in (native.VERSION, native.COMPACT):
+        if version in (6, 9, native.VERSION):
             spec, payload = native.load(path)
             if nprobe is not None:
                 probes = _probe_counts(nprobe, min(c.ncentroids for c in spec.cells))
@@ -215,7 +215,7 @@ class SeoulKV4Index:
     def dump(self, path: str | Path) -> None:
         """Save all summaries and FP8 K/V, without requiring original inputs."""
         self._require_open()
-        if self._format_version in (native.VERSION, native.COMPACT):
+        if self._format_version == native.VERSION:
             native.dump(path, self._spec, self._host_payload())
             return
         complete.dump(

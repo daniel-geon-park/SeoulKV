@@ -13,7 +13,7 @@ from seoulkv4._spec import HEAD_DIMS
 
 VERSION = 3
 _INDEX_VERSION = 4
-COMPLETE_VERSION = 7
+COMPLETE_VERSION = 10
 GROUP_SCALE_SIZE = 32
 GROUP_SCALE_CODEC = "group-scale-32-v1"
 QUERY_FIELDS = frozenset({"q", "query_hash", "coarse_ids", "head_mask"})
@@ -134,7 +134,7 @@ def _load_archive(path, *, allow_index):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["metadata"]))
         version = meta["version"]
-        if version not in (1, 2, VERSION, _INDEX_VERSION, 5, COMPLETE_VERSION, 8):
+        if version not in (1, 2, VERSION, _INDEX_VERSION, 5, 7, 8, COMPLETE_VERSION):
             raise ValueError("unsupported Stage-I fixture version")
         static = version >= _INDEX_VERSION
         if static and not allow_index:

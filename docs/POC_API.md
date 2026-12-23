@@ -118,6 +118,12 @@ class SeoulKV4Index:
   omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
   rejected. Both paths construct all key planes, posting blocks, centroid
   layouts, FP32 scales and FP8 `[V|K]` records. No original K/V is retained.
+  Each spill-2 posting stores only a pair of 32-bit IDs for the token and
+  its other cluster. Each list occupies a multiple of 64 bytes. A separate
+  table holds one D/4-byte prefix per retrieval token. Blocks start on
+  absolute token IDs divisible by four. Rows outside the retrieval range
+  in the first and last blocks are zero. The NCRISC reader gathers a block
+  once per consecutive run on a worker and copies selected rows into CB25.
   On device, Q scaling uses 64 pages of 256 bytes. Each page contains
   four query rows of a 16-column face. Query preparation scatters those
   pages into its existing tile buffers while computing query norms.
@@ -139,7 +145,9 @@ class SeoulKV4Index:
   count. Each execution checks that the key pool fits Stage 1.5 capacity and
   contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
   does not supply enough candidates; budgets are never silently reduced.
-- `dump(path)` saves a complete NPZ (Torch version 7, native version 6): context, head order, zones,
+- `dump(path)` saves a complete NPZ (Torch version 10, native version 11).
+  Both formats record the head dimension and posting layout
+  `spill2-metadata-token4-v1`. The archive includes context, head order, zones,
   centroid/posting summaries, key planes, scale tiles and quantized FP8 K/V.
   Payload arrays carry SHA-256 checksums. Queries, execution workspace and
   device addresses are excluded. Native export explicitly reads device buffers
@@ -147,10 +155,11 @@ class SeoulKV4Index:
   absent in TT-built files; payload checksums are still mandatory. FP8 uses the pinned TT-Metal E4M3 codec:
   saturation at 448, input-subnormal flush to signed zero and nearest-even
   rounding. The stored FP8 bytes are not re-quantized from original K/V at run.
-- `load(path)` accepts versions 5–7 and restores a complete artifact without clustering or original K/V.
+- `load(path)` accepts versions 5–11 and restores a complete artifact without clustering or original K/V.
   The current layout interleaves two Coarse pages in each word and orders the Fine
-  residual plane to match. The Coarse plane still takes 64 bytes per centroid.
-  Older complete files are repacked once on load after checksum verification.
+  residual plane to match. The Coarse plane takes D/4 bytes per centroid.
+  The loader checks payload checksums and validates both copies of each
+  legacy prefix before repacking versions 5–9. Conflicting copies are rejected.
   Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
   convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
   and builds the missing payloads without rerunning clustering.

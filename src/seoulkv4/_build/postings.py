@@ -1,9 +1,13 @@
-"""Device spill-2 CSR, mate records and next-fit cluster prefix blocks."""
+"""Device spill-2 CSR, mate records and next-fit metadata pages and token-major prefixes."""
 
 from dataclasses import dataclass
 
 from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control
 from seoulkv4._build.kmeans import jobs
+from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
+    PREFIX_BLOCK_ROWS,
+    posting_stats,
+)
 
 HISTOGRAM_BATCH = 16
 HISTO = r"""
@@ -108,7 +112,7 @@ for(uint32_t c=0;c<nc;++c) {
     const uint32_t run=count[c];
     off[c]=total;
     total+=run;
-    uint32_t bytes=((run*8+63)/64)*64+((run*get_compile_time_arg_val(BUILD_CT_PLANE)+63)/64)*64;
+    uint32_t bytes=((run*8+63)/64)*64;
     if(run>max_count)max_count=run;
     if(bytes>max_block)max_block=bytes;
     sum_block+=bytes;
@@ -124,7 +128,7 @@ if(total!=2*n)error|=2;
 noc_async_write(base+65536+nc*4,get_noc_addr(0,offsets),(nc+16)*4);
 uint32_t page_bytes=max_block>16384?max_block:16384,page=0,at=0;
 for(uint32_t c=0;c<nc;++c) {
-    uint32_t num=count[c],bytes=((num*8+63)/64)*64+((num*get_compile_time_arg_val(BUILD_CT_PLANE)+63)/64)*64;
+    uint32_t num=count[c],bytes=((num*8+63)/64)*64;
     if(at+bytes>page_bytes){++page;at=0;}
     uint32_t j=(c%4)*4;packet[j]=page;packet[j+1]=at;packet[j+2]=num;packet[j+3]=bytes;at+=bytes;
     if(c%4==3){noc_async_write(temp,get_noc_addr(c/4,descriptors),64);noc_async_write_barrier();}
@@ -146,9 +150,9 @@ noc_async_write(temp,get_noc_addr(0,status),64);noc_async_write_barrier();
 """
 
 PAGE_BYTES = 16384
-# 128K has ~1,240 live pages per head on the reference input. Leave
-# headroom without making unused workspace pages part of an index.
-PAGE_LIMIT = 1536
+# At 128K, 2*n records plus at most 56B of alignment per list are
+# <4 MiB per head. Next-fit uses at most twice that many 16KiB pages.
+PAGE_LIMIT = 512
 
 GUARD = r"""
 #ifdef BUILD_RT_STATUS
@@ -204,7 +208,7 @@ noc_async_write_barrier();
 COPY = (
     GUARD
     + r"""
-const uint32_t page_bytes=get_compile_time_arg_val(BUILD_CT_PAGE_BYTES),context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
+const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t head=get_compile_time_arg_val(BUILD_CT_HEAD),base=get_write_ptr(BUILD_SCRATCH);
 auto desc=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto off=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
@@ -220,12 +224,37 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
         for(uint32_t k=0;k<8 && j+k<n;++k){noc_async_read(get_noc_addr(start+j+k,entries),base+128,64);noc_async_read_barrier();packet[k*2]=entry[0];packet[k*2+1]=entry[1];}
         noc_async_write(base+192,get_noc_addr(page,pages)+at+j*8,64);noc_async_write_barrier();
     }
-    uint32_t prefix_at=at+((n*8+63)/64)*64;
-    for(uint32_t j=0;j<n;++j) {
-        noc_async_read(get_noc_addr(start+j,entries),base+128,64);noc_async_read_barrier();
-        noc_async_read(get_noc_addr(head*context+entry[0],prefix),base+256,64);noc_async_read_barrier();
-        noc_async_write(base+256,get_noc_addr(page,pages)+prefix_at+j*get_compile_time_arg_val(BUILD_CT_PLANE),get_compile_time_arg_val(BUILD_CT_PLANE));noc_async_write_barrier();
+}
+
+// One physical prefix per retrieval token. Reads are 64-byte aligned
+// even for D=128/192. Compact short rows in place before a whole-block write.
+constexpr uint32_t rows = get_compile_time_arg_val(BUILD_CT_BLOCK_ROWS);
+constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_PLANE);
+constexpr uint32_t begin = get_compile_time_arg_val(BUILD_CT_R0);
+constexpr uint32_t end = begin + get_compile_time_arg_val(BUILD_CT_N);
+constexpr uint32_t origin = begin - begin % rows;
+constexpr uint32_t batch = 8;
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_BLOCK_END);
+for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_BLOCK_BEGIN); b < last; b += batch) {
+    const uint32_t count = last - b < batch ? last - b : batch;
+    for (uint32_t i = 0; i < count * rows; ++i) {
+        const uint32_t token = origin + b * rows + i;
+        const auto src = token >= begin && token < end
+            ? get_noc_addr(head * context + token, prefix) : get_noc_addr(MEM_ZEROS_BASE);
+        noc_async_read(src, base + i * 64, 64);
     }
+    noc_async_read_barrier();
+    auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = i * rows * 64;
+        if constexpr (width < 64) {
+            for (uint32_t j = 1; j < rows; ++j)
+                for (uint32_t k = 0; k < width / 4; ++k)
+                    words[at/4 + j * (width/4) + k] = words[at/4 + j * 16 + k];
+        }
+        noc_async_write(base + at, get_noc_addr(b + i, token_rows), rows * width);
+    }
+    noc_async_write_barrier();
 }
 """
 )
@@ -333,18 +362,18 @@ def build(
             status=64,
         ),
         queue=queue,
-        scalars=dict(nc=nc, workers=nw, n=n, plane=dim // 4),
+        scalars=dict(nc=nc, workers=nw, n=n),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
     if queue is None:
         stat = read_control(tt, status, 16)
-        stats = manifest(nc, stat, dim)
+        stats = manifest(nc, stat, dim, r0=r0)
         page_bytes, npages, total = stat[3:6]
         guard, guard_pages, limits = {}, {}, {}
     else:
         page_bytes, npages, total = PAGE_BYTES, PAGE_LIMIT, 2 * n
-        stats = queue.postings(status, nc, total, dim)
+        stats = queue.postings(status, nc, total, dim, r0=r0)
         guard, guard_pages = dict(status=status), dict(status=64)
         limits = dict(fixed_bytes=page_bytes, limit=npages)
     entries = allocate(tt, device, total, 16, tt.uint32)
@@ -382,6 +411,9 @@ def build(
         scalars=dict(page_bytes=page_bytes),
         jobs=jobs(device, npages, workers=grid.x * grid.y if queue else None),
     )
+    blocks = (r0 % PREFIX_BLOCK_ROWS + n + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
+    row_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
+    token_rows = allocate(tt, device, blocks, row_bytes, tt.uint8)
     launch(
         tt,
         device,
@@ -391,6 +423,7 @@ def build(
             offsets=offsets,
             entries=entries,
             prefix=prefix,
+            token_rows=token_rows,
             pages=pages,
             **guard,
         ),
@@ -399,36 +432,48 @@ def build(
             offsets=(nc + 16) * 4,
             entries=64,
             prefix=64,
+            token_rows=row_bytes,
             pages=page_bytes,
             **guard_pages,
         ),
         queue=queue,
         scalars=dict(
-            page_bytes=page_bytes, context=context, head=head, plane=dim // 4, **limits
+            context=context,
+            head=head,
+            plane=dim // 4,
+            r0=r0,
+            n=n,
+            block_rows=PREFIX_BLOCK_ROWS,
+            **limits,
         ),
-        jobs=jobs(device, nc),
+        jobs=[
+            dict(
+                j,
+                block_begin=blocks * j["first"] // nc,
+                block_end=blocks * j["last"] // nc,
+            )
+            for j in jobs(device, nc)
+        ],
     )
-    return dict(descriptors=descriptors, pages=pages), bounds, stats
+    return (
+        dict(descriptors=descriptors, pages=pages, token_rows=token_rows),
+        bounds,
+        stats,
+    )
 
 
-def manifest(nc, stat, dim=256):
-    if stat[0]:
-        raise ValueError("invalid spill-2 membership or count total")
-    _, max_count, max_block, page_bytes, npages, total, sum_block = stat[:7]
-    return dict(
-        clusters=nc,
+def manifest(nc, stat, dim=256, *, r0):
+    _, maximum, max_block, page_bytes, npages, total, used = stat[:7]
+    if stat[0] or total % 2 or max_block != (maximum * 8 + 63) // 64 * 64:
+        raise ValueError("invalid spill-2 membership or metadata size")
+    return posting_stats(
+        nc=nc,
         memberships=total,
-        max_count=max_count,
-        max_block_bytes=max_block,
+        maximum=maximum,
         page_bytes=page_bytes,
         pages=npages,
-        descriptor_t1_bytes=nc * 16,
-        prefix_t2_bytes=total * (dim // 4),
-        token_id_t2_bytes=total * 4,
-        mate_t2_bytes=total * 4,
-        id_padding_t2_bytes=sum_block - total * (dim // 4 + 8),
-        page_padding_t2_bytes=npages * page_bytes - sum_block,
-        allocated_t2_bytes=npages * page_bytes,
-        posting_metadata_bytes=8,
-        **({"prefix_bytes": dim // 4} if dim != 256 else {}),
+        used=used,
+        r0=r0,
+        r1=r0 + total // 2,
+        width=dim // 4,
     )

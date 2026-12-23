@@ -1,17 +1,16 @@
 """Explicit Stage1.5 dataflow, matrix, TopK and tree phases. No rendered-source edits."""
 
-from seoulkv4._spec import TilePlan
+from seoulkv4._spec import TilePlan, kernel_layout
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4._kernels.stage15.abi import Stage15Semaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
 from seoulkv4._kernels.stage15.abi import Stage15CB as CB
 from seoulkv4._kernels.common.cb_layout import cpp_defines
-from seoulkv4._kernels.stage15.abi import StandaloneIngestSemaphore
-from seoulkv4._kernels.stage15.abi import StandaloneIngestCB
+from seoulkv4._kernels.common.seoulkv4_cluster_blocks import PREFIX_BLOCK_ROWS
 
 from seoulkv4._kernels.codegen.preprocessor import profile_defines
-from seoulkv4._kernels.stage15.abi import stage15_defines, ingest_defines
+from seoulkv4._kernels.stage15.abi import stage15_defines
 
 
 # Both data-movement RISCs compact disjoint halves of the same sorted list.
@@ -57,67 +56,15 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
 """
 
 
-# Shared by standalone ingestion and the fused reader. The input blocks,
-# survivor IDs and compact prefix rows occupy disjoint L1 ranges.
-COMPACT_POSTINGS = r"""
-    uint32_t live = 0, compact_requests = 0;
-    if constexpr (COMPACT_STRIDE != SKV4_PREFIX_BYTES)
-        noc_async_read_one_packet_set_state(ip_peer(worker, rp), SKV4_PREFIX_BYTES);
-    if (!error) {
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t cid = f[16 + first + i];
-            auto m = d + i * 16 + (cid % 4) * 4;
-            const uint32_t nk = m[2], meta = ((nk * 8 + 63) / 64) * 64;
-            const uint32_t src = rp + i * BLOCK + meta;
-            auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * BLOCK);
-            uint32_t run = 0;
-            for (uint32_t j = 0; j < nk; ++j) {
-                const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
-                if constexpr (DIAGNOSTICS) {
-                    if (token >= CTX || (mate != 0xffffffffu && mate >= NC) || mate == cid) {
-                        error = 3;
-                        break;
-                    }
-                }
-                const bool keep = mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)));
-                if constexpr (COMPACT_STRIDE == SKV4_PREFIX_BYTES) {
-                    // Flush the maximal contiguous run at a gap or the end
-                    // of this posting block. Widths are multiples of 16 B.
-                    if (keep) {
-                        ids[live++] = token;
-                        ++run;
-                        if (j + 1 < nk) continue;
-                    }
-                    if (!run) continue;
-                    const uint32_t first_posting = j + uint32_t(keep) - run;
-                    noc_async_read(ip_peer(worker, src + first_posting * COMPACT_STRIDE),
-                                   compactp + (live - run) * COMPACT_STRIDE,
-                                   run * COMPACT_STRIDE);
-                    run = 0;
-                } else {
-                    // Standalone diagnostic ingestion still consumes padded rows.
-                    if (!keep) continue;
-                    ids[live] = token;
-                    noc_async_read_one_packet_with_state(src + j * SKV4_PREFIX_BYTES,
-                                                         compactp + live * COMPACT_STRIDE);
-                    ++live;
-                }
-                if (++compact_requests % BATCH == 0) noc_async_read_barrier();
-            }
-        }
-    }
-    noc_async_read_barrier();
-"""
-
-
 def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
         + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
-        + TilePlan(4 * prefix_bytes).defines()
-        + stage15_defines("reader", ct_offset=ct_offset, rt_offset=rt_offset)
+        + f"#define SKV4_BLOCK_ROWS {PREFIX_BLOCK_ROWS}\n"
+        + kernel_layout(4 * prefix_bytes)
+        + stage15_defines("reader", ct_offset=ct_offset, rt_offset=rt_offset, debug=debug)
         + profile_defines(profile=profile, debug=bool(debug))
         + (
             r"""#if SKV4_PROFILE
@@ -142,10 +89,7 @@ constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
 constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*(SKV4_DIM/4),OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
 constexpr uint32_t PEERS=SKV4_ARG_S15_RT_END,ADDR=PEERS+SW*2;
 constexpr auto qa=TensorAccessorArgs<SKV4_ARG_S15_CT_ACCESSORS>();
-constexpr auto ka=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
-constexpr auto ca=TensorAccessorArgs<ka.next_compile_time_args_offset()>();
-constexpr auto cla=TensorAccessorArgs<ca.next_compile_time_args_offset()>();
-constexpr auto oa=TensorAccessorArgs<cla.next_compile_time_args_offset()>();
+constexpr auto oa=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
 constexpr auto pa=TensorAccessorArgs<oa.next_compile_time_args_offset()>();
 constexpr auto cta=TensorAccessorArgs<pa.next_compile_time_args_offset()>();
 #if SKV4_CODEGEN_DEBUG
@@ -211,13 +155,15 @@ inline void slot_barrier(uint32_t expected,uint32_t epoch) {
 }
 namespace distributed_input {
 constexpr uint32_t COMPACT_STRIDE = SKV4_PREFIX_BYTES;
+constexpr uint32_t BLOCK_ROWS = SKV4_BLOCK_ROWS;
+constexpr uint32_t PREFIX_PAGE = BLOCK_ROWS * COMPACT_STRIDE;
+static_assert(PREFIX_PAGE % 64 == 0);
 constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
 constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
 constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
 constexpr uint32_t NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
 constexpr uint32_t LOCAL = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_LOCAL), BATCH = 32;
-constexpr bool DIAGNOSTICS = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIAGNOSTICS);
-constexpr bool DIRECT_CB = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIRECT_CB);
+constexpr bool DIAGNOSTICS = SKV4_CODEGEN_DEBUG;
 constexpr uint32_t WORKER_CAP = CAP / NW;
 static_assert(CAP % NW == 0 && WORKER_CAP % 32 == 0);
 constexpr uint32_t COUNT_BYTES = NW * 32;
@@ -231,9 +177,12 @@ constexpr uint32_t JOIN = """
 constexpr auto fa = TensorAccessorArgs<SKV4_ARG_INGEST_CT_ACCESSORS>();
 constexpr auto da = TensorAccessorArgs<fa.next_compile_time_args_offset()>();
 constexpr auto ba = TensorAccessorArgs<da.next_compile_time_args_offset()>();
-constexpr auto ia = TensorAccessorArgs<ba.next_compile_time_args_offset()>();
+constexpr auto sa = TensorAccessorArgs<ba.next_compile_time_args_offset()>();
+constexpr auto ta = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
+#if SKV4_CODEGEN_DEBUG
+constexpr auto ia = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
 constexpr auto pa = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
-constexpr auto sa = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
+#endif
 inline uint64_t ip_peer(uint32_t w, uint32_t addr) {
     return peer(w, addr);
 }
@@ -268,6 +217,82 @@ inline void publish_peer_query(uint32_t worker) {
     DeviceTimestampedData("SKV_S15D_QUERY_JOIN_E", 0);
 #endif
 }
+// Keep only the metadata through the spill-2 ownership test. In particular,
+// no prefix read is issued for the larger of two selected cluster IDs.
+inline uint32_t select_ids(uint32_t first, uint32_t count, uint32_t block, uint32_t rp,
+                           uint32_t nc, uint32_t base_token, uint32_t row_count,
+                           const volatile tt_l1_ptr uint32_t *fine,
+                           const volatile tt_l1_ptr uint32_t *desc,
+                           const volatile tt_l1_ptr uint32_t *bitmap,
+                           volatile tt_l1_ptr uint32_t *ids, uint32_t &error) {
+    uint32_t live = 0;
+    if (error) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t cid = fine[16 + first + i];
+        const uint32_t n = desc[i * 16 + (cid % 4) * 4 + 2];
+        const auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * block);
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
+            if constexpr (DIAGNOSTICS) {
+                if (token - base_token >= row_count || mate == cid ||
+                    (mate != 0xffffffffu && mate >= nc)) {
+                    error = 3;
+                    return 0;
+                }
+            }
+            if (mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31))))
+                ids[live++] = token;
+        }
+    }
+    return live;
+}
+
+template<typename Table>
+__attribute__((noinline)) uint32_t gather_prefixes(
+        const Table &table, uint32_t first_token, const volatile tt_l1_ptr uint32_t *ids,
+        uint32_t active, uint32_t chunks) {
+    constexpr uint32_t ROW = SKV4_PREFIX_BYTES;
+    constexpr uint32_t TILE_ROWS = 32;
+    static_assert(ROW == 32 || ROW == 48 || ROW == 64);
+    const uint32_t scratch = (get_write_ptr(SKV4_CB_TILE_LAYOUT_SCRATCH) + 63) & ~63u;
+    // Keep the last block across 32-key boundaries, but never across workers
+    // or queries. If row zero reuses it, at most 31 new slots are needed.
+    uint32_t previous = 0xffffffffu;
+    uint32_t slot = TILE_ROWS - 1;
+    uint32_t requests = 0;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        const uint32_t begin = c * TILE_ROWS;
+        const uint32_t n = active - begin < TILE_ROWS ? active - begin : TILE_ROWS;
+        cb_reserve_back(SKV4_CB_PACKED_PREFIX, 1);
+        const uint32_t out = get_write_ptr(SKV4_CB_PACKED_PREFIX);
+        uint32_t row_addr[TILE_ROWS];
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t token = ids[begin + i] - first_token;
+            const uint32_t block = token / BLOCK_ROWS;
+            if (block != previous) {
+                slot = (slot + 1) & (TILE_ROWS - 1);
+                noc_async_read(get_noc_addr(block, table), scratch + slot * PREFIX_PAGE, PREFIX_PAGE);
+                previous = block;
+                if constexpr (DIAGNOSTICS) ++requests;
+            }
+            row_addr[i] = scratch + slot * PREFIX_PAGE + (token % BLOCK_ROWS) * ROW;
+        }
+        for (uint32_t offset = n * ROW; offset < TILE_ROWS * ROW; offset += MEM_ZEROS_SIZE) {
+            const uint32_t left = TILE_ROWS * ROW - offset;
+            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), out + offset,
+                           left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+        }
+        noc_async_read_barrier();
+        // Same-core L1 to L1. Only the requested rows enter the scorer CB.
+        noc_async_read_one_packet_set_state(get_noc_addr(scratch), ROW);
+        for (uint32_t i = 0; i < n; ++i)
+            noc_async_read_one_packet_with_state(row_addr[i], out + i * ROW);
+        noc_async_read_barrier();
+        cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
+    }
+    return requests;
+}
+
 __attribute__((noinline)) void run() {
     uint64_t start = 0;
     if constexpr (DIAGNOSTICS)
@@ -282,16 +307,19 @@ __attribute__((noinline)) void run() {
     const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_FINE), 64);
     const auto descriptors = TensorAccessor(da, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_DESCRIPTORS), 64);
     const auto blocks = TensorAccessor(ba, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCKS), PAGE);
+#if SKV4_CODEGEN_DEBUG
     const auto ids_out = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_IDS_OUT), 64);
     const auto prefix = TensorAccessor(pa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PREFIX), 4096);
+#endif
     const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_STATUS), 64);
+    const auto token_rows = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_TOKEN_ROWS), PREFIX_PAGE);
+    const uint32_t first_token = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_FIRST_TOKEN);
+    const uint32_t row_count = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_ROW_COUNT);
     const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER), base = get_write_ptr(SKV4_CB_INGEST_SCRATCH);
     const uint32_t dp = base + FW * 4, rp = dp + LOCAL * 64;
-    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64;
+    const uint32_t ip = rp + LOCAL * BLOCK;
     const uint32_t bp = ip + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
-    const uint32_t np = gp;
-    const uint32_t op = np + (DIRECT_CB ? 0 : OWNER_KEYS * 64);
-    const uint32_t tp = op + (DIRECT_CB ? 0 : OWNER_KEYS * 4);
+    const uint32_t tp = gp;
     const uint32_t sp = tp + ITMP;
     auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(base);
     auto d = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(dp);
@@ -382,7 +410,7 @@ __attribute__((noinline)) void run() {
             const uint32_t pg = m[0], at = m[1], nk = m[2], size = m[3];
             if constexpr (DIAGNOSTICS)
                 if (pg >= PAGES || at % 64 || at > PAGE || size > PAGE - at || size > BLOCK ||
-                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + ((nk * SKV4_PREFIX_BYTES + 63) / 64) * 64) {
+                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64) {
                     error = 6;
                     continue;
                 }
@@ -402,9 +430,9 @@ __attribute__((noinline)) void run() {
     DeviceTimestampedData("SKV_DI_FETCH_E", 0);
     DeviceTimestampedData("SKV_DI_COMPACT_B", 0);
 #endif
-"""
-            + COMPACT_POSTINGS
-            + r"""#if SKV4_PROFILE
+    const uint32_t live = select_ids(first, count, BLOCK, rp, NC, first_token,
+                                     row_count, f, d, bitmap, ids, error);
+#if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_COMPACT_E", 0);
     DeviceTimestampedData("SKV_DI_COUNTS_B", 0);
 #endif
@@ -459,7 +487,6 @@ __attribute__((noinline)) void run() {
     const uint32_t lo = ch0 * 32,
                    hi_out = ch1 * 32 < unique ? ch1 * 32 : unique;
     const uint32_t active = error ? 0 : hi_out - lo;
-    static_assert(DIRECT_CB, "narrow Stage1.5 requires direct handoff");
     cb_reserve_back(SKV4_CB_TOKEN_IDS, 1);
     const uint32_t own_idp = get_write_ptr(SKV4_CB_TOKEN_IDS);
     auto own_ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(own_idp);
@@ -469,16 +496,11 @@ __attribute__((noinline)) void run() {
         for (uint32_t k = active; k < WORKER_CAP; ++k)
             own_ids[k] = 0xffffffffu;
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
-    cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
-    // The input CB owns the dense bytes through selection. No intermediate
-    // gather buffer and no local copy for each input key.
+    // Each page is written once. The CB retains all rows for union delivery.
     static_assert(WORKER_CAP == N);
-    constexpr uint32_t page_bytes = 32 * COMPACT_STRIDE;
     f[2] = direct_base;
-    // Publish scalar controls before the data pages. The compute kernel can
-    // wait on CB25 while this NCRISC performs the bulk peer reads.
-    cb_push_back(SKV4_CB_TOKEN_IDS, 1);
+    publish_peer_query(worker);
     cb_reserve_back(SKV4_CB_COMPUTE_CONTROL, 1);
     cb_reserve_back(SKV4_CB_WRITER_CONTROL, 1);
     auto live_compute = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
@@ -504,9 +526,7 @@ __attribute__((noinline)) void run() {
                 continue;
             const uint32_t from = a - src_start, take = b - a,
                            dest = a - lo, skip = (from * 4) & 15u;
-            // One contiguous prefix transfer and one aligned ID read per span.
-            noc_async_read(ip_peer(w, compactp + from * COMPACT_STRIDE),
-                           direct_base + dest * COMPACT_STRIDE, take * COMPACT_STRIDE);
+            // Fetch only the contiguous span of IDs owned by this scorer.
             noc_async_read(ip_peer(w, ip + (from * 4 & ~15u)), tp,
                            ((skip + take * 4 + 15) / 16) * 16);
             noc_async_read_barrier();
@@ -514,53 +534,25 @@ __attribute__((noinline)) void run() {
             for (uint32_t k = 0; k < take; ++k)
                 own_ids[dest + k] = in[k];
         }
-    // The last partial page is contiguous. Fill it from the local zero page.
-    if (active < publish_chunks * 32) {
-        for (uint32_t offset = active * COMPACT_STRIDE; offset < publish_chunks * page_bytes;
-             offset += MEM_ZEROS_SIZE) {
-            const uint32_t left = publish_chunks * page_bytes - offset;
-            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), direct_base + offset,
-                           left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
-        }
-        noc_async_read_barrier();
-    }
     __sync_synchronize();
-    cb_push_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
-    if constexpr (COMPACT_STRIDE < 64) publish_peer_query(worker);
+    cb_push_back(SKV4_CB_TOKEN_IDS, 1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_GATHER_E", 0);
     DeviceTimestampedData("SKV_DI_NATIVE_B", 0);
 #endif
-    // Narrow pages were populated directly by DI_GATHER.
+    const uint32_t prefix_reads = gather_prefixes(token_rows, first_token, own_ids, active, publish_chunks);
+    if constexpr (DIAGNOSTICS) {
+        counts[worker * 8 + 7] = prefix_reads;
+        __sync_synchronize();
+        const uint32_t at = cp + (worker * 8 + 7) * 4;
+        if (worker) noc_async_write(at, ip_peer(0, at), 4);
+    }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_NATIVE_E", 0);
     DeviceTimestampedData("SKV_DI_OUTPUT_B", 0);
 #endif
-    // Keep a fixed, non-overlapping scorer segment per worker, but populate
-    // only its balanced live prefix.  The fused scorer consumes ``active`` and
-    // never reads stale tails.  Prefix transfers are page-bounded bulk writes.
-    if constexpr (!DIRECT_CB) {
-        const uint32_t scorer_first = SLOT * CAP + worker * WORKER_CAP;
-        const uint32_t record_bytes = ((active + 3) / 4) * 256;
-        for (uint32_t copied = 0; copied < record_bytes;) {
-            const uint32_t logical = scorer_first * 64 + copied;
-            const uint32_t bytes = record_bytes - copied < 4096 - logical % 4096
-                ? record_bytes - copied : 4096 - logical % 4096;
-            noc_async_write(np + copied,
-                            get_noc_addr(logical / 4096, prefix) + logical % 4096,
-                            bytes);
-            copied += bytes;
-        }
-        for (uint32_t copied = 0; copied < active * 4;) {
-            const uint32_t logical = scorer_first * 4 + copied;
-            const uint32_t bytes = active * 4 - copied < 64 - logical % 64
-                ? active * 4 - copied : 64 - logical % 64;
-            noc_async_write(op + copied,
-                            get_noc_addr(logical / 64, ids_out) + logical % 64,
-                            bytes);
-            copied += bytes;
-        }
-    } else if constexpr (DIAGNOSTICS) {
+#if SKV4_CODEGEN_DEBUG
+    {
         // Debug-only mirror for the untimed replay verifier.  Production
         // keeps the direct CB25/CB7 handoff and compiles these T1 writes out.
         const uint32_t scorer_first = SLOT * CAP + worker * WORKER_CAP;
@@ -583,6 +575,7 @@ __attribute__((noinline)) void run() {
             copied += bytes;
         }
     }
+#endif
     noc_async_write_barrier();
     arrive();
     if (!worker) {
@@ -612,8 +605,9 @@ __attribute__((noinline)) void run() {
                 s[2] += counts[w * 8 + 4];
                 s[5] += counts[w * 8 + 5];
                 s[6] += counts[w * 8 + 6];
+                s[11] += counts[w * 8 + 7];
             }
-            s[4] = s[2] * SKV4_PREFIX_BYTES;
+            s[4] = s[11] * PREFIX_PAGE;
             const uint64_t end = c_tensix_core::read_wall_clock();
             s[7] = uint32_t(start);
             s[8] = uint32_t(start >> 32);
@@ -683,9 +677,6 @@ void kernel_main() {
     const uint32_t worker=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER),slot=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
     const uint32_t ctx=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_CONTEXT);
     const auto query=TensorAccessor(qa,get_arg_val<uint32_t>(ADDR),2048);
-    const auto packed=TensorAccessor(ka,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_PACKED),4096);
-    const auto candidates=TensorAccessor(ca,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_CANDIDATES),64);
-    const auto clusters=TensorAccessor(cla,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_CLUSTERS),64);
     const auto ids_out=TensorAccessor(oa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_IDS),G*M*4);
     constexpr uint32_t PAGES=(M+1023)/1024;
     const auto prefix_out=TensorAccessor(pa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_PREFIX),1024*(SKV4_DIM/4));
@@ -716,8 +707,6 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_GDDR_B", 0);
     DeviceTimestampedData("SKV_S15D_GDDR_E", 0);
 #endif
-    if constexpr (SKV4_PREFIX_BYTES == 64)
-        distributed_input::publish_peer_query(worker);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_READY_B", 0);
 #endif
@@ -1407,10 +1396,7 @@ constexpr uint32_t POS_OFF=G*STRIDE,COUNT_BYTES=((SW*4+63)/64)*64;
 constexpr uint32_t ID_STRIDE=N*4+64,ID_OUT_OFF=N*(SKV4_DIM/4),OC_OFF=ID_OUT_OFF+G*ID_STRIDE;
 constexpr uint32_t PEERS=SKV4_ARG_S15_RT_END,ADDR=PEERS+SW*2;
 constexpr auto qa=TensorAccessorArgs<SKV4_ARG_S15_CT_ACCESSORS>();
-constexpr auto ka=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
-constexpr auto ca=TensorAccessorArgs<ka.next_compile_time_args_offset()>();
-constexpr auto cla=TensorAccessorArgs<ca.next_compile_time_args_offset()>();
-constexpr auto oa=TensorAccessorArgs<cla.next_compile_time_args_offset()>();
+constexpr auto oa=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
 constexpr auto pa=TensorAccessorArgs<oa.next_compile_time_args_offset()>();
 constexpr auto cta=TensorAccessorArgs<pa.next_compile_time_args_offset()>();
 #if SKV4_CODEGEN_DEBUG
@@ -1767,443 +1753,6 @@ void kernel_main() {
 #endif
     noc_semaphore_set(compact_sync,2);
     if(!compact_pair || (shard&1u)==0) { cb_pop_front(SKV4_CB_FRONTIER_VALUES,2); cb_pop_front(SKV4_CB_FRONTIER_INDICES,2); }
-}
-"""
-        )
-    )
-
-
-def ingest(*, semaphore=StandaloneIngestSemaphore.INGEST_JOIN, prefix_bytes=64):
-    return (
-        cpp_defines(CB)
-        + semaphore_defines(StandaloneIngestSemaphore)
-        + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
-        + ingest_defines()
-        + cpp_defines(StandaloneIngestCB)
-        + (
-            r"""
-#include "api/dataflow/dataflow_api.h"
-constexpr uint32_t COMPACT_STRIDE = 64;
-constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_CAPACITY), FW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_FINE_WIDTH);
-constexpr uint32_t SLOT = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_SLOT), MINIMUM = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_MINIMUM);
-constexpr uint32_t PAGE = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_PAGE_BYTES);
-constexpr uint32_t NW = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_WORKERS);
-constexpr uint32_t LOCAL = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_LOCAL), BATCH = 32;
-constexpr bool DIAGNOSTICS = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIAGNOSTICS);
-constexpr bool DIRECT_CB = get_compile_time_arg_val(SKV4_ARG_INGEST_CT_DIRECT_CB);
-constexpr uint32_t WORKER_CAP = CAP / NW;
-static_assert(CAP % NW == 0 && WORKER_CAP % 32 == 0);
-constexpr uint32_t COUNT_BYTES = NW * 32;
-constexpr uint32_t OWNER_KEYS = ((CAP / 64 + NW - 1) / NW) * 64;
-constexpr uint32_t ITMP = ((OWNER_KEYS * 4 + 16 + 63) / 64) * 64;
-constexpr uint32_t JOIN = """
-            + str(semaphore)
-            + ", RELEASE = "
-            + str(semaphore)
-            + r""" + 1;
-constexpr auto fa = TensorAccessorArgs<SKV4_ARG_INGEST_CT_ACCESSORS>();
-constexpr auto da = TensorAccessorArgs<fa.next_compile_time_args_offset()>();
-constexpr auto ba = TensorAccessorArgs<da.next_compile_time_args_offset()>();
-constexpr auto ia = TensorAccessorArgs<ba.next_compile_time_args_offset()>();
-constexpr auto pa = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
-constexpr auto sa = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
-inline uint64_t ip_peer(uint32_t w, uint32_t addr) {
-    return get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PEERS + 2 * w), get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PEERS_Y + 2 * w), addr);
-}
-inline void arrive() {
-    noc_semaphore_inc(ip_peer(0, get_semaphore(JOIN)), 1);
-    noc_async_atomic_barrier();
-}
-inline void root_wait(uint32_t epoch) {
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(JOIN)),
-                           epoch * NW);
-}
-inline void publish() {
-    for (uint32_t w = 0; w < NW; ++w)
-        noc_semaphore_inc(ip_peer(w, get_semaphore(RELEASE)), 1);
-    noc_async_atomic_barrier();
-}
-inline void await_phase(uint32_t epoch) {
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(RELEASE)),
-                           epoch);
-}
-void kernel_main() {
-    uint64_t start = 0;
-    if constexpr (DIAGNOSTICS)
-        start = c_tensix_core::read_wall_clock();
-    const uint32_t NC = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_NC);
-    const uint32_t CTX = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_CONTEXT);
-    const uint32_t PAGES = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PAGES);
-    const uint32_t BLOCK = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCK_BYTES);
-    const uint32_t IDCAP = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_POSTING_CAPACITY);
-    const uint32_t IDBYTES = ((IDCAP * 4 + 63) / 64) * 64;
-    const uint32_t MW = ((NC + 31) / 32 + NW * 16 - 1) / (NW * 16) * 16;
-    const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_FINE), 64);
-    const auto descriptors = TensorAccessor(da, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_DESCRIPTORS), 64);
-    const auto blocks = TensorAccessor(ba, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_BLOCKS), PAGE);
-    const auto ids_out = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_IDS_OUT), 64);
-    const auto prefix = TensorAccessor(pa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_PREFIX), 4096);
-    const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_STATUS), 64);
-    const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_WORKER), base = get_write_ptr(SKV4_CB_INGEST_WORKSPACE);
-    const uint32_t dp = base + FW * 4, rp = dp + LOCAL * 64;
-    const uint32_t compactp = rp + LOCAL * BLOCK, ip = compactp + IDCAP * 64;
-    const uint32_t bp = ip + IDBYTES, cp = bp + MW * NW * 4, gp = cp + COUNT_BYTES;
-    const uint32_t np = gp + OWNER_KEYS * 64;
-    const uint32_t op = np + (DIRECT_CB ? 0 : OWNER_KEYS * 64);
-    const uint32_t tp = op + (DIRECT_CB ? 0 : OWNER_KEYS * 4);
-    const uint32_t sp = tp + ITMP;
-    auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(base);
-    auto d = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(dp);
-    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(ip);
-    auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(bp);
-    auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(cp);
-    /*@DI_SETUP_B*/
-    noc_async_read(get_noc_addr(0, fine), base, 64);
-    noc_async_read_barrier();
-    const uint32_t n = f[0];
-    uint32_t error = f[1] ? 1 : 0;
-    if (n > FW - 16)
-        error = 2;
-    if (!error)
-        for (uint32_t t = 1; t < (16 + n + 15) / 16; ++t)
-            noc_async_read(get_noc_addr(t, fine), base + t * 64, 64);
-    noc_async_read_barrier();
-    const uint32_t first = error ? 0 : n * worker / NW, last = error ? 0 : n * (worker + 1) / NW;
-    if (!error)
-        for (uint32_t i = first; i < last; ++i) {
-            if (f[16 + i] >= NC)
-                error = 3;
-            if constexpr (DIAGNOSTICS)
-                if (i && f[16 + i] <= f[15 + i])
-                    error = 3;
-        }
-    const uint32_t count = error ? 0 : last - first;
-    uint32_t cursor = 0, hi = error ? 0 : n;
-    while (cursor < hi) {
-        const uint32_t mid = (cursor + hi) / 2;
-        if ((f[16 + mid] >> 5) < worker * MW)
-            cursor = mid + 1;
-        else
-            hi = mid;
-    }
-    for (uint32_t off = 0; off < MW*4; off += MEM_ZEROS_SIZE) {
-        const uint32_t left = MW*4 - off;
-        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), bp + worker*MW*4 + off,
-                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
-    }
-    noc_async_read_barrier();
-    while (!error && cursor < n) {
-        const uint32_t word = f[16+cursor] >> 5;
-        if (word >= (worker+1)*MW) break;
-        uint32_t bits = 0;
-        do {
-            bits |= 1u << (f[16+cursor] & 31);
-            ++cursor;
-        } while (cursor < n && (f[16+cursor] >> 5) == word);
-        bitmap[word] = bits;
-    }
-    __sync_synchronize();
-    if (worker)
-        noc_async_write(bp + worker * MW * 4, ip_peer(0, bp + worker * MW * 4), MW * 4);
-    noc_async_write_barrier();
-    arrive();
-    if (!worker) {
-        root_wait(1);
-        for (uint32_t w = 1; w < NW; ++w)
-            noc_async_write(bp, ip_peer(w, bp), MW * NW * 4);
-        noc_async_write_barrier();
-        publish();
-    }
-    await_phase(1);
-    /*@DI_SETUP_E*/
-    /*@DI_FETCH_B*/
-    /*@DI_DESCRIPTORS_B*/
-    for (uint32_t off = 0; off < count; off += BATCH) {
-        const uint32_t end = off + BATCH < count ? off + BATCH : count;
-        for (uint32_t i = off; i < end; ++i)
-            noc_async_read(get_noc_addr(f[16 + first + i] / 4, descriptors), dp + i * 64, 64);
-        noc_async_read_barrier();
-    }
-    /*@DI_DESCRIPTORS_E*/
-    /*@DI_GDDR_BLOCKS_B*/
-    uint32_t read_bytes = 0, requests = 0, postings = 0;
-    for (uint32_t off = 0; off < count; off += BATCH) {
-        const uint32_t end = off + BATCH < count ? off + BATCH : count;
-        for (uint32_t i = off; i < end; ++i) {
-            auto m = d + i * 16 + (f[16 + first + i] % 4) * 4;
-            const uint32_t pg = m[0], at = m[1], nk = m[2], size = m[3];
-            if constexpr (DIAGNOSTICS)
-                if (pg >= PAGES || at % 64 || at > PAGE || size > PAGE - at || size > BLOCK ||
-                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64 + ((nk * SKV4_PREFIX_BYTES + 63) / 64) * 64) {
-                    error = 6;
-                    continue;
-                }
-            if (!nk)
-                continue;
-            noc_async_read(get_noc_addr(pg, blocks) + at, rp + i * BLOCK, size);
-            if constexpr (DIAGNOSTICS) {
-                read_bytes += size;
-                ++requests;
-                postings += nk;
-            }
-        }
-        noc_async_read_barrier();
-    }
-    /*@DI_GDDR_BLOCKS_E*/
-    /*@DI_FETCH_E*/
-    /*@DI_COMPACT_B*/
-"""
-            + COMPACT_POSTINGS
-            + r"""    /*@DI_COMPACT_E*/
-    /*@DI_COUNTS_B*/
-    for (uint32_t i = 0; i < (DIAGNOSTICS ? 8u : 4u); ++i)
-        counts[worker * 8 + i] = 0;
-    counts[worker * 8] = live;
-    counts[worker * 8 + 1] = error;
-    if constexpr (DIAGNOSTICS) {
-        counts[worker * 8 + 4] = postings;
-        counts[worker * 8 + 5] = read_bytes;
-        counts[worker * 8 + 6] = requests;
-    }
-    __sync_synchronize();
-    if (worker)
-        noc_async_write(cp + worker * 32, ip_peer(0, cp + worker * 32), 32);
-    noc_async_write_barrier();
-    arrive();
-    if (!worker) {
-        root_wait(2);
-        uint32_t sum = 0, err = 0;
-        for (uint32_t w = 0; w < NW; ++w) {
-            counts[w * 8 + 2] = sum;
-            sum += counts[w * 8];
-            err |= counts[w * 8 + 1];
-        }
-        if (!err) {
-            if (sum > CAP)
-                err = 4;
-            else if (sum < MINIMUM)
-                err = 5;
-        }
-        for (uint32_t w = 0; w < NW; ++w) {
-            counts[w * 8 + 1] = err;
-            counts[w * 8 + 3] = sum;
-        }
-        __sync_synchronize();
-        for (uint32_t w = 1; w < NW; ++w)
-            noc_async_write(cp, ip_peer(w, cp), COUNT_BYTES);
-        noc_async_write_barrier();
-        publish();
-    }
-    await_phase(2);
-    error = counts[worker * 8 + 1];
-    const uint32_t unique = counts[worker * 8 + 3];
-    /*@DI_COUNTS_E*/
-    /*@DI_GATHER_B*/
-    const uint32_t live_chunks = error ? 0 : (unique + 31) / 32;
-    const uint32_t ch0 = live_chunks * worker / NW,
-                   ch1 = live_chunks * (worker + 1) / NW;
-    const uint32_t lo = ch0 * 32, hi_out = ch1 * 32 < unique ? ch1 * 32 : unique;
-    const uint32_t active = error ? 0 : hi_out - lo;
-    if constexpr (DIRECT_CB)
-        cb_reserve_back(SKV4_CB_TOKEN_IDS, 1);
-    const uint32_t own_idp = DIRECT_CB ? get_write_ptr(SKV4_CB_TOKEN_IDS) : op;
-    auto own_ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(own_idp);
-    for (uint32_t k = 0; k < (DIRECT_CB ? WORKER_CAP : OWNER_KEYS); ++k)
-        own_ids[k] = 0xffffffffu;
-    if (!error)
-        for (uint32_t w = 0; w < NW; ++w) {
-            const uint32_t src_start = counts[w * 8 + 2], src_end = src_start + counts[w * 8];
-            const uint32_t a = lo > src_start ? lo : src_start,
-                           b = hi_out < src_end ? hi_out : src_end;
-            if (a >= b)
-                continue;
-            const uint32_t from = a - src_start, take = b - a, dest = a - lo,
-                           skip = (from * 4) & 15u;
-            // Two bulk reads per source/destination span, not per record. IDs use
-            // aligned staging because their destination's low address bits may differ.
-            noc_async_read(ip_peer(w, compactp + from * 64), gp + dest * 64, take * 64);
-            noc_async_read(ip_peer(w, ip + (from * 4 & ~15u)), tp,
-                           ((skip + take * 4 + 15) / 16) * 16);
-            noc_async_read_barrier();
-            auto in = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(tp + skip);
-            for (uint32_t k = 0; k < take; ++k)
-                own_ids[dest + k] = in[k];
-        }
-    /*@DI_GATHER_E*/
-    /*@DI_NATIVE_B*/
-    auto raw = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(gp);
-    const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
-    uint32_t direct_base = 0;
-    if constexpr (DIRECT_CB) {
-        // CB25 has one producer (this NCRISC) and one consumer (the scorer
-        // TRISC) for the complete program lifetime. Reserve its bounded ring
-        // once so the backing addresses remain stable for survivor delivery.
-        cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
-        direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
-        f[2] = direct_base;
-
-        // The scorer's BFP4 output headers are invariant. Initialize them
-        // before publishing the work control, exactly as the old reader did.
-        for (uint32_t t = 0; t < 8; ++t) {
-            auto e = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
-                get_write_ptr(SKV4_CB_DECODED_KEYS) + t * 576);
-            for (uint32_t j = 0; j < 16; ++j)
-                e[j] = 0x80808080u;
-        }
-        cb_push_back(SKV4_CB_TOKEN_IDS, 1);
-
-        // Publish controls before data pages. The consumers may now wait on
-        // CB25 without creating a control/data circular wait.
-        cb_reserve_back(SKV4_CB_COMPUTE_CONTROL, 1);
-        cb_reserve_back(SKV4_CB_WRITER_CONTROL, 1);
-        auto live_compute = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
-            get_write_ptr(SKV4_CB_COMPUTE_CONTROL));
-        auto live_writer = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
-            get_write_ptr(SKV4_CB_WRITER_CONTROL));
-        live_compute[0] = active;
-        live_compute[1] = publish_chunks;
-        live_compute[2] = unique;
-        live_writer[0] = active;
-        live_writer[1] = publish_chunks;
-        live_writer[2] = unique;
-        __sync_synchronize();
-        cb_push_back(SKV4_CB_COMPUTE_CONTROL, 1);
-        cb_push_back(SKV4_CB_WRITER_CONTROL, 1);
-    }
-    for (uint32_t k = 0; k < publish_chunks * 32; ++k) {
-        volatile tt_l1_ptr uint32_t *dst;
-        if constexpr (DIRECT_CB) {
-            const uint32_t chunk = k / 32, row = k % 32;
-            const uint32_t cluster = row / 4, key = row % 4;
-            dst = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
-                direct_base + chunk * 4096 + (cluster / 4) * 2048 +
-                (cluster % 4) * 256) + 2 * key;
-        } else {
-            dst = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(np) +
-                  (k / 4) * 64 + 2 * (k % 4);
-        }
-        const bool valid = k < active;
-#pragma GCC unroll 8
-        for (uint32_t g = 0; g < 8; ++g) {
-            const uint32_t x = valid ? raw[k * 16 + 2 * g] : 0,
-                           y = valid ? raw[k * 16 + 2 * g + 1] : 0, at = (g / 2) * 16 + g % 2;
-            dst[at] = (x & 65535u) | (y << 16);
-            dst[at + 8] = (x >> 16) | (y & 0xffff0000u);
-        }
-        if constexpr (DIRECT_CB)
-            if ((k & 31u) == 31u) {
-                __sync_synchronize();
-                cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
-            }
-    }
-    /*@DI_NATIVE_E*/
-    /*@DI_OUTPUT_B*/
-    // Keep a fixed, non-overlapping scorer segment per worker, but populate
-    // only its balanced live prefix.  The fused scorer consumes ``active`` and
-    // never reads stale tails.  Prefix transfers are page-bounded bulk writes.
-    if constexpr (!DIRECT_CB) {
-        const uint32_t scorer_first = SLOT * CAP + worker * WORKER_CAP;
-        const uint32_t record_bytes = ((active + 3) / 4) * 256;
-        for (uint32_t copied = 0; copied < record_bytes;) {
-            const uint32_t logical = scorer_first * 64 + copied;
-            const uint32_t bytes = record_bytes - copied < 4096 - logical % 4096
-                ? record_bytes - copied : 4096 - logical % 4096;
-            noc_async_write(np + copied,
-                            get_noc_addr(logical / 4096, prefix) + logical % 4096,
-                            bytes);
-            copied += bytes;
-        }
-        for (uint32_t copied = 0; copied < active * 4;) {
-            const uint32_t logical = scorer_first * 4 + copied;
-            const uint32_t bytes = active * 4 - copied < 64 - logical % 64
-                ? active * 4 - copied : 64 - logical % 64;
-            noc_async_write(op + copied,
-                            get_noc_addr(logical / 64, ids_out) + logical % 64,
-                            bytes);
-            copied += bytes;
-        }
-    } else if constexpr (DIAGNOSTICS) {
-        // Debug-only mirror for the untimed replay verifier.  Production
-        // keeps the direct CB25/CB7 handoff and compiles these T1 writes out.
-        const uint32_t scorer_first = SLOT * CAP + worker * WORKER_CAP;
-        for (uint32_t chunk = 0; chunk < publish_chunks; ++chunk) {
-            const uint32_t logical = scorer_first * 64 + chunk * 2048;
-            noc_async_write(
-                direct_base + chunk * 4096,
-                get_noc_addr(logical / 4096, prefix) + logical % 4096,
-                1024);
-            noc_async_write(
-                direct_base + chunk * 4096 + 2048,
-                get_noc_addr((logical + 1024) / 4096, prefix) +
-                    (logical + 1024) % 4096,
-                1024);
-        }
-        for (uint32_t copied = 0; copied < active * 4;) {
-            const uint32_t logical = scorer_first * 4 + copied;
-            const uint32_t bytes = active * 4 - copied < 64 - logical % 64
-                ? active * 4 - copied : 64 - logical % 64;
-            noc_async_write(
-                own_idp + copied,
-                get_noc_addr(logical / 64, ids_out) + logical % 64,
-                bytes);
-            copied += bytes;
-        }
-    }
-    noc_async_write_barrier();
-    arrive();
-    if (!worker) {
-        root_wait(3);
-        /*@S15D_INGEST_JOIN_RESET_B*/
-        // JOIN is a three-phase per-dispatch epoch.  Its L1 semaphore is
-        // persistent across generic_op calls, so clear it only after every
-        // worker has reached the final phase.
-        noc_semaphore_set(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(JOIN)), 0);
-        /*@S15D_INGEST_JOIN_RESET_E*/
-        noc_async_read(get_noc_addr(SLOT, status), sp, 64);
-        noc_async_read_barrier();
-        auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(sp);
-        const uint32_t previous_error = s[1];
-        for (uint32_t i = 0; i < (DIAGNOSTICS ? 16u : 2u); ++i)
-            s[i] = 0;
-        s[0] = unique;
-        s[1] = previous_error | error;
-        if constexpr (DIAGNOSTICS) {
-            s[3] = n;
-            for (uint32_t w = 0; w < NW; ++w) {
-                s[2] += counts[w * 8 + 4];
-                s[5] += counts[w * 8 + 5];
-                s[6] += counts[w * 8 + 6];
-            }
-            s[4] = s[2] * SKV4_PREFIX_BYTES;
-            const uint64_t end = c_tensix_core::read_wall_clock();
-            s[7] = uint32_t(start);
-            s[8] = uint32_t(start >> 32);
-            s[9] = uint32_t(end);
-            s[10] = uint32_t(end >> 32);
-        }
-        noc_async_write(sp, get_noc_addr(SLOT, status), 64);
-        noc_async_write_barrier();
-        publish();
-    }
-    await_phase(3);
-    /*@S15D_INGEST_RELEASE_RESET_B*/
-    // The final publish proves that this worker observed all three releases.
-    // Reset its local per-dispatch epoch before returning from the kernel.
-    noc_semaphore_set(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(RELEASE)), 0);
-    /*@S15D_INGEST_RELEASE_RESET_E*/
-    // Same NCRISC immediately enters the scorer reader.  Reuse the no-longer
-    // needed Fine header as a private scalar handoff; no NoC or host work.
-    f[0] = active;
-    f[1] = error;
-    // f[2] remains the direct-CB prefix base published above.  CP4 also
-    // needs the exact global unique count to select pair versus fallback, so
-    // keep it in a distinct word instead of corrupting the retained prefix
-    // pointer before the source-owned union delivery.
-    f[3] = unique;
-    __sync_synchronize();
-    /*@DI_OUTPUT_E*/
 }
 """
         )

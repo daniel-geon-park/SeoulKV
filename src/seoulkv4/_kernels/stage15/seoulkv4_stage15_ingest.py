@@ -3,14 +3,11 @@
 import torch
 
 
-PREFIX_PAGE_BYTES = 4096
-
-
 def attach(scorer, ingest):
     """Attach metadata for ingestion fused into the scorer program."""
     if not scorer.get("cluster_ingest_fused"):
         raise ValueError("real Stage1.5 must include ingestion in the scorer program")
-    width = ingest["layouts"][0].get("prefix_bytes", 64)
+    width = ingest["layouts"][0]["prefix_bytes"]
     return dict(
         scorer,
         cluster_ingest=ingest,
@@ -18,10 +15,9 @@ def attach(scorer, ingest):
         stage15_cluster_fetch_bytes=None,
         stage15_key_prefix_bytes=width,
         stage15_scorer_page_bytes=scorer["stage15_keys_per_packed_tile"] * width,
-        stage15_prefix_physical_page_bytes=PREFIX_PAGE_BYTES,
+        stage15_prefix_physical_page_bytes=scorer["stage15_prefix_fetch_bytes"],
         stage15_input_contract=(
-            "cluster IDs/counts; Stage1.5 bulk-fetches cluster blocks then "
-            "deduplicates tokens"
+            "cluster IDs/counts; Stage1.5 filters metadata before fetching unique rows"
         ),
     )
 
@@ -77,7 +73,7 @@ def verify(tt, bridge, cells, selected):
         pool = torch.cat(
             [ids[slot, first : first + hi - lo] for lo, hi, first in ranges]
         )
-        width = bridge["layouts"][slot].get("prefix_bytes", 64)
+        width = bridge["layouts"][slot]["prefix_bytes"]
         for lo, hi, first in ranges:
             assert torch.equal(ids[slot, first : first + hi - lo], expected[lo:hi])
             assert torch.equal(
@@ -89,11 +85,15 @@ def verify(tt, bridge, cells, selected):
         counts = cell["offsets"][1:].long() - cell["offsets"][:-1].long()
         chosen = counts[selected[slot].long()]
         assert int(status[slot, 2]) == int(chosen.sum())
-        assert int(status[slot, 4]) == int(chosen.sum()) * width
+        block_rows = bridge["layouts"][slot]["prefix_block_rows"]
+        requests = sum(
+            len(torch.unique_consecutive(expected[lo:hi] // block_rows))
+            for lo, hi, _ in ranges
+        )
+        assert int(status[slot, 11]) == requests, (status[slot], requests)
+        assert int(status[slot, 4]) == requests * block_rows * width
         metadata_bytes = bridge["layouts"][slot].get("posting_metadata_bytes", 4)
-        expected_bytes = ((chosen * width + 63) // 64) * 64 + (
-            (chosen * metadata_bytes + 63) // 64
-        ) * 64
+        expected_bytes = ((chosen * metadata_bytes + 63) // 64) * 64
         assert int(status[slot, 5]) == int(expected_bytes.sum())
         assert int(status[slot, 6]) == int((chosen > 0).sum())
         pools.append(pool)
