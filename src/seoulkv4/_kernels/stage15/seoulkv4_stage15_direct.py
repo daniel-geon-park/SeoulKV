@@ -104,7 +104,7 @@ def build_direct(
         chunks=chunks,
         bitmap_domain=bitmap_domain,
     )
-    rt, cr = tt.RuntimeArgs(), tt.RuntimeArgs()
+    rt, cr = {}, tt.RuntimeArgs()
     for slot, group in enumerate(groups):
         physical = [
             device.worker_core_from_logical_core(tt.CoreCoord(*p)) for p in group
@@ -119,7 +119,7 @@ def build_direct(
         peers = [v for c in physical for v in (c.x, c.y)]
         for worker, (x, y) in enumerate(group):
             addresses = {name: t.buffer_address() for name, t in named_io.items()}
-            rt[x][y] = runtime_abi.pack(
+            rt[x, y] = runtime_abi.pack(
                 worker=worker, slot=slot, context=context, peers=peers, **addresses
             )
             cr[x][y] = STAGE15_COMPUTE_RT.pack(
@@ -131,11 +131,11 @@ def build_direct(
             )
     compute, cct = compute_source(n, workers, debug_snapshots, head_dim=dim)
 
-    def kernel(src, config, cta, rta):
+    def kernel(src, config, cta, rta, targets=cores):
         return tt.KernelDescriptor(
             kernel_source=src,
             source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=cores,
+            core_ranges=targets,
             compile_time_args=cta,
             runtime_args=rta,
             config=config,
@@ -224,12 +224,16 @@ def build_direct(
     ingest_rt, _ = ingest_abi(debug_snapshots)
     fused_runtime = runtime_abi.then(ingest_rt.prefixed("ingest"))
     rt_offset = fused_runtime.offset("ingest_fine")
+    # Split whole KV groups across NoCs. Keep each group's multicast peers
+    # together and leave read requests on the default VC 1. BRISC uses the
+    # opposite NoC on each worker, with one writer descriptor per network.
+    split = len(groups) // 2
     for slot, (group, part) in enumerate(zip(groups, cluster_ingest["parts"])):
         ict = list(ct) + part["compile"]
         irt = tt.RuntimeArgs()
         for x, y in group:
             # Both fragments have already been checked by their named packers.
-            irt[x][y] = list(rt[x][y]) + part["input_args"]
+            irt[x][y] = rt[x, y] + part["input_args"]
             assert len(irt[x][y]) == fused_runtime.words
         source = source_codegen.reader(
             profile=profile,
@@ -240,16 +244,40 @@ def build_direct(
             debug=debug_snapshots,
         )
         readers.append(
-            tt.KernelDescriptor(
-                kernel_source=source,
-                source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=_ranges(tt, group),
-                compile_time_args=ict,
-                runtime_args=irt,
-                config=tt.ReaderConfigDescriptor(),
+            kernel(
+                source,
+                tt.DataMovementConfigDescriptor(
+                    processor=tt.DataMovementProcessor.RISCV_1,
+                    noc=tt.NOC.NOC_1 if slot < split else tt.NOC.NOC_0,
+                ),
+                ict,
+                irt,
+                _ranges(tt, group),
             )
         )
         io.extend(part["io"])
+    writers = []
+    for assigned, noc in (
+        (groups[:split], tt.NOC.NOC_0),
+        (groups[split:], tt.NOC.NOC_1),
+    ):
+        if not assigned:
+            continue
+        targets = [p for group in assigned for p in group]
+        wrt = tt.RuntimeArgs()
+        for x, y in targets:
+            wrt[x][y] = rt[x, y]
+        writers.append(
+            kernel(
+                writer_source,
+                tt.DataMovementConfigDescriptor(
+                    processor=tt.DataMovementProcessor.RISCV_0, noc=noc
+                ),
+                ct,
+                wrt,
+                _ranges(tt, targets),
+            )
+        )
     descriptor = tt.ProgramDescriptor(
         kernels=[
             *readers,
@@ -264,7 +292,7 @@ def build_direct(
                 cct,
                 cr,
             ),
-            kernel(writer_source, tt.WriterConfigDescriptor(), ct, rt),
+            *writers,
         ],
         cbs=cbs,
         semaphores=[
