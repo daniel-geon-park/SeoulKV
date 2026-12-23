@@ -3,6 +3,7 @@
 import os
 
 from seoulkv4._kernels.common.core_ranges import core_ranges
+from seoulkv4._kernels.common.noc import dataflow_pair
 from seoulkv4._kernels.common.refinement_abi import refinement_abi
 from seoulkv4._kernels.codegen import (
     attention as attention_codegen,
@@ -57,37 +58,51 @@ def combine(
         "SKV4_NATIVE_PROFILE_ROLE", ""
     ) in ("", "attention", "stage16")
     rt_layout, _ = refinement_abi("writer", union=True, handoff=True)
-    writer_args = tt.RuntimeArgs()
-    for slot, group in enumerate(groups):
-        for index, (x, y) in enumerate(group):
-            dest = physical[slot * 4 + index // 4]
-            prefix = list(fused["descriptor"].kernels[2].runtime_args[x][y])
-            if len(prefix) != rt_layout.words:
-                raise ValueError("unexpected refinement writer ABI")
-            writer_args[x][y] = prefix + ATTENTION_DESTINATION.pack(
-                attention_x=dest.x, attention_y=dest.y
+    reader, compute, writer = fused["descriptor"].kernels
+    writer_source = refinement_fusion.writer(
+        local=n16 // 4,
+        id_bits=max(1, (context - 1).bit_length()),
+        attention=True,
+        head_dim=fused["head_dim"],
+    )
+    # Stage 1.6 and II share each reader/writer pair. A KV slot owns an
+    # entire 4x4 block, including the four members of every union multicast.
+    readers, writers = [], []
+    split = len(groups) // 2
+    for slots, noc in (
+        (range(split), tt.NOC.NOC_1),
+        (range(split, len(groups)), tt.NOC.NOC_0),
+    ):
+        if not slots:
+            continue
+        targets = core_ranges(tt, [p for slot in slots for p in groups[slot]])
+        read_config, write_config = dataflow_pair(tt, noc)
+        read_args, write_args = tt.RuntimeArgs(), tt.RuntimeArgs()
+        for slot in slots:
+            for index, (x, y) in enumerate(groups[slot]):
+                dest = physical[slot * 4 + index // 4]
+                prefix = list(writer.runtime_args[x][y])
+                if len(prefix) != rt_layout.words:
+                    raise ValueError("unexpected refinement writer ABI")
+                read_args[x][y] = list(reader.runtime_args[x][y])
+                write_args[x][y] = prefix + ATTENTION_DESTINATION.pack(
+                    attention_x=dest.x, attention_y=dest.y
+                )
+        for output, donor, source, config, args in (
+            (readers, reader, reader.kernel_source, read_config, read_args),
+            (writers, writer, writer_source, write_config, write_args),
+        ):
+            output.append(
+                tt.KernelDescriptor(
+                    kernel_source=source,
+                    source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=targets,
+                    compile_time_args=list(donor.compile_time_args),
+                    runtime_args=args,
+                    config=config,
+                )
             )
-    kernels = []
-    for index, donor in enumerate(fused["descriptor"].kernels):
-        kernels.append(
-            tt.KernelDescriptor(
-                kernel_source=(
-                    refinement_fusion.writer(
-                        local=n16 // 4,
-                        id_bits=max(1, (context - 1).bit_length()),
-                        attention=True,
-                        head_dim=fused["head_dim"],
-                    )
-                    if index == 2
-                    else donor.kernel_source
-                ),
-                source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=donor.core_ranges,
-                compile_time_args=list(donor.compile_time_args),
-                runtime_args=writer_args if index == 2 else donor.runtime_args,
-                config=donor.config,
-            )
-        )
+    kernels = [*readers, compute, *writers]
     for index, donor in enumerate(attention["descriptor"].kernels):
         args = tt.RuntimeArgs()
         source = donor.kernel_source
