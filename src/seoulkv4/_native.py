@@ -2,6 +2,8 @@
 
 import torch
 
+from seoulkv4._postings import unpack_descriptors
+
 from seoulkv4._codecs.index import pack2, unpack2
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import layout
 
@@ -90,8 +92,11 @@ def snapshot(tt, device, buffers, spec):
     return out
 
 
-def posting_bounds(pack):
-    counts = pack["descriptors"].reshape(-1, 4)[:, 2].long()
+def posting_bounds(pack, *, wide=False):
+    if wide:
+        counts = pack["descriptors"].reshape(-1, 4)[:, 2].long()
+    else:
+        counts = unpack_descriptors(pack)[:, 2]
     out = torch.zeros(33 * 16, dtype=torch.int32)
     limit = min(512, len(counts))
     out[1 : limit + 1] = counts.sort(descending=True).values[:limit].cumsum(0).int()
@@ -100,9 +105,10 @@ def posting_bounds(pack):
     return out.reshape(33, 16)
 
 
-def posting_entries(pack):
+def posting_entries(pack, *, desc=None):
     """Expand native metadata in CSR encounter order, without per-list loops."""
-    desc = pack["descriptors"].reshape(-1, 4).long()
+    if desc is None:
+        desc = unpack_descriptors(pack)
     counts = desc[:, 2]
     offsets = torch.cat((torch.zeros(1, dtype=torch.long), counts.cumsum(0)))
     owners = torch.repeat_interleave(torch.arange(len(counts)), counts)

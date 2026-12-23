@@ -13,6 +13,7 @@ import torch
 import numpy as np
 
 from seoulkv4 import _payload
+from seoulkv4._postings import bound_cell
 from seoulkv4._spec import HEAD_DIMS, IndexSpec
 from seoulkv4._codecs import complete, native
 from seoulkv4._codecs.index import (
@@ -167,7 +168,7 @@ class SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
         with np.load(path, allow_pickle=False) as archive:
             version = json.loads(str(archive["metadata"])).get("version")
-        if version in (6, 9, native.VERSION):
+        if version in (6, 9, 11, native.VERSION):
             spec, payload = native.load(path)
             if nprobe is not None:
                 probes = _probe_counts(nprobe, min(c.ncentroids for c in spec.cells))
@@ -207,7 +208,9 @@ class SeoulKV4Index:
             cells = [dict(c, p=p) for c, p in zip(cells, probes)]
             metadata = dict(metadata, nprobe_source="load override")
         cells = [
-            {name: value for name, value in c.items() if name not in QUERY_FIELDS}
+            bound_cell(
+                {name: value for name, value in c.items() if name not in QUERY_FIELDS}
+            )
             for c in cells
         ]
         return cls(cells, metadata, payload=_payload.build(cells, k, v))

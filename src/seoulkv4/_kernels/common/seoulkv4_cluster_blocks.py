@@ -3,6 +3,8 @@
 import numpy as np
 import torch
 
+from seoulkv4._postings import PAGE_BYTES, POSTING_LIMIT
+
 
 def align64(n):
     return (int(n) + 63) // 64 * 64
@@ -71,7 +73,6 @@ def local_encounter_union(cell, selected, workers=24):
 
 
 PREFIX_BLOCK_ROWS = 4
-POSTING_LAYOUT = "spill2-metadata-token4-v1"
 
 
 def posting_stats(*, nc, memberships, maximum, page_bytes, pages, used, r0, r1, width):
@@ -89,7 +90,7 @@ def posting_stats(*, nc, memberships, maximum, page_bytes, pages, used, r0, r1, 
         max_block_bytes=align64(maximum * 8),
         page_bytes=page_bytes,
         pages=pages,
-        descriptor_t1_bytes=align64(nc * 16),
+        descriptor_t1_bytes=align64(nc * 4),
         prefix_bytes=width,
         first_token=first,
         token_rows=r1 - first,
@@ -104,7 +105,7 @@ def posting_stats(*, nc, memberships, maximum, page_bytes, pages, used, r0, r1, 
     )
 
 
-def pack_cluster_blocks(cell, token_prefix, page_bytes=16384):
+def pack_cluster_blocks(cell, token_prefix, page_bytes=PAGE_BYTES):
     """Keep CSR order. Prefix rows are addressed by absolute token ID."""
     if token_prefix.device.type != "cpu" or token_prefix.dtype != torch.uint8:
         raise ValueError("expected CPU uint8 token prefixes")
@@ -121,9 +122,11 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384):
     if not 0 <= r0 <= r1 <= context or (ids < r0).any() or (ids >= r1).any():
         raise ValueError("invalid retrieval zone or posting ID")
     counts = np.diff(offsets)
+    if counts.max(initial=0) > POSTING_LIMIT:
+        raise ValueError("posting list exceeds 64 entries")
     sizes = (counts * 8 + 63) // 64 * 64
     page_bytes = max(64, align64(page_bytes), int(sizes.max(initial=0)))
-    descriptors = np.zeros((align64(len(counts) * 16) // 16, 4), dtype=np.int32)
+    descriptors = np.zeros(align64(len(counts) * 4) // 4, dtype=np.uint32)
     pages = [np.zeros(page_bytes, dtype=np.uint8)]
     records = np.column_stack((ids, mates)).astype("<u4").view(np.uint8)
     pos = 0
@@ -131,7 +134,10 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384):
         if pos + size > page_bytes:
             pages.append(np.zeros(page_bytes, dtype=np.uint8))
             pos = 0
-        descriptors[cid] = len(pages) - 1, pos, n, size
+        line = ((len(pages) - 1) * page_bytes + pos) // 64
+        if line >= 1 << 24:
+            raise ValueError("posting offset exceeds descriptor range")
+        descriptors[cid] = (line << 8) | n
         if n:
             pages[-1][pos : pos + n * 8] = records[
                 offsets[cid] : offsets[cid + 1]
@@ -156,7 +162,7 @@ def pack_cluster_blocks(cell, token_prefix, page_bytes=16384):
         (0, 0, r0 - stats["first_token"], (-r1) % PREFIX_BLOCK_ROWS),
     ).contiguous()
     return dict(
-        descriptors=torch.from_numpy(descriptors.reshape(-1, 16)),
+        descriptors=torch.from_numpy(descriptors.view(np.int32).reshape(-1, 16)),
         pages=torch.from_numpy(np.stack(pages)),
         token_rows=rows.reshape(-1, width * PREFIX_BLOCK_ROWS),
         stats=stats,

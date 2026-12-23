@@ -12,7 +12,7 @@ import torch
 from seoulkv4._codecs.index import COMPLETE_VERSION as VERSION
 from seoulkv4._codecs.index import _archive_arrays, load_index
 from seoulkv4._codecs.postings import restore_postings
-from seoulkv4._kernels.common.seoulkv4_cluster_blocks import POSTING_LAYOUT
+from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
 from seoulkv4._spec import IndexSpec, validate_dim
 
 CENTROID_LAYOUT = "blackhole-native-group32-interleaved-v2"
@@ -104,21 +104,26 @@ def load(path):
             (VERSION, CENTROID_LAYOUT),
             (7, CENTROID_LAYOUT),
             (8, CENTROID_LAYOUT),
+            (10, CENTROID_LAYOUT),
         ) or meta.get("record_codec") != "fp8-e4m3fn-ftz-saturate-v1":
             raise ValueError("unsupported complete index format")
         payload = _restore(meta["payload"], archive)
         if meta["version"] == 5:
             interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
-    dim = validate_dim(meta.get("head_dim") if meta["version"] in (8, VERSION) else 256)
+    dim = validate_dim(
+        meta.get("head_dim") if meta["version"] in (8, 10, VERSION) else 256
+    )
     if len(cells) != 4 or any(c["centroids"].shape[-1] != dim for c in cells):
         raise ValueError("complete archive head dimension mismatch")
-    legacy = meta["version"] != VERSION
-    if not legacy and meta.get("posting_layout") != POSTING_LAYOUT:
+    legacy = meta["version"] < 10
+    wide = meta["version"] == 10
+    layout = WIDE_POSTING_LAYOUT if wide else POSTING_LAYOUT
+    if not legacy and meta.get("posting_layout") != layout:
         raise ValueError("unsupported posting layout")
     spec = IndexSpec.from_host(cells, payload)
     payload["postings"] = [
-        restore_postings(pack, info, dim // 4, legacy=legacy, csr=cell)
+        restore_postings(pack, info, dim // 4, legacy=legacy, wide=wide, csr=cell)
         for pack, info, cell in zip(payload["postings"], spec.cells, cells, strict=True)
     ]
     return cells, meta, payload

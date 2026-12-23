@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from seoulkv4._postings import bound_cell
 from seoulkv4._clustering import _midrise, _refined_hierarchical_ivf
 from seoulkv4._codecs.index import (
     GROUP_SCALE_SIZE,
@@ -55,5 +56,6 @@ def build_stage1_cell(
             builder=stats,
         )
     )
+    cell = bound_cell(cell)
     validate_static_cell(cell)
     return cell

@@ -19,13 +19,13 @@ from seoulkv4._codecs.complete import (
 from seoulkv4._spec import CellSpec, IndexSpec
 from seoulkv4._native import posting_bounds
 from seoulkv4._codecs.postings import restore_postings
-from seoulkv4._kernels.common.seoulkv4_cluster_blocks import POSTING_LAYOUT
+from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
 
-VERSION = 11
+VERSION = 13
 RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
 
 
-def validate(spec, payload, *, legacy=False):
+def validate(spec, payload, *, legacy=False, wide=False):
     if (
         len(spec.cells) != 4
         or len(spec.postings) != 4
@@ -129,13 +129,14 @@ def validate(spec, payload, *, legacy=False):
                 raise ValueError("invalid centroid scales/norms")
         if pack["stats"] != stats:
             raise ValueError("invalid posting manifest")
-        restored = restore_postings(pack, info, dim // 4, legacy=legacy)
-        if legacy:
+        restored = restore_postings(pack, info, dim // 4, legacy=legacy, wide=wide)
+        tensor(bounds, (33, 16), torch.int32)
+        if not torch.equal(bounds, posting_bounds(pack, wide=legacy or wide)):
+            raise ValueError("invalid posting allocation bounds")
+        if legacy or wide:
             pack.clear()
             pack.update(restored)
-        tensor(bounds, (33, 16), torch.int32)
-        if not torch.equal(bounds, posting_bounds(pack)):
-            raise ValueError("invalid posting allocation bounds")
+            bounds.copy_(posting_bounds(pack))
 
 
 def dump(path, spec, payload):
@@ -170,13 +171,15 @@ def load(path):
         with np.load(path, allow_pickle=False) as archive:
             meta = json.loads(str(archive["metadata"]))
             if (
-                meta.get("version") not in (6, 9, VERSION)
+                meta.get("version") not in (6, 9, 11, VERSION)
                 or meta.get("record_codec") != RECORD_CODEC
                 or meta.get("layout") not in (LAYOUT, LEGACY_CENTROID_LAYOUT)
             ):
                 raise ValueError("unsupported native index format")
-            legacy = meta["version"] != VERSION
-            if not legacy and meta.get("posting_layout") != POSTING_LAYOUT:
+            legacy = meta["version"] < 11
+            wide = meta["version"] == 11
+            layout = WIDE_POSTING_LAYOUT if wide else POSTING_LAYOUT
+            if not legacy and meta.get("posting_layout") != layout:
                 raise ValueError("unsupported posting layout")
             raw = meta["spec"]
             spec = IndexSpec(
@@ -187,8 +190,8 @@ def load(path):
                 raw["head_dim"] if meta["version"] != 6 else 256,
             )
             payload = _restore(meta["payload"], archive)
-        validate(spec, payload, legacy=legacy)
-        if legacy:
+        validate(spec, payload, legacy=legacy, wide=wide)
+        if legacy or wide:
             spec = replace(
                 spec, postings=tuple(p["stats"] for p in payload["postings"])
             )

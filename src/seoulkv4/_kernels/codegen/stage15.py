@@ -64,7 +64,9 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_byte
         + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
         + f"#define SKV4_BLOCK_ROWS {PREFIX_BLOCK_ROWS}\n"
         + kernel_layout(4 * prefix_bytes)
-        + stage15_defines("reader", ct_offset=ct_offset, rt_offset=rt_offset, debug=debug)
+        + stage15_defines(
+            "reader", ct_offset=ct_offset, rt_offset=rt_offset, debug=debug
+        )
         + profile_defines(profile=profile, debug=bool(debug))
         + (
             r"""#if SKV4_PROFILE
@@ -229,7 +231,7 @@ inline uint32_t select_ids(uint32_t first, uint32_t count, uint32_t block, uint3
     if (error) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t cid = fine[16 + first + i];
-        const uint32_t n = desc[i * 16 + (cid % 4) * 4 + 2];
+        const uint32_t n = desc[i * 16 + cid % 16] & 255u;
         const auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * block);
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
@@ -395,7 +397,7 @@ __attribute__((noinline)) void run() {
     for (uint32_t off = 0; off < count; off += BATCH) {
         const uint32_t end = off + BATCH < count ? off + BATCH : count;
         for (uint32_t i = off; i < end; ++i)
-            noc_async_read(get_noc_addr(f[16 + first + i] / 4, descriptors), dp + i * 64, 64);
+            noc_async_read(get_noc_addr(f[16 + first + i] / 16, descriptors), dp + i * 64, 64);
         noc_async_read_barrier();
     }
 #if SKV4_PROFILE
@@ -406,16 +408,19 @@ __attribute__((noinline)) void run() {
     for (uint32_t off = 0; off < count; off += BATCH) {
         const uint32_t end = off + BATCH < count ? off + BATCH : count;
         for (uint32_t i = off; i < end; ++i) {
-            auto m = d + i * 16 + (f[16 + first + i] % 4) * 4;
-            const uint32_t pg = m[0], at = m[1], nk = m[2], size = m[3];
+            const uint32_t word = d[i * 16 + f[16 + first + i] % 16];
+            const uint32_t nk = word & 255u;
+            if (!nk)
+                continue;
+            const uint32_t address = (word >> 8) * 64;
+            const uint32_t pg = address / PAGE, at = address % PAGE;
+            const uint32_t size = ((nk + 7) / 8) * 64;
             if constexpr (DIAGNOSTICS)
                 if (pg >= PAGES || at % 64 || at > PAGE || size > PAGE - at || size > BLOCK ||
-                    nk > CTX || size != ((nk * 8 + 63) / 64) * 64) {
+                    nk > 64 || nk > CTX) {
                     error = 6;
                     continue;
                 }
-            if (!nk)
-                continue;
             noc_async_read(get_noc_addr(pg, blocks) + at, rp + i * BLOCK, size);
             if constexpr (DIAGNOSTICS) {
                 read_bytes += size;

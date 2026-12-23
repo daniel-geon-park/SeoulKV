@@ -82,15 +82,20 @@ multiples of 16 between 16 and 512, bounded by the centroid count. The default
 is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;
 a small or concentrated cache can need a larger probe budget.
 
-Stage 1.5 stores a token ID and its other cluster ID in each posting. The
+Stage 1.5 caps each list at 64 postings, including spill. Each token keeps
+two distinct memberships. An overfull list keeps the first 64 tokens and
+moves the rest to lists with room. One 32-bit SRAM descriptor per cluster
+stores its offset and count.
+
+Each posting stores a token ID and its other cluster ID. The
 two memberships share a single 2-bit key prefix. After deduplication each
 worker reads four consecutive tokens per GDDR request and selects the rows
 it needs in local SRAM. At head dimension 256 each request is 256 bytes.
 
 `dump(path)` writes a complete NPZ without the original K/V. Torch-built
-indexes use version 10 and device-built indexes use version 11. Both record
+indexes use version 12 and device-built indexes use version 13. Both record
 the head dimension and posting layout. Device export synchronizes and reads
-back the static buffers. `load()` converts complete versions 5–9 in memory
+back the static buffers. `load()` converts complete versions 5–11 in memory
 without reclustering or modifying the file. Save the converted index once
 to skip conversion on future loads. For Stage-I-only archives use
 `SeoulKV4Index.from_legacy(path, k, v)`.

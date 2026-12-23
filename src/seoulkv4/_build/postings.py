@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control
 from seoulkv4._build.kmeans import jobs
+from seoulkv4._postings import PAGE_BYTES, POSTING_LIMIT
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
     PREFIX_BLOCK_ROWS,
     posting_stats,
@@ -108,6 +109,61 @@ for(uint32_t c=0;c<512;++c)heap[c]=0;
 for(uint32_t w=0;w<nw;++w) {noc_async_read(get_noc_addr(w,errors),temp,64);noc_async_read_barrier();error|=packet[0];}
 noc_async_read(get_noc_addr(0,totals),base+65536,nc*4);
 noc_async_read_barrier();
+// Reserve original memberships before moving excess ones. Keep the parallel
+// histogram and worker cursors untouched for the usual, already bounded case.
+constexpr uint32_t cap = get_compile_time_arg_val(BUILD_CT_CAP);
+bool overflow = false;
+for (uint32_t c = 0; c < nc; ++c) {
+    if (count[c] > cap) {
+        overflow = true;
+        count[c] = cap;
+    }
+}
+if (overflow && !error) {
+    // Reuse the zeroed offsets as per-list emission counters. Preserve the
+    // histogram's contiguous token ranges and SCATTER's worker order.
+    constexpr uint32_t batch = 128;
+    auto pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+    uint32_t dest = 0;
+    for (uint32_t w = 0; w < nw && !error; ++w) {
+        noc_async_write(base + 65536 + nc*4, get_noc_addr(w, cursors), nc*4);
+        noc_async_write_barrier();
+        const uint32_t end = n * (w + 1) / nw;
+        for (uint32_t r = n * w / nw; r < end && !error; r += batch) {
+            const uint32_t rows = end - r < batch ? end - r : batch;
+            for (uint32_t i = 0; i < rows; ++i)
+                noc_async_read(get_noc_addr(r+i, remapped), base + 64*i, 64);
+            noc_async_read_barrier();
+            for (uint32_t i = 0; i < rows && !error; ++i) {
+                auto pair = pairs + i * 16;
+                const uint32_t first = pair[0] > pair[1];
+                bool changed = false;
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const uint32_t slot = first ^ j;
+                    uint32_t cid = pair[slot];
+                    if (off[cid] == cap) {
+                        const uint32_t mate = pair[1 - slot];
+                        uint32_t tries = 0;
+                        while (count[dest] == cap || dest == mate) {
+                            if (++tries == nc) { error |= 4; break; }
+                            if (++dest == nc) dest = 0;
+                        }
+                        if (error) break;
+                        cid = dest;
+                        pair[slot] = cid;
+                        ++count[cid];
+                        if (++dest == nc) dest = 0;
+                        changed = true;
+                    }
+                    ++off[cid];
+                }
+                if (changed)
+                    noc_async_write(base + 64*i, get_noc_addr(r+i, remapped), 64);
+            }
+            noc_async_write_barrier();
+        }
+    }
+}
 for(uint32_t c=0;c<nc;++c) {
     const uint32_t run=count[c];
     off[c]=total;
@@ -126,12 +182,18 @@ for(uint32_t c=0;c<nc;++c) {
 off[nc]=total;
 if(total!=2*n)error|=2;
 noc_async_write(base+65536+nc*4,get_noc_addr(0,offsets),(nc+16)*4);
-uint32_t page_bytes=max_block>16384?max_block:16384,page=0,at=0;
+constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
+uint32_t page = 0, at = 0;
 for(uint32_t c=0;c<nc;++c) {
     uint32_t num=count[c],bytes=((num*8+63)/64)*64;
     if(at+bytes>page_bytes){++page;at=0;}
-    uint32_t j=(c%4)*4;packet[j]=page;packet[j+1]=at;packet[j+2]=num;packet[j+3]=bytes;at+=bytes;
-    if(c%4==3){noc_async_write(temp,get_noc_addr(c/4,descriptors),64);noc_async_write_barrier();}
+    const uint32_t line = page * (page_bytes / 64) + at / 64;
+    packet[c % 16] = (line << 8) | num;
+    at += bytes;
+    if (c % 16 == 15) {
+        noc_async_write(temp, get_noc_addr(c / 16, descriptors), 64);
+        noc_async_write_barrier();
+    }
 }
 for(uint32_t end=512;end>1;--end) {
     uint32_t v=heap[0];heap[0]=heap[end-1];heap[end-1]=v;
@@ -149,7 +211,6 @@ packet[4]=page+1;packet[5]=total;packet[6]=sum_block;
 noc_async_write(temp,get_noc_addr(0,status),64);noc_async_write_barrier();
 """
 
-PAGE_BYTES = 16384
 # At 128K, 2*n records plus at most 56B of alignment per list are
 # <4 MiB per head. Next-fit uses at most twice that many 16KiB pages.
 PAGE_LIMIT = 512
@@ -214,11 +275,18 @@ auto desc=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto off=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
 auto entry=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+128);
 auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+192);
-uint32_t last_desc=0xffffffffu,last_off=0xffffffffu;
+uint32_t last_desc = 0xffffffffu;
 for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
-    if(c/4!=last_desc){noc_async_read(get_noc_addr(c/4,descriptors),base,64);noc_async_read_barrier();last_desc=c/4;}
-    if(c/16!=last_off){noc_async_read(get_noc_addr(0,offsets)+(c/16)*64,base+64,64);noc_async_read_barrier();last_off=c/16;}
-    uint32_t page=desc[(c%4)*4],at=desc[(c%4)*4+1],n=desc[(c%4)*4+2],start=off[c%16];
+    if (c / 16 != last_desc) {
+        noc_async_read(get_noc_addr(c / 16, descriptors), base, 64);
+        noc_async_read(get_noc_addr(0, offsets) + (c / 16)*64, base + 64, 64);
+        noc_async_read_barrier();
+        last_desc = c / 16;
+    }
+    constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
+    const uint32_t word = desc[c % 16], address = (word >> 8) * 64;
+    const uint32_t page = address / page_bytes, at = address % page_bytes;
+    const uint32_t n = word & 255, start = off[c % 16];
     for(uint32_t j=0;j<n;j+=8) {
         for(uint32_t d=0;d<16;++d)packet[d]=0;
         for(uint32_t k=0;k<8 && j+k<n;++k){noc_async_read(get_noc_addr(start+j+k,entries),base+128,64);noc_async_read_barrier();packet[k*2]=entry[0];packet[k*2+1]=entry[1];}
@@ -338,7 +406,7 @@ def build(
         scratch=(nw + 1) * 512,
     )
     offsets = allocate(tt, device, 1, nc + 16, tt.uint32)
-    descriptors = allocate(tt, device, nc // 4, 16, tt.uint32, l1=True)
+    descriptors = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     bounds = allocate(tt, device, 33, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
     launch(
@@ -347,6 +415,8 @@ def build(
         PLAN,
         dict(
             totals=totals,
+            remapped=remapped,
+            cursors=cursors,
             errors=errors,
             offsets=offsets,
             descriptors=descriptors,
@@ -355,6 +425,8 @@ def build(
         ),
         pages=dict(
             totals=nc * 4,
+            remapped=64,
+            cursors=nc * 4,
             errors=64,
             offsets=(nc + 16) * 4,
             descriptors=64,
@@ -362,7 +434,7 @@ def build(
             status=64,
         ),
         queue=queue,
-        scalars=dict(nc=nc, workers=nw, n=n),
+        scalars=dict(nc=nc, workers=nw, n=n, cap=POSTING_LIMIT, page_bytes=PAGE_BYTES),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
@@ -444,6 +516,7 @@ def build(
             r0=r0,
             n=n,
             block_rows=PREFIX_BLOCK_ROWS,
+            page_bytes=PAGE_BYTES,
             **limits,
         ),
         jobs=[
@@ -464,7 +537,13 @@ def build(
 
 def manifest(nc, stat, dim=256, *, r0):
     _, maximum, max_block, page_bytes, npages, total, used = stat[:7]
-    if stat[0] or total % 2 or max_block != (maximum * 8 + 63) // 64 * 64:
+    if (
+        stat[0]
+        or total % 2
+        or maximum > POSTING_LIMIT
+        or page_bytes != PAGE_BYTES
+        or max_block != (maximum * 8 + 63) // 64 * 64
+    ):
         raise ValueError("invalid spill-2 membership or metadata size")
     return posting_stats(
         nc=nc,

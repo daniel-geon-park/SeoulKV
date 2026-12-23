@@ -16,8 +16,8 @@ layer-cache helper appends generated tokens to a dense tail.
 
 The builder infers D from matching K/V shapes. An index, all queries and
 all appended rows share that width. Check `index.metadata()["head_dim"]`
-after loading a saved index. Older archives retain D=256. Narrow complete
-and device-built archives use versions 8 and 9 respectively.
+after loading a saved index. Versions 5–7 retain D=256. Starting with versions 8 and 9,
+complete and device-built archives also support narrower heads.
 
 The persistent packed planes occupy D/4 bytes per two bits and D/2 bytes
 per four bits per row, before page alignment. Each FP8 [V,K] row uses 2D
@@ -119,7 +119,17 @@ class SeoulKV4Index:
   rejected. Both paths construct all key planes, posting blocks, centroid
   layouts, FP32 scales and FP8 `[V|K]` records. No original K/V is retained.
   Each spill-2 posting stores only a pair of 32-bit IDs for the token and
-  its other cluster. Each list occupies a multiple of 64 bytes. A separate
+  its other cluster. A list holds at most 64 entries including spill.
+  The builder reserves the first 64 tokens per physical cluster in token ID
+  order. It assigns excess edges in token order (lower cluster ID first)
+  to the next available cluster in cyclic order, skipping the mate.
+  Both memberships survive. The centroid vectors stay unchanged. This
+  reassignment can change recall when a list overflows.
+
+  Each list occupies 0–512 bytes in a single 16 KiB page. The low byte
+  of its SRAM descriptor holds the count (0–64). The high 24 bits hold
+  the linear offset in 64-byte units. Sixteen descriptors fit in 64 bytes.
+  Decode derives the aligned request length from the count. A separate
   table holds one D/4-byte prefix per retrieval token. Blocks start on
   absolute token IDs divisible by four. Rows outside the retrieval range
   in the first and last blocks are zero. The NCRISC reader gathers a block
@@ -145,9 +155,9 @@ class SeoulKV4Index:
   count. Each execution checks that the key pool fits Stage 1.5 capacity and
   contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
   does not supply enough candidates; budgets are never silently reduced.
-- `dump(path)` saves a complete NPZ (Torch version 10, native version 11).
+- `dump(path)` saves a complete NPZ (Torch version 12, native version 13).
   Both formats record the head dimension and posting layout
-  `spill2-metadata-token4-v1`. The archive includes context, head order, zones,
+  `spill2-cap64-u32-token4-v2`. The archive includes context, head order, zones,
   centroid/posting summaries, key planes, scale tiles and quantized FP8 K/V.
   Payload arrays carry SHA-256 checksums. Queries, execution workspace and
   device addresses are excluded. Native export explicitly reads device buffers
@@ -155,11 +165,13 @@ class SeoulKV4Index:
   absent in TT-built files; payload checksums are still mandatory. FP8 uses the pinned TT-Metal E4M3 codec:
   saturation at 448, input-subnormal flush to signed zero and nearest-even
   rounding. The stored FP8 bytes are not re-quantized from original K/V at run.
-- `load(path)` accepts versions 5–11 and restores a complete artifact without clustering or original K/V.
+- `load(path)` accepts versions 5–13 and restores a complete artifact without clustering or original K/V.
   The current layout interleaves two Coarse pages in each word and orders the Fine
   residual plane to match. The Coarse plane takes D/4 bytes per centroid.
   The loader checks payload checksums and validates both copies of each
   legacy prefix before repacking versions 5–9. Conflicting copies are rejected.
+  Versions 5–11 migrate to the current posting limit and descriptor format
+  after validation. Save the result to avoid conversion on later loads.
   Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
   convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
   and builds the missing payloads without rerunning clustering.

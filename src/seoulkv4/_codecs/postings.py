@@ -8,11 +8,13 @@ from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
     posting_stats,
 )
 from seoulkv4._native import posting_entries
+from seoulkv4._postings import PAGE_BYTES, POSTING_LIMIT, bound_cell, unpack_descriptors
 
 
-def restore_postings(pack, info, width, *, legacy=False, csr=None):
+def restore_postings(pack, info, width, *, legacy=False, wide=False, csr=None):
     """Validate descriptors before following offsets, even with valid checksums."""
     nc = info.ncentroids
+    old = legacy or wide
     fields = {"descriptors", "pages", "stats"}
     if not legacy:
         fields.add("token_rows")
@@ -38,20 +40,23 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
         or type(pages) is not int
         or pages < 1
         or desc.dtype != torch.int32
-        or desc.shape != (nc // 4, 16)
+        or desc.shape != (nc // (4 if old else 16), 16)
+        or (not old and page_bytes != PAGE_BYTES)
+        or (not legacy and stats.get("clusters") != nc)
         or data.dtype != torch.uint8
         or data.shape != (pages, page_bytes)
         or stats.get("prefix_bytes", 64) != width
     ):
         raise ValueError("invalid posting storage")
-    d = desc.view(-1, 4).long()
+    d = desc.view(-1, 4).long() if old else unpack_descriptors(pack)
     count, size = d[:, 2], d[:, 3]
     headers = (count * 8 + 63) // 64 * 64
     expected = headers + (count * width + 63) // 64 * 64 if legacy else headers
     linear = d[:, 0] * page_bytes + d[:, 1]
     if (
         (d < 0).any()
-        or (d[:, 0] >= pages).any()
+        or (linear + size > pages * page_bytes).any()
+        or (not old and (count > POSTING_LIMIT).any())
         or (d[:, 1] % 64).any()
         or (d[:, 1] + size > page_bytes).any()
         or (linear[1:] < linear[:-1] + size[:-1]).any()
@@ -60,7 +65,7 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
         or not 0 <= info.r0 < info.r1 <= info.context
     ):
         raise ValueError("invalid posting descriptors")
-    offsets, ids, mates, owners = posting_entries(pack)
+    offsets, ids, mates, owners = posting_entries(pack, desc=d)
     if csr is not None and (
         not torch.equal(csr["offsets"], offsets) or not torch.equal(csr["values"], ids)
     ):
@@ -75,6 +80,13 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
     ):
         raise ValueError("invalid spill-2 pairing")
 
+    def migrate(prefix):
+        cell = bound_cell(dict(info.runtime(), offsets=offsets, values=ids))
+        if csr is not None:
+            for field in ("offsets", "values"):
+                csr[field] = cell[field].to(csr[field].dtype)
+        return pack_cluster_blocks(cell, prefix)
+
     if legacy:
         # Both occurrences must agree. Read each old cluster-local row as
         # aligned 16B pieces so D=192 needs no padded 64B gather.
@@ -86,11 +98,9 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
             raise ValueError("inconsistent legacy prefix copies")
         prefix = torch.zeros((info.context, width), dtype=torch.uint8)
         prefix[info.r0 : info.r1] = old[a]
-        return pack_cluster_blocks(
-            dict(info.runtime(), offsets=offsets, values=ids), prefix
-        )
+        return migrate(prefix)
 
-    if stats != posting_stats(
+    expected_stats = posting_stats(
         nc=nc,
         memberships=len(ids),
         maximum=int(count.max()),
@@ -100,7 +110,10 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
         r0=info.r0,
         r1=info.r1,
         width=width,
-    ):
+    )
+    if wide:
+        expected_stats["descriptor_t1_bytes"] = nc * 16
+    if stats != expected_stats:
         raise ValueError("invalid token table manifest")
     table = pack["token_rows"]
     blocks = (stats["token_rows"] + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
@@ -112,4 +125,9 @@ def restore_postings(pack, info, width, *, legacy=False, csr=None):
         or rows[stats["token_rows"] :].any()
     ):
         raise ValueError("nonzero token table padding")
+    if wide:
+        prefix = torch.zeros((info.context, width), dtype=torch.uint8)
+        begin = info.r0 - stats["first_token"]
+        prefix[info.r0 : info.r1] = rows[begin : stats["token_rows"]]
+        return migrate(prefix)
     return pack
