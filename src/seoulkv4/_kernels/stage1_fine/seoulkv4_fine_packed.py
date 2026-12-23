@@ -17,6 +17,7 @@ from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._spec import TilePlan, fine_page_bytes
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.common.mask_handoff import tag_offset
+from seoulkv4._kernels.common.noc import dataflow_pair
 
 
 def sources(
@@ -325,6 +326,7 @@ def build(
     static_buffers=None,
     scratch_in_dram=False,
     capture_scores=True,
+    read_noc=None,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     direct_rows = not capture_scores
@@ -599,6 +601,9 @@ def build(
         del writer_tensors["scores"]
     if dual_reader:
         writer_tensors["upper"] = upper
+    reader_config, writer_config = dataflow_pair(
+        tt, tt.NOC.NOC_0 if read_noc is None else read_noc
+    )
     for index, (point, first, local_n, live) in enumerate(shards):
         native_args = selection["args"](index) if select else None
         # With a live Coarse handoff, loop bounds come from the header.
@@ -617,7 +622,7 @@ def build(
                 score=int(score),
                 **(dict(chunks=capacity // 32) if select else {}),
             ),
-            tt.ReaderConfigDescriptor(),
+            reader_config,
             point,
             reader_rt.pack(
                 **{
@@ -660,7 +665,7 @@ def build(
                     else {}
                 ),
             ),
-            tt.WriterConfigDescriptor(),
+            writer_config,
             point,
             writer_rt.pack(
                 **{
@@ -755,6 +760,9 @@ def build_all(
             static_buffers=None if static_buffers is None else static_buffers[index],
             scratch_in_dram=scratch_in_dram,
             capture_scores=capture_scores,
+            # Route the lower-plane gather by KV slot. The BRISC serving
+            # upper-plane requests stays on the opposite NoC for that slot.
+            read_noc=tt.NOC.NOC_0 if index * 2 < len(groups) else tt.NOC.NOC_1,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]
