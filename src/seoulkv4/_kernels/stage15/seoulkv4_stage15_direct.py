@@ -43,7 +43,7 @@ def build_direct(
     cluster_ingest,
     scratch_in_dram=False,
 ):
-    from seoulkv4._kernels.stage2.seoulkv4_stage2_fused import _ranges
+    from seoulkv4._kernels.common.core_ranges import core_ranges
 
     if cluster_ingest.get("kind") != "distributed":
         raise ValueError("Stage1.5 requires distributed cluster ingestion")
@@ -54,7 +54,7 @@ def build_direct(
     chunks = (local + 2047) // 2048
     bitmap_domain = n15
     points = [p for g in groups for p in g]
-    cores = _ranges(tt, points)
+    cores = core_ranges(tt, points)
 
     def alloc(rows, cols, dtype):
         return tt.allocate_tensor_on_device(
@@ -252,7 +252,7 @@ def build_direct(
                 ),
                 ict,
                 irt,
-                _ranges(tt, group),
+                core_ranges(tt, group),
             )
         )
         io.extend(part["io"])
@@ -275,7 +275,7 @@ def build_direct(
                 ),
                 ct,
                 wrt,
-                _ranges(tt, targets),
+                core_ranges(tt, targets),
             )
         )
     descriptor = tt.ProgramDescriptor(
