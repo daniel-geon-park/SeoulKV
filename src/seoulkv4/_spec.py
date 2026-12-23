@@ -5,6 +5,18 @@ from math import lcm
 
 
 HEAD_DIMS = (128, 192, 256)
+FINE_BLOCK_ROWS = 8
+MIDDLE_BLOCK_ROWS = 4
+
+
+def fine_page_bytes(row_bytes):
+    """One aligned block of consecutive centroid residuals per GDDR page."""
+    return FINE_BLOCK_ROWS * row_bytes
+
+
+def middle_page_bytes(row_bytes):
+    """One aligned block of consecutive Stage 1.6 token residuals per GDDR page."""
+    return MIDDLE_BLOCK_ROWS * row_bytes
 
 
 def page_bytes(row_bytes):
@@ -48,9 +60,7 @@ def kernel_layout(dim):
     return (
         plan.defines()
         + f"#define SKV4_PLANE {plane}\n"
-        f"#define SKV4_PAGE2 {page_bytes(plane)}\n"
         f"#define SKV4_PAGE4 {page_bytes(2 * plane)}\n"
-        f"#define SKV4_ROWS2 {page_bytes(plane) // plane}\n"
         f"#define SKV4_ROWS4 {page_bytes(2 * plane) // (2 * plane)}\n"
     )
 

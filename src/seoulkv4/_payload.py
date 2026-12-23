@@ -2,7 +2,7 @@
 
 import torch
 
-from seoulkv4._spec import page_bytes
+from seoulkv4._spec import fine_page_bytes, middle_page_bytes, page_bytes
 
 from seoulkv4._codecs.keys import _stage15_key_codec, encode_planes
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import pack_cluster_blocks
@@ -95,7 +95,7 @@ def upload(tt, device, payload):
     buffers = {
         "query_scales": tensor(device_scale_pages(payload["query_scales"]), tt.uint8),
         "residual2": tensor(
-            payload["residual2"].reshape(1, 1, -1, page_bytes(width)),
+            payload["residual2"].reshape(1, 1, -1, middle_page_bytes(width)),
             tt.uint8,
             dram=True,
         ),
@@ -112,7 +112,9 @@ def upload(tt, device, payload):
         "fine": [
             {
                 name: tensor(
-                    value.reshape(-1, page_bytes(width)) if name == "lower" else value,
+                    value.reshape(-1, fine_page_bytes(width))
+                    if name == "lower"
+                    else value,
                     tt.uint8,
                     dram=name == "lower",
                 )

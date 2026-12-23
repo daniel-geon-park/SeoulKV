@@ -1,8 +1,8 @@
 """Packed Fine decoder/scorer with single-program native TopP selection.
 
 T1 upper planes and one FP16-valued scale per 32-centroid group (stored as
-FP32); T2 lower64B records. The reader gathers32 centroid records per batch
-directly into left/right UInt32 faces.
+FP32); T2 lower pages contain consecutive centroid rows. The reader gathers
+the live rows of a 32-centroid batch into interleaved UInt32 faces.
 Metadata scratch is immutable through MATH consumption. No scalar nibble LUT
 expansion, no host dequantization, no GDDR intermediate in the scoring path.
 """
@@ -14,7 +14,7 @@ import os
 import torch
 
 from seoulkv4._kernels.codegen.plane_tiles import plane_order
-from seoulkv4._spec import TilePlan
+from seoulkv4._spec import TilePlan, fine_page_bytes
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.common.mask_handoff import tag_offset
 
@@ -390,11 +390,14 @@ def build(
         query_order = fine_coordinate_order(plan.dim)
     else:
         query_order = plane_order(plan.dim)
+    lower_page = fine_page_bytes(plan.dim // 4)
     lower = (
-        upload(lower_value, tt.uint8, dram=True)
+        upload(lower_value.reshape(-1, lower_page), tt.uint8, dram=True)
         if static_buffers is None
         else static_buffers["lower"]
     )
+    if lower.shape[-1] != lower_page:
+        raise ValueError("Fine lower-plane storage has the wrong physical page size")
     if cell.get("centroid_codec") != "fp16-scale-odd-v1":
         raise ValueError(
             "convert the reference cell with upgrade_cell before Fine construction"
@@ -509,8 +512,8 @@ def build(
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
         (CB.SCALES, tt.uint8, scale_bytes, 1),
     ]
-    if plan.dim != 256:
-        cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 4096, 1))
+    # A full chunk can hit 32 distinct blocks. Leave room to align the base.
+    cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 32 * lower_page + 64, 1))
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
@@ -698,6 +701,7 @@ def build(
         native_selection=select,
         dynamic_external=dynamic_external,
         input_supply="dual-risc" if dual_reader else "ncrisc",
+        lower_page_bytes=int(lower.shape[-1]),
         centroid_scale_group=32,
         centroid_scale_t1_bytes=scale_transport_bytes,
         query=query,

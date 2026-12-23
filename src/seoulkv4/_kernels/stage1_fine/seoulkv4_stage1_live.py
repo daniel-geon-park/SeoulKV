@@ -238,6 +238,7 @@ def metadata(state):
             "one shared T1 tensor)"
         ),
         fine="runtime-dynamic merged 2->4-bit Fine, block-cached shared upper words",
+        fine_lower_page_bytes=[item["lower_page_bytes"] for item in state["fine"]],
         selection=(
             "Coarse K512 lower-bound thresholds -> upper-bound survivor masks; "
             "Fine odd-BF16/post-scale K512"

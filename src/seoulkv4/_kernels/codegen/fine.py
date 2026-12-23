@@ -1,6 +1,6 @@
 """Explicit Fine source generation for packed input, live selection and diagnostics."""
 
-from seoulkv4._spec import kernel_layout
+from seoulkv4._spec import FINE_BLOCK_ROWS, kernel_layout
 from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
 from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
@@ -50,6 +50,7 @@ def reader(
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        f"#define SKV4_FINE_BLOCK_ROWS {FINE_BLOCK_ROWS}\n"
         + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
@@ -166,8 +167,8 @@ void kernel_main() {
 #else
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 64);
 #endif
-    PlaneGather<SKV4_PLANE> gather;
-    const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), SKV4_PAGE2);
+    PlaneGather<SKV4_PLANE, SKV4_FINE_BLOCK_ROWS, 64> gather(get_write_ptr(SKV4_CB_ROW_SCRATCH));
+    const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), gather.block_bytes);
     const auto tables = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_TABLES), 64);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
@@ -360,7 +361,7 @@ void kernel_main() {
 #else
         const uint32_t key = selected[row];
 #endif
-        const uint32_t dst = first_tile + (row / 16) * 2048 + (row % 16) * 64;
+        [[maybe_unused]] const uint32_t dst = first_tile + (row / 16) * 2048 + (row % 16) * 64;
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -378,7 +379,7 @@ void kernel_main() {
 #endif
 #endif
 #endif
-        gather.issue(get_noc_addr(key / SKV4_ROWS2, lower) + key % SKV4_ROWS2 * SKV4_PLANE, row, dst);
+        gather.issue(lower, key, row);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -749,7 +750,7 @@ void kernel_main() {
 #else
             const uint32_t key = selected[chunk * 32 + row];
 #endif
-            const uint32_t dst = tile + (row / 16) * 2048 + (row % 16) * 64;
+            [[maybe_unused]] const uint32_t dst = tile + (row / 16) * 2048 + (row % 16) * 64;
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
@@ -767,7 +768,7 @@ void kernel_main() {
 #endif
 #endif
 #endif
-            gather.issue(get_noc_addr(key / SKV4_ROWS2, lower) + key % SKV4_ROWS2 * SKV4_PLANE, row, dst);
+            gather.issue(lower, key, row);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC

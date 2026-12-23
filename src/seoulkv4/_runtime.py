@@ -4,6 +4,7 @@ import os
 import torch
 
 from seoulkv4 import _payload
+from seoulkv4._spec import middle_page_bytes
 from seoulkv4._kernels.query_prepare import abi as query_prepare_abi
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
 from seoulkv4._kernels.stage15 import seoulkv4_stage15_fused as fused_stage15
@@ -54,6 +55,10 @@ def initialize(ttnn, device, q, index, args):
     n = group * args.skv4_stage15_union_m
 
     static = index._materialize(ttnn, device)
+    if static["residual2"].shape[-1] != middle_page_bytes(d // 4):
+        raise ValueError(
+            "Stage 1.6 middle-plane storage has the wrong physical page size"
+        )
     stage1_state = stage1_live.prepare(
         ttnn, device, q, args, index=index, static_buffers=static
     )
@@ -396,6 +401,9 @@ def metadata(state):
         "program_count": state.get("selector", {}).get("program_count"),
         "stage16_scoring": state.get("selector", {}).get("stage16_scoring"),
         "stage16_gather": state.get("selector", {}).get("stage16_gather"),
+        "stage16_middle_page_bytes": int(
+            state["stage16_inputs"]["residual2"].shape[-1]
+        ),
         "stage16_merge": state.get("selector", {}).get("stage16_merge"),
         "stage16_frontier_packet_bytes": state.get("selector", {}).get(
             "stage16_frontier_packet_bytes"

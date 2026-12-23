@@ -77,9 +77,7 @@ ENUMERATE = r"""
             const uint32_t tag = next_tag();
             selected[issued] = tag;
             const uint32_t key = tag & 0x0fffffffu;
-            const uint32_t dst = first_tile + (issued / 16) * 2048 + (issued % 16) * 64;
-            gather.issue(get_noc_addr(key / SKV4_ROWS2, lower) + key % SKV4_ROWS2 * SKV4_PLANE,
-                         issued, dst);
+            gather.issue(lower, key, issued);
         }
         cb_reserve_back(SKV4_CB_UPPER_JOB, 1);
         auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_JOB));

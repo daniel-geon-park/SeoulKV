@@ -1,6 +1,6 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
-from seoulkv4._spec import page_bytes
+from seoulkv4._spec import middle_page_bytes, page_bytes
 from seoulkv4._build import vector_codec
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
@@ -165,7 +165,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         jobs=[dict(head=h) for h in range(4)],
     )
     prefix = allocate(tt, device, 4 * context, 64, tt.uint8)
-    p2, p4 = page_bytes(dim // 4), page_bytes(dim // 2)
+    p2, p4 = middle_page_bytes(dim // 4), page_bytes(dim // 2)
     residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
     residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
     kv8 = allocate(tt, device, 4 * context, 2 * dim, tt.fp8_e4m3)

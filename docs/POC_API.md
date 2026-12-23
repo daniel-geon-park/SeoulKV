@@ -24,6 +24,12 @@ per four bits per row, before page alignment. Each FP8 [V,K] row uses 2D
 bytes. Some compute stages use padded 256-column workspaces. The logical
 attention scale is 1/√D and the output has exactly D coordinates.
 
+On device, one GDDR page holds eight consecutive Fine centroid residuals
+(2D bytes) or four consecutive Stage 1.6 key residuals (D bytes). Each
+reader reuses its last page and copies only the requested rows into the
+scorer. These page sizes change neither the saved index nor the number of
+keys scored. They trade extra bytes read for fewer GDDR requests.
+
 ### Appending generated tokens
 
 Build one layer cache per full-attention layer and keep it until the sequence ends.

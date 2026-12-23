@@ -83,9 +83,9 @@ def build(
         queue.status("centroids", status)
     elif read_control(tt, status, 16)[0]:
         raise ValueError("nonfinite centroids")
-    from seoulkv4._spec import page_bytes
+    from seoulkv4._spec import fine_page_bytes
 
-    lower_page = page_bytes(dim // 4)
+    lower_page = fine_page_bytes(dim // 4)
     upper_groups = (nc + 63) // 64 * 2
     coarse = dict(
         upper=allocate(tt, device, upper_groups // 2, 16 * dim, tt.uint8, l1=True),
