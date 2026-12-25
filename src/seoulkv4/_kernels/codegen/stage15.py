@@ -295,6 +295,15 @@ __attribute__((noinline)) uint32_t gather_prefixes(
     return requests;
 }
 
+// The high-CID tail in norm-sorted lists tends to be longer. Use a
+// fixed linear cost ramp in Fine order to keep the read count unchanged.
+// This concave prefix curve starts/ends at 0/n. Capping by w * LOCAL
+// bounds every adjacent difference, including the crossover interval.
+inline uint32_t posting_cut(uint32_t w, uint32_t n) {
+    constexpr uint32_t slope = 8;
+    const uint32_t cut = n * w * (slope * NW + NW - w) / (slope * NW * NW);
+    return cut < w * LOCAL ? cut : w * LOCAL;
+}
 __attribute__((noinline)) void run() {
     uint64_t start = 0;
     if constexpr (DIAGNOSTICS)
@@ -341,7 +350,8 @@ __attribute__((noinline)) void run() {
         for (uint32_t t = 1; t < (16 + n + 15) / 16; ++t)
             noc_async_read(get_noc_addr(t, fine), base + t * 64, 64);
     noc_async_read_barrier();
-    const uint32_t first = error ? 0 : n * worker / NW, last = error ? 0 : n * (worker + 1) / NW;
+    const uint32_t first = error ? 0 : posting_cut(worker, n);
+    const uint32_t last = error ? 0 : posting_cut(worker + 1, n);
     if (!error)
         for (uint32_t i = first; i < last; ++i) {
             if (f[16 + i] >= NC)
