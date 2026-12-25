@@ -380,6 +380,11 @@ __attribute__((noinline)) void run() {
         noc_async_write(bp + worker * MW * 4, ip_peer(0, bp + worker * MW * 4), MW * 4);
     noc_async_write_barrier();
     arrive();
+    // Posting addresses depend on the Fine IDs only. Keep the first
+    // batch of descriptor reads in flight through the bitmap fanout.
+    const uint32_t prefetch = count < BATCH ? count : BATCH;
+    for (uint32_t i = 0; i < prefetch; ++i)
+        noc_async_read(get_noc_addr(f[16 + first + i] / 16, descriptors), dp + i * 64, 64);
     if (!worker) {
         root_wait(1);
         for (uint32_t w = 1; w < NW; ++w)
@@ -387,14 +392,14 @@ __attribute__((noinline)) void run() {
         noc_async_write_barrier();
         publish();
     }
-    await_phase(1);
 #if SKV4_PROFILE
     // Keep SETUP_E off line 379 in v0.77 generated code (SDPA S_CORR_FUSED hash).
     DeviceTimestampedData("SKV_DI_SETUP_E", 0);
     DeviceTimestampedData("SKV_DI_FETCH_B", 0);
     DeviceTimestampedData("SKV_DI_DESCRIPTORS_B", 0);
 #endif
-    for (uint32_t off = 0; off < count; off += BATCH) {
+    noc_async_read_barrier();
+    for (uint32_t off = prefetch; off < count; off += BATCH) {
         const uint32_t end = off + BATCH < count ? off + BATCH : count;
         for (uint32_t i = off; i < end; ++i)
             noc_async_read(get_noc_addr(f[16 + first + i] / 16, descriptors), dp + i * 64, 64);
@@ -435,6 +440,7 @@ __attribute__((noinline)) void run() {
     DeviceTimestampedData("SKV_DI_FETCH_E", 0);
     DeviceTimestampedData("SKV_DI_COMPACT_B", 0);
 #endif
+    await_phase(1);
     const uint32_t live = select_ids(first, count, BLOCK, rp, NC, first_token,
                                      row_count, f, d, bitmap, ids, error);
 #if SKV4_PROFILE
@@ -1555,7 +1561,20 @@ void kernel_main() {
     if(!compact_pair || (shard&1u)==0) {
         auto own=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
             get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES)+quarter_off[quarter]*2);
-        for(uint32_t i=0;i<LIVE_KEYS;++i) own[i]=src[i];
+        // A quarter starts on a 32-score boundary. Bound the copy to the
+        // actual live scores even in the very last partial input tile.
+        auto src32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+        auto own32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(own);
+        const uint32_t words = LIVE_KEYS / 2;
+        uint32_t i = 0;
+        for (; i + 4 <= words; i += 4) {
+            const uint32_t a = src32[i], b = src32[i+1];
+            const uint32_t c = src32[i+2], d = src32[i+3];
+            own32[i] = a; own32[i+1] = b;
+            own32[i+2] = c; own32[i+3] = d;
+        }
+        for (; i < words; ++i) own32[i] = src32[i];
+        if (LIVE_KEYS & 1u) own[LIVE_KEYS-1] = src[LIVE_KEYS-1];
         if(!shard_live)
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES))[0]=0xff80u;
     }
