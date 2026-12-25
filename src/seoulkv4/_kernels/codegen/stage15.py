@@ -767,14 +767,12 @@ void kernel_main() {
     const uint32_t tree_shard=worker/G;
     const bool tree_compact_pair=UNIQUE<=6*1024;
     if(tree_compact_pair && tree_shard==0) {
-        cb_reserve_back(SKV4_CB_PEER_VALUES,4);
         cb_reserve_back(SKV4_CB_PEER_INDICES,4);
         auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             get_semaphore(SKV4_SEM_TREE_FRONTIERS_READY));
         // Only the two completed peer pairs signal the root here.
         noc_semaphore_wait_min(ready,2);
         noc_semaphore_set(ready,0);
-        cb_push_back(SKV4_CB_PEER_VALUES,4);
         cb_push_back(SKV4_CB_PEER_INDICES,4);
     } else if(!tree_compact_pair && (tree_shard&1u)==0) {
         const uint32_t receives=tree_shard==0?3:1;
@@ -1143,6 +1141,22 @@ template<typename T> inline T s15_compute_1_arg(uint32_t i) { return get_arg_val
 #define get_arg_val s15_compute_1_arg
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+// The raw TopK coordinate is [pair:5 | column:5 | tile:1 | row:5].
+// Keep it in the score's low half until both peer reductions finish.
+// In the compact path pairs 0..2 occupy bits 11..12. Convert the
+// native tile coordinate to physical row order only once, on the root.
+// BF16 ties may resolve differently than a separate UInt32 index tree.
+inline void split_pair_frontier(uint32_t unused) {
+    #pragma GCC unroll 2
+    for (uint32_t i = 0; i < 64; ++i) {
+        sfpi::vUInt bits = sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt pos = (bits & 0x1800u) |
+            (sfpi::shft(bits, -6) & 15u) | sfpi::shft(bits & 15u, 4) |
+            sfpi::shft(bits & 1024u, -2) | sfpi::shft(bits & 48u, 5);
+        sfpi::dst_reg[64 + i].mode<sfpi::DataLayout::U32>() = pos;
+        sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = bits & 0xffff0000u;
+    }
+}
 inline void source_remap_large(
         uint32_t base,uint32_t q1,uint32_t q2,uint32_t q3,uint32_t live) {
     #pragma GCC unroll 4
@@ -1216,9 +1230,6 @@ __attribute__((noinline)) void s15_compute_1() {
             }
             pair_live[side]=total;
         }
-        if(shard==0) topk_xl_separate_indices_row_major_init_static<0,0>();
-        else if(shard==2) topk_xl_separate_indices_row_major_init_static<0,2048>();
-        else topk_xl_separate_indices_row_major_init_static<0,4096>();
         in.wait_front(1);
         topk_xl_copy_tile_init(SKV4_CB_LOCAL_SCORE_TILES);
         topk_xl_copy_tile<1024>(SKV4_CB_LOCAL_SCORE_TILES,0,0,pair_live[0]?pair_live[0]:1);
@@ -1229,14 +1240,11 @@ __attribute__((noinline)) void s15_compute_1() {
         topk_xl_copy_tile<1024>(SKV4_CB_COMPACT_TOPK_INPUT,1,0,pair_live[1]?pair_live[1]:1);
         child.pop_front(1);
         topk_xl_add_lsb_indices_init();
-        topk_xl_add_lsb_indices<2048,0>(0);
+        if (shard == 0) topk_xl_add_lsb_indices<2048,0>(0);
+        else if (shard == 2) topk_xl_add_lsb_indices<2048,1>(0);
+        else topk_xl_add_lsb_indices<2048,2>(0);
         topk_xl_init<2048,true>();
-        topk_xl_local_sort<2048>(0,false);
-        topk_xl_separate_indices_row_major_reinit();
-        topk_xl_separate_indices_row_major<2048>(0);
-        topk_xl_separate_indices_row_major_advance_chunk_base<2048>();
-        topk_xl_init<2048,false>();
-        topk_xl_rebuild<2048,false>(0,shard!=0);
+        topk_xl_local_sort<2048>(0,shard!=0);
     } else {
         topk_xl_separate_indices_row_major_init_static<0,0>();
         chunk_large(in,0,chunks==1?tail:2048,false);
@@ -1257,12 +1265,16 @@ __attribute__((noinline)) void s15_compute_1() {
             + r"""u,q1,q2,q3,live));
     }
     tile_regs_commit(); tile_regs_wait();
-    values.reserve_back(2);
-    pack_tile(0,SKV4_CB_FRONTIER_VALUES); pack_tile(1,SKV4_CB_FRONTIER_VALUES);
-    values.push_back(2);
+    if (!compact_pair) {
+        values.reserve_back(2);
+        pack_tile(0,SKV4_CB_FRONTIER_VALUES); pack_tile(1,SKV4_CB_FRONTIER_VALUES);
+        values.push_back(2);
+    }
     pack_reconfig_data_format(SKV4_CB_FRONTIER_INDICES);
     indices.reserve_back(2);
-    pack_tile(2,SKV4_CB_FRONTIER_INDICES); pack_tile(3,SKV4_CB_FRONTIER_INDICES);
+    const uint32_t out_tile = compact_pair ? 0 : 2;
+    pack_tile(out_tile,SKV4_CB_FRONTIER_INDICES);
+    pack_tile(out_tile+1,SKV4_CB_FRONTIER_INDICES);
     indices.push_back(2);
     tile_regs_release();
 #if SKV4_PROFILE
@@ -1291,31 +1303,49 @@ __attribute__((noinline)) void s15_compute_2() {
     DeviceTimestampedData("SKV_S15D_C_MERGE_B", 0);
 #endif
     tile_regs_acquire();
-    if(!compact_pair) local_ready.wait_front(1);
-    own_score.wait_front(TILES);
-    topk_xl_copy_tile_init(SKV4_CB_FRONTIER_VALUES);
-    topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_VALUES,SURV_VALUES,0,K);
-    own_id.wait_front(TILES);
-    topk_xl_copy_tile_init(SKV4_CB_FRONTIER_INDICES);
-    topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_INDICES,SURV_IDS,0,K);
-    if(!compact_pair) local_ready.pop_front(1);
-    if(shard!=0) {
-        topk_xl_init<K,false>();
-        topk_xl_rebuild<K,false>(SURV_VALUES,false);
-    }
-    for(uint32_t edge=0;edge<incoming;++edge) {
-        score_cb.wait_front(TILES);
-        topk_xl_copy_tile_init(SKV4_CB_PEER_VALUES);
-        topk_xl_copy_tile<K>(SKV4_CB_PEER_VALUES,IN_VALUES,0,K);
-        score_cb.pop_front(TILES);
-        id_cb.wait_front(TILES);
-        topk_xl_copy_tile_init(SKV4_CB_PEER_INDICES);
-        topk_xl_copy_tile<K>(SKV4_CB_PEER_INDICES,IN_IDS,0,K);
-        id_cb.pop_front(TILES);
-        topk_xl_init<K,false>();
-        topk_xl_merge<K,false>(SURV_VALUES);
-        const bool ascending=shard!=0 && edge+1==incoming;
-        topk_xl_rebuild<K,false>(SURV_VALUES,ascending);
+    if (compact_pair) {
+        own_id.wait_front(TILES);
+        topk_xl_copy_tile_init(SKV4_CB_FRONTIER_INDICES);
+        topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_INDICES, 0, 0, K);
+        for (uint32_t edge = 0; edge < incoming; ++edge) {
+            id_cb.wait_front(TILES);
+            topk_xl_copy_tile_init(SKV4_CB_PEER_INDICES);
+            topk_xl_copy_tile<K>(SKV4_CB_PEER_INDICES, 2, 0, K);
+            id_cb.pop_front(TILES);
+            topk_xl_init<K,true>();
+            topk_xl_merge<K,true>(0);
+            topk_xl_rebuild<K,true>(0, false);
+        }
+        MATH(SFPU_UNARY_INIT(unused));
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+            split_pair_frontier,0,VectorMode::None,0));
+    } else {
+        local_ready.wait_front(1);
+        own_score.wait_front(TILES);
+        topk_xl_copy_tile_init(SKV4_CB_FRONTIER_VALUES);
+        topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_VALUES,SURV_VALUES,0,K);
+        own_id.wait_front(TILES);
+        topk_xl_copy_tile_init(SKV4_CB_FRONTIER_INDICES);
+        topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_INDICES,SURV_IDS,0,K);
+        local_ready.pop_front(1);
+        if(shard!=0) {
+            topk_xl_init<K,false>();
+            topk_xl_rebuild<K,false>(SURV_VALUES,false);
+        }
+        for(uint32_t edge=0;edge<incoming;++edge) {
+            score_cb.wait_front(TILES);
+            topk_xl_copy_tile_init(SKV4_CB_PEER_VALUES);
+            topk_xl_copy_tile<K>(SKV4_CB_PEER_VALUES,IN_VALUES,0,K);
+            score_cb.pop_front(TILES);
+            id_cb.wait_front(TILES);
+            topk_xl_copy_tile_init(SKV4_CB_PEER_INDICES);
+            topk_xl_copy_tile<K>(SKV4_CB_PEER_INDICES,IN_IDS,0,K);
+            id_cb.pop_front(TILES);
+            topk_xl_init<K,false>();
+            topk_xl_merge<K,false>(SURV_VALUES);
+            const bool ascending=shard!=0 && edge+1==incoming;
+            topk_xl_rebuild<K,false>(SURV_VALUES,ascending);
+        }
     }
     tile_regs_commit(); tile_regs_wait();
     out_score.reserve_back(1);
@@ -1644,63 +1674,76 @@ void kernel_main() {
     }
 #endif
     if(!compact_pair || (shard&1u)==0) {
-    cb_wait_front(SKV4_CB_FRONTIER_VALUES,2); cb_wait_front(SKV4_CB_FRONTIER_INDICES,2);
+        if (!compact_pair) cb_wait_front(SKV4_CB_FRONTIER_VALUES,2);
+        cb_wait_front(SKV4_CB_FRONTIER_INDICES,2);
 #if SKV4_PROFILE
-    DeviceTimestampedData("SKV_S15D_K1024_EXPAND_B", 0);
+        DeviceTimestampedData("SKV_S15D_K1024_EXPAND_B", 0);
 #endif
-    // The compact-pair path emits native K2048 rows directly. Above the
-    // 6,144-entry threshold every fallback shard uses the native K2048
-    // selector as well, so no scalar K1024-to-K2048 expansion remains.
-    if(!compact_pair && (shard&1u)==0) {
-        cb_reserve_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
-        cb_push_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
-    }
+        // The compact-pair path emits native K2048 rows directly. Above the
+        // 6,144-entry threshold every fallback shard uses the native K2048
+        // selector as well, so no scalar K1024-to-K2048 expansion remains.
+        if(!compact_pair && (shard&1u)==0) {
+            cb_reserve_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
+            cb_push_back(SKV4_CB_COMPACT_TOPK_INPUT,1);
+        }
 #if SKV4_PROFILE
-    DeviceTimestampedData("SKV_S15D_K1024_EXPAND_E", 0);
+        DeviceTimestampedData("SKV_S15D_K1024_EXPAND_E", 0);
 #endif
-    if(!compact_pair && (shard&1u)) {
-        const uint32_t parent=(shard-1)*G+quarter;
-        noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_VALUES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_VALUES)),K*2);
-        noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_INDICES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)),K*4);
-        noc_async_write_barrier();
-        notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
-    }
+        if(!compact_pair && (shard&1u)) {
+            const uint32_t parent=(shard-1)*G+quarter;
+            noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_VALUES),
+                peer(parent,get_write_ptr(SKV4_CB_PEER_VALUES)),K*2);
+            noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_INDICES),
+                peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)),K*4);
+            noc_async_write_barrier();
+            notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
+        }
 #if SKV4_CODEGEN_DEBUG
-    if constexpr(DEBUG) {
-        const auto ds=TensorAccessor(dls,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_LOCAL_SCORES),W*K*2);
-        const auto di=TensorAccessor(dli,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_LOCAL_INDICES),W*K*4);
-        const uint32_t row=slot*G+quarter;
-        noc_async_write(
-            get_read_ptr(SKV4_CB_FRONTIER_VALUES),get_noc_addr(row,ds)+shard*K*2,K*2);
-        noc_async_write(
-            get_read_ptr(SKV4_CB_FRONTIER_INDICES),get_noc_addr(row,di)+shard*K*4,K*4);
-        noc_async_write_barrier();
-    }
+        if constexpr(DEBUG) {
+            const auto ds=TensorAccessor(dls,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_LOCAL_SCORES),W*K*2);
+            const auto di=TensorAccessor(dli,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_LOCAL_INDICES),W*K*4);
+            const uint32_t row=slot*G+quarter;
+            uint32_t local_values = get_read_ptr(SKV4_CB_FRONTIER_VALUES);
+            uint32_t local_ids = get_read_ptr(SKV4_CB_FRONTIER_INDICES);
+            if (compact_pair) {
+                // On compact trees the last two peer pages are free. Preserve
+                // the debug ABI without touching the live packed peer packets.
+                auto raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_ids);
+                local_ids = get_write_ptr(SKV4_CB_PEER_INDICES) + 2*K*sizeof(uint32_t);
+                auto decoded = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_ids);
+                auto bf = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(local_values);
+                for (uint32_t i = 0; i < K; ++i) {
+                    const uint32_t v = raw[i];
+                    bf[i] = v >> 16;
+                    decoded[i] = (v & 0x1800u) | ((v >> 6) & 15u) | ((v & 15u) << 4) |
+                                 ((v & 1024u) >> 2) | ((v & 48u) << 5);
+                }
+            }
+            noc_async_write(local_values,get_noc_addr(row,ds)+shard*K*2,K*2);
+            noc_async_write(local_ids,get_noc_addr(row,di)+shard*K*4,K*4);
+            noc_async_write_barrier();
+        }
 #endif
-    notify(SKV4_SEM_FRONTIERS_READY,quarter);
-    if(compact_pair && (shard==2 || shard==4)) {
-        const uint32_t edge=shard==2?0:1;
-        const uint32_t parent=quarter;
-        noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_VALUES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_VALUES)+edge*K*2),K*2);
-        noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_INDICES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)+edge*K*4),K*4);
-        noc_async_write_barrier();
-        notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
-    } else if(!compact_pair && (shard==2 || shard==4)) {
-        cb_wait_front(SKV4_CB_MERGED_VALUES,1); cb_wait_front(SKV4_CB_MERGED_INDICES,1);
-        const uint32_t edge=shard==2?1:2;
-        const uint32_t parent=quarter;
-        noc_async_write(get_read_ptr(SKV4_CB_MERGED_VALUES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_VALUES)+edge*K*2),K*2);
-        noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),
-            peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)+edge*K*4),K*4);
-        noc_async_write_barrier();
-        notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
-        cb_pop_front(SKV4_CB_MERGED_VALUES,1); cb_pop_front(SKV4_CB_MERGED_INDICES,1);
-    }
+        notify(SKV4_SEM_FRONTIERS_READY,quarter);
+        if(compact_pair && (shard==2 || shard==4)) {
+            const uint32_t edge=shard==2?0:1;
+            const uint32_t parent=quarter;
+            noc_async_write(get_read_ptr(SKV4_CB_FRONTIER_INDICES),
+                peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)+edge*K*4),K*4);
+            noc_async_write_barrier();
+            notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
+        } else if(!compact_pair && (shard==2 || shard==4)) {
+            cb_wait_front(SKV4_CB_MERGED_VALUES,1); cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+            const uint32_t edge=shard==2?1:2;
+            const uint32_t parent=quarter;
+            noc_async_write(get_read_ptr(SKV4_CB_MERGED_VALUES),
+                peer(parent,get_write_ptr(SKV4_CB_PEER_VALUES)+edge*K*2),K*2);
+            noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),
+                peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)+edge*K*4),K*4);
+            noc_async_write_barrier();
+            notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
+            cb_pop_front(SKV4_CB_MERGED_VALUES,1); cb_pop_front(SKV4_CB_MERGED_INDICES,1);
+        }
     }
     if(worker<G) {
         cb_reserve_back(SKV4_CB_BITMAP_EXCHANGE, 6);
@@ -1786,7 +1829,8 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_COMPACT_HELP_E", 0);
 #endif
     noc_semaphore_set(compact_sync,2);
-    if(!compact_pair || (shard&1u)==0) { cb_pop_front(SKV4_CB_FRONTIER_VALUES,2); cb_pop_front(SKV4_CB_FRONTIER_INDICES,2); }
+    if (!compact_pair) cb_pop_front(SKV4_CB_FRONTIER_VALUES,2);
+    if (!compact_pair || !(shard&1u)) cb_pop_front(SKV4_CB_FRONTIER_INDICES,2);
 }
 """
         )
