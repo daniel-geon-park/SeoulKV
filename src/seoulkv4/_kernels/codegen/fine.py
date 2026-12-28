@@ -327,7 +327,16 @@ void kernel_main() {
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_R_TABLE_FETCH+=skv_tick()-tp_FP_R_TABLE_FETCH;
 #endif
-#if SKV4_CODEGEN_DYNAMIC && SKV4_CODEGEN_DUAL_RISC
+#if SKV4_CODEGEN_DYNAMIC
+#if SKV4_CODEGEN_DUAL_RISC
+#define SKV4_CODEGEN_ISSUE_DURING_ENUMERATION 1
+#else
+#define SKV4_CODEGEN_ISSUE_DURING_ENUMERATION 0
+#endif
+#else
+#define SKV4_CODEGEN_ISSUE_DURING_ENUMERATION 0
+#endif
+#if SKV4_CODEGEN_ISSUE_DURING_ENUMERATION
 #if SKV4_PROFILE_PACKED_CLOCKS
     // First issue is part of enumeration in the live dual-reader kernel.
     uint32_t tp_FP_R_TABLE_COMPACT=skv_tick();
