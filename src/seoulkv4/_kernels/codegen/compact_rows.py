@@ -1,4 +1,22 @@
-"""Blocked two-bit GDDR gathers into the first and third faces of a scorer tile."""
+"""Blocked two-bit GDDR gathers and the shared Stage 1.5/1.6 tile partition."""
+
+# Two data movers on each of 24 producers serve 16 refinement readers.
+MIDDLE_TILES_PER_READER = 3
+MIDDLE_PARTITION = f"constexpr uint32_t PREFETCH_TILES = {MIDDLE_TILES_PER_READER};\n" + r"""
+// Each of four readers owns a contiguous interval of 32-row tiles. Both
+// programs derive the same cached prefix without an extra mask tensor.
+struct MiddlePartition {
+    uint32_t first, count, cached;
+    MiddlePartition(uint32_t live, uint32_t part) {
+        const uint32_t chunks = (live+31)/32;
+        first = part*(chunks/4) + (part<chunks%4 ? part : chunks%4);
+        count = chunks/4 + (part<chunks%4);
+        const uint32_t full = live/32 > first ? live/32-first : 0;
+        const uint32_t available = count < full ? count : full;
+        cached = available < PREFETCH_TILES ? available : PREFETCH_TILES;
+    }
+};
+"""
 
 GATHER = r"""
 #include "api/dataflow/dataflow_api.h"

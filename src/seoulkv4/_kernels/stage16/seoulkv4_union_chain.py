@@ -44,13 +44,16 @@ def build_chain(builder, ttnn, device, inputs, options):
     dim = inputs[-1].shape[-1] // 2
     middle_page_bytes = 16 * (dim // 4)
     middle_pages = ((local + 31) // 32) * 2
-    middle = ttnn.allocate_tensor_on_device(
-        ttnn.Shape((1, 1, options["slots"] * options["workers"] * middle_pages, middle_page_bytes // 4)),
-        ttnn.uint32,
-        ttnn.ROW_MAJOR_LAYOUT,
-        device,
-        memory,
-    )
+    middle_shape = (1, 1, options["slots"] * options["workers"] * middle_pages, middle_page_bytes // 4)
+    middle = options["union_inputs"].get("local_middle")
+    prefetched = middle is not None
+    if prefetched:
+        if visible_end is not None or tuple(middle.shape) != middle_shape:
+            raise ValueError("Stage 1.5 middle tiles require a matching static L1 cache")
+    else:
+        middle = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(middle_shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, memory
+        )
     a = builder(
         ttnn,
         device,
@@ -98,6 +101,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         context=options["context"],
         head_dim=dim,
         retained_dram=visible_end is not None,
+        local_middle=prefetched,
     )
 
     combined = combine_attention(

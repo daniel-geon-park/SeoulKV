@@ -103,6 +103,7 @@ def initialize(ttnn, device, q, index, args):
         posting_bound_fn=index._posting_bound,
         device_postings=static["postings"],
         scratch_in_dram=args.append_enabled,
+        middle_plane=None if args.append_enabled else static["residual2"],
     )
     lookup = selector15["ids"]
     # The common per-head-control ABI still reserves this accessor. Union
@@ -112,6 +113,7 @@ def initialize(ttnn, device, q, index, args):
         "prefix2": selector15["prefix2"],
         "query": prepared_query["matrix"],
         "input_counts": selector15["union_counts"],
+        "local_middle": selector15["local_middle"],
     }
     visible_end = None
     if args.append_enabled:
@@ -304,6 +306,7 @@ def metadata(state):
         "stage15_output_tensor_count": state["selector15"].get(
             "persistent_tensor_count"
         ),
+        "stage15_middle_tiles_per_reader": state["selector15"]["middle_tiles_per_reader"],
         "stage15_debug_snapshot_tensor_count": state["selector15"].get(
             "snapshot_tensor_count"
         ),
@@ -339,7 +342,7 @@ def metadata(state):
             f"{state['selector15']['stage15_union_per_head']}/head enter the "
             "variable GQA union. Each head builds one bitmap; original scorers "
             "combine their source slices "
-            "and compact cached 64-byte prefixes; source counts balance four "
+            "and compact cached prefixes; source counts balance four "
             "output partitions without score routing or candidate loss"
         ),
         "stage15_scoring": state["selector15"]["stage15_scoring"],

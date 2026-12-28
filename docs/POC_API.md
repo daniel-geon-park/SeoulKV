@@ -214,6 +214,15 @@ per query head in Stage 1.6 with a local limit of 256 per shard, and 100 final
 retrieval keys per query head. These budgets and the kernel layouts are fixed.
 The index supplies `nprobe`, `lam`, and the sink and local ranges.
 
+For a static index, Stage 1.5 fills up to three complete 32-key tiles of
+the middle two bits for each of the 64 refinement readers. Both data movers
+on each of the 96 Stage 1.5 workers gather one tile at most. The readers
+reuse those pages in the same L1 cache and fetch any remaining keys,
+including partial tiles, from the index. The BRISC copies the first two
+thirds of the selected upper prefix rows at D=128 and all rows at D=192
+and D=256. This schedule is automatic. With append enabled, Stage 1.6
+fills the entire middle cache in GDDR.
+
 `debug=True` enables extra buffers for diagnostics. The 128K debug profile
 was validated with 1,433,728 bytes of worker L1 per core. The caller sets the
 L1 partition and trace region when opening the device.

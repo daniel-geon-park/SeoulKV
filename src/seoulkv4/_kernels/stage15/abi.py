@@ -33,6 +33,7 @@ class Stage15CB(IntEnum):
     PACKED_PREFIX = 25
     COMPACT_TOPK_INPUT = 26
     TILE_LAYOUT_SCRATCH = 27
+    LOCAL_MIDDLE = 28
 
 
 @unique
@@ -65,6 +66,9 @@ STAGE15_SCALARS = layout("n", "workers", "pad", "m", "debug", "chunks", "bitmap_
 STAGE15_PHASE_RT = layout("chunks", "tail", "shard", "live")
 STAGE15_COMPUTE_RT = layout("worker").then(STAGE15_PHASE_RT)
 STAGE15_COMPUTE_CT = CompileABI(layout("n", "phase", "k", "workers"))
+# Optional suffix after the debug accessors and before distributed ingest.
+LOCAL_MIDDLE_IO = layout("residual2", "saved_middle")
+LOCAL_MIDDLE_CT = CompileABI(layout(), tuple(field.name for field in LOCAL_MIDDLE_IO.fields))
 INGEST_IO = layout("fine", "descriptors", "blocks", "status", "token_rows")
 INGEST_DEBUG = layout("ids_out", "prefix")
 # Keep per-index bounds in runtime words so readers share binaries across prompts.

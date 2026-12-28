@@ -1,13 +1,14 @@
 """Single-program Stage1.5 with producer-owned L1, no intermediate tensors.
 
-Only final IDs/prefix/live counts survive the program. Optional debug snapshots
-are outputs, never inputs to the pipeline. Uniform CB layout makes peer CB
-addresses equal; physical coordinates select the owning core.
+Static decode also fills the first complete tiles of each refinement reader's
+middle cache. Optional debug snapshots are outputs only. Uniform CB layout
+makes peer CB addresses equal across a KV group.
 """
 
 import os
 
 from seoulkv4._kernels.codegen import stage15 as source_codegen
+from seoulkv4._kernels.codegen.compact_rows import MIDDLE_TILES_PER_READER
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import PREFIX_BLOCK_ROWS
 from seoulkv4._kernels.stage15.abi import Stage15CB as CB
 from seoulkv4._kernels.stage15.abi import Stage15Semaphore as SEM
@@ -42,6 +43,7 @@ def build_direct(
     debug_snapshots=False,
     cluster_ingest,
     scratch_in_dram=False,
+    middle_plane=None,
 ):
     from seoulkv4._kernels.common.core_ranges import core_ranges
 
@@ -86,6 +88,8 @@ def build_direct(
     io = [query, ids, prefix, counts, *debug]
     from seoulkv4._kernels.stage15.abi import (
         ingest_abi,
+        LOCAL_MIDDLE_CT,
+        LOCAL_MIDDLE_IO,
         STAGE15_COMPUTE_RT,
         stage15_abi,
     )
@@ -104,6 +108,21 @@ def build_direct(
         chunks=chunks,
         bitmap_domain=bitmap_domain,
     )
+    middle = None
+    local_args = ""
+    if middle_plane is not None:
+        if scratch_in_dram or middle_plane.shape[-1] != dim:
+            raise ValueError("local middle requires four-token GDDR blocks and retained L1")
+        pages = ((union_m15 + 31) // 32) * 2
+        middle = alloc(slots * 4 * pages, 16 * row_bytes // 4, tt.uint32)
+        local_args = f"#define SKV4_LOCAL_CT {len(ct)}\n" + LOCAL_MIDDLE_IO.cpp_defines(
+            "SKV4_LOCAL_RT", base=runtime_abi.words
+        )
+        runtime_abi = runtime_abi.then(LOCAL_MIDDLE_IO)
+        extra = dict(residual2=middle_plane, saved_middle=middle)
+        named_io.update(extra)
+        ct.extend(LOCAL_MIDDLE_CT.pack(tt, tensors=extra))
+        io.extend(extra[name] for name in LOCAL_MIDDLE_CT.tensors)
     rt, cr = {}, tt.RuntimeArgs()
     for slot, group in enumerate(groups):
         physical = [
@@ -164,7 +183,7 @@ def build_direct(
 
     profile = native_profile_enabled()
     writer_source = source_codegen.writer(
-        profile=profile, debug=debug_snapshots, head_dim=dim
+        profile=profile, debug=debug_snapshots, head_dim=dim, local_args=local_args
     )
     cb(CB.QUERY_CONTROL, tt.uint8, ((n + 123) // 64) * 64)
     cb(
@@ -220,6 +239,10 @@ def build_direct(
         raise ValueError("unsupported Stage 1.5 prefix block size")
     # Reserve room to align the first block with the DRAM bank page.
     cb(CB.TILE_LAYOUT_SCRATCH, tt.uint8, 32 * block_rows * (dim // 4) + 64)
+    if middle is not None:
+        # Published IDs, two fragment buffers, two dense tiles and one
+        # aligned BRISC page ring. NCRISC reuses the dead prefix ring.
+        cb(CB.LOCAL_MIDDLE, tt.uint8, n * 4 + 1024 + 64 * row_bytes + 32 * dim + 64)
     # Keep existing CB addresses symmetric, including the extra scratch.
     ingest_rt, _ = ingest_abi(debug_snapshots)
     fused_runtime = runtime_abi.then(ingest_rt.prefixed("ingest"))
@@ -240,6 +263,7 @@ def build_direct(
             ct_offset=len(ct),
             rt_offset=rt_offset,
             ingest_sem=ingest_sem,
+            local_args=local_args,
             prefix_bytes=cluster_ingest["layouts"][slot]["prefix_bytes"],
             debug=debug_snapshots,
         )
@@ -313,6 +337,8 @@ def build_direct(
         prefix2=prefix,
         stage15_prefix_bytes=prefix_pages * 1024 * row_bytes,
         union_counts=counts,
+        local_middle=middle,
+        middle_tiles_per_reader=MIDDLE_TILES_PER_READER if middle is not None else 0,
         descriptor=descriptor,
         io=io,
         program_count=1,
@@ -346,7 +372,10 @@ def build_direct(
         stage15_frontier_ready=False,
         stage15_early_bitmap=True,
         stage15_scoring="compact narrow-tile SFPU BF16 + four-head matmul",
-        stage15_gddr_policy="stage-boundary only; original CB input retained",
+        stage15_gddr_policy=(
+            "prefix and complete middle tiles from GDDR, shared L1 output"
+            if middle is not None else "original CB input retained, append output in GDDR"
+        ),
         stage15_prefix_delivery="source-owned direct CB to balanced "
         + ("GDDR" if scratch_in_dram else "L1")
         + " output",
@@ -362,7 +391,7 @@ def build_direct(
         stage15_worker_capacity=n,
         stage16_candidates=4 * union_m15,
         debug_snapshots=debug_snapshots,
-        persistent_tensor_count=3,
+        persistent_tensor_count=3 + int(middle is not None),
         snapshot_tensor_count=len(debug),
         scratch_bytes_per_core=scratch_bytes,
         # The dense input and token IDs stay live through local selection.

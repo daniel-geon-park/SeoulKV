@@ -1,6 +1,7 @@
 """Explicit Stage1.5 dataflow, matrix, TopK and tree phases. No rendered-source edits."""
 
-from seoulkv4._spec import TilePlan, kernel_layout
+from seoulkv4._spec import MIDDLE_BLOCK_ROWS, TilePlan, kernel_layout
+from seoulkv4._kernels.codegen.compact_rows import GATHER, MIDDLE_PARTITION
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
 from seoulkv4._kernels.stage15.abi import Stage15Semaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -13,7 +14,7 @@ from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage15.abi import stage15_defines
 
 
-# Both data-movement RISCs compact disjoint halves of the same sorted list.
+# Each data mover compacts its own range of the same sorted list.
 COPY_PREFIX_RUNS = r"""
 inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
                              uint32_t begin, uint32_t end,
@@ -56,7 +57,126 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
 """
 
 
-def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64):
+LOCAL_MIDDLE = r"""
+#if SKV4_LOCAL_MIDDLE
+constexpr auto residual_args = TensorAccessorArgs<SKV4_LOCAL_CT>();
+constexpr auto saved_args = TensorAccessorArgs<residual_args.next_compile_time_args_offset()>();
+inline uint64_t peer(uint32_t worker, uint32_t addr);
+
+// BRISC copies the leading prefix rows. On wider heads NCRISC can start
+// gathering the counts and IDs immediately after the ID publication.
+inline uint32_t early_prefix_split(uint32_t count) {
+    return SKV4_DIM == 128 ? (2*count)/3 : count;
+}
+
+// All 24 producers publish immutable IDs before the root releases peer reads.
+template <bool writer>
+struct TileGather {
+    static constexpr uint32_t ROW = SKV4_DIM / 4;
+    static constexpr uint32_t FACE = 16 * ROW;
+    static constexpr uint32_t CAP = get_compile_time_arg_val(SKV4_ARG_S15_CT_N);
+    static constexpr uint32_t KEEP = get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
+    static constexpr uint32_t FACES = ((KEEP+31)/32)*2;
+    const uint32_t ids = get_write_ptr(SKV4_CB_LOCAL_MIDDLE);
+    const uint32_t staging = ids + CAP*4 + (writer ? 0 : 512);
+    const uint32_t dst = ids + CAP*4 + 1024 + (writer ? 0 : 32*ROW);
+    using Gather = PlaneGather<ROW, SKV4_MIDDLE_BLOCK_ROWS, ROW>;
+    static_assert(Gather::block_bytes == SKV4_DIM && 16*PREFETCH_TILES == 2*24);
+    Gather rows{writer ? dst + 64*ROW : get_write_ptr(SKV4_CB_TILE_LAYOUT_SCRATCH)};
+    uint32_t page;
+    bool active;
+#if SKV4_PROFILE
+    uint32_t requests = 0;
+#endif
+
+    __attribute__((noinline)) void compact_planes(
+            const volatile tt_l1_ptr uint32_t* counts, uint32_t total) {
+        const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER);
+        const uint32_t slot = get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
+        const uint32_t ctx = get_arg_val<uint32_t>(SKV4_ARG_S15_RT_CONTEXT);
+        const uint32_t lane = 2*worker + (writer ? 0 : 1);
+        const uint32_t reader = lane/PREFETCH_TILES, shard = reader/4;
+        const uint32_t ordinal = lane%PREFETCH_TILES;
+        const uint32_t q = total/4, r = total%4;
+        const uint32_t live = q + (shard<r);
+        const MiddlePartition part(live, reader%4);
+        const uint32_t tile = part.first + ordinal;
+        active = ordinal < part.cached;
+        page = (slot*4+shard)*FACES + tile*2;
+#if SKV4_PROFILE
+        DeviceTimestampedData("SKV_S15D_LOCAL_MID_PLAN", page);
+#endif
+        if (active) {
+            uint32_t skip = shard*q + (shard<r ? shard : r) + tile*32;
+            uint32_t loaded = 0;
+            // At most 32 fragments, even for a chain of tiny/empty producers.
+            // Match both L1 addresses mod 16 without reading any padding.
+            for (uint32_t w=0; w<24 && loaded<32; ++w) {
+                const uint32_t length = counts[w];
+                if (skip>=length) { skip-=length; continue; }
+                const uint32_t n = length-skip < 32-loaded ? length-skip : 32-loaded;
+                const uint32_t off = loaded*16 + (skip*4 & 15u);
+                noc_async_read(peer(w,ids+skip*4), staging+off, n*4);
+                // Reuse source[] until the IDs are available. issue() replaces
+                // the current fragment's descriptor, never a future one.
+                rows.source[loaded] = (n<<16) | off;
+                loaded += n;
+                skip = 0;
+            }
+            if (loaded != 32) __builtin_trap();
+            noc_async_read_barrier();
+        }
+#if SKV4_PROFILE
+        DeviceTimestampedData("SKV_S15D_LOCAL_MID_B", (active?32:0)*128+slot*24+worker);
+#endif
+        if (!active) return;
+        const auto r2 = TensorAccessor(residual_args, get_arg_val<uint32_t>(SKV4_LOCAL_RT_RESIDUAL2), Gather::block_bytes);
+        for (uint32_t i=0; i<32;) {
+            const uint32_t desc = rows.source[i], n = desc>>16;
+            auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging+(desc&65535u));
+            for (uint32_t j=0; j<n; ++j) {
+                const uint32_t key = slot*ctx + tokens[j];
+#if SKV4_PROFILE
+                requests += (key/SKV4_MIDDLE_BLOCK_ROWS != rows.previous);
+#endif
+                rows.issue(r2, key, i++);
+            }
+        }
+    }
+
+    // The caller fences the two face writes before leaving the program.
+    inline void finish() {
+        if (active) {
+            noc_async_read_barrier();
+#if SKV4_PROFILE
+            DeviceTimestampedData("SKV_S15D_LOCAL_MID_READ", requests);
+#endif
+            noc_async_read_one_packet_set_state(get_noc_addr(rows.ring), ROW);
+            for (uint32_t i=0; i<32; ++i)
+                noc_async_read_one_packet_with_state(rows.source[i], dst+i*ROW);
+            noc_async_read_barrier();
+            const auto middle = TensorAccessor(saved_args,get_arg_val<uint32_t>(SKV4_LOCAL_RT_SAVED_MIDDLE),FACE);
+            noc_async_write(dst, get_noc_addr(page,middle), FACE);
+            noc_async_write(dst+FACE, get_noc_addr(page+1,middle), FACE);
+        }
+#if SKV4_PROFILE
+        DeviceTimestampedData("SKV_S15D_LOCAL_MID_E", requests);
+#endif
+    }
+};
+#endif
+"""
+
+
+def local_middle(args):
+    return (
+        f"#define SKV4_LOCAL_MIDDLE {int(bool(args))}\n"
+        + f"#define SKV4_MIDDLE_BLOCK_ROWS {MIDDLE_BLOCK_ROWS}\n"
+        + args + GATHER + MIDDLE_PARTITION + LOCAL_MIDDLE
+    )
+
+
+def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64, local_args=""):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
@@ -75,6 +195,7 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_byte
 #include "api/dataflow/dataflow_api.h"
 """
             + COPY_PREFIX_RUNS
+            + local_middle(local_args)
             + BITMAP_FILL
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
@@ -851,6 +972,12 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_UNION_ENUM_B", 0);
 #endif
     auto selected=reinterpret_cast<tt_l1_ptr uint32_t*>(ub+POS_OFF);
+    auto compact_sync=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_semaphore(SKV4_SEM_COMPACTION_READY));
+#if SKV4_LOCAL_MIDDLE
+    static_assert(SW==24 && (SW+1)*4<=COUNT_BYTES);
+    auto packed_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LOCAL_MIDDLE));
+#endif
     uint32_t count=0;
     for(uint32_t j=0;j<live_words;++j) {
         uint32_t word=0;
@@ -861,24 +988,39 @@ void kernel_main() {
         if (LIVE_KEYS <= j*32) break;
         if (LIVE_KEYS-j*32 < 32) word &= (1u << (LIVE_KEYS-j*32)) - 1;
         while (word) {
-            selected[count++] = j*32 + __builtin_ctz(word);
+            const uint32_t pos = j*32 + __builtin_ctz(word);
+            selected[count++] = pos;
             word &= word - 1;
         }
+#if SKV4_LOCAL_MIDDLE
+        // Up to N positions, cumulative. A slow BRISC can skip any updates.
+        if(j+1<live_words) {
+            __sync_synchronize();
+            noc_semaphore_set(compact_sync,count);
+        }
+#endif
     }
 #if SKV4_PROFILE
-    DeviceTimestampedData("SKV_S15D_UNION_ENUM_E", 0);
+    DeviceTimestampedData("SKV_S15D_UNION_ENUM_E", count*128+slot*SW+worker);
     DeviceTimestampedData("SKV_S15D_COUNT_PUBLISH_B", 0);
 #endif
     const uint32_t countp=get_write_ptr(SKV4_CB_UNION_CONTROL);
     auto counts=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(countp);
     counts[worker]=count;
     __sync_synchronize();
-    auto compact_sync=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        get_semaphore(SKV4_SEM_COMPACTION_READY));
+#if SKV4_LOCAL_MIDDLE
+    noc_semaphore_set(compact_sync,N+1);
+#else
     noc_semaphore_set(compact_sync,1);
+#endif
     if(worker) noc_async_write(countp+worker*4,peer(0,countp+worker*4),4);
     noc_async_write_barrier();
+#if SKV4_LOCAL_MIDDLE
+    // BRISC joins once both the count at root and the local IDs are ready.
+    noc_semaphore_set(compact_sync,N+2);
+#else
     notify(SKV4_SEM_EPOCH_JOIN,0);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_COUNT_PUBLISH_E", 0);
 #endif
@@ -893,12 +1035,18 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_COMPACT_B", 0);
 #endif
     const uint32_t out=get_write_ptr(SKV4_CB_UNION_RECORDS);
-    auto token_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ip);
     // Original gather tiles and IDs, not an exported/re-read compact cache.
+#if SKV4_LOCAL_MIDDLE
+    const uint32_t compact_split=early_prefix_split(count);
+#else
+    auto token_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ip);
     const uint32_t compact_split=count/2;
+#endif
     copy_prefix_runs(selected, compact_split, count, kp, out);
+#if !SKV4_LOCAL_MIDDLE
     noc_semaphore_wait_min(compact_sync,2);
     noc_semaphore_set(compact_sync,0);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_COMPACT_E", 0);
     DeviceTimestampedData("SKV_S15D_COUNT_PEER_READ_B", 0);
@@ -913,6 +1061,18 @@ void kernel_main() {
     uint32_t start=0,total=0;
     for(uint32_t w=0;w<SW;++w) { if(w<worker) start+=counts[w]; total+=counts[w]; }
     const uint32_t q=total/G,r=total%G;
+#if SKV4_LOCAL_MIDDLE
+    // Counts and CB28 IDs are stable after the slot barrier and peer read.
+    // Start the middle read while BRISC may still be copying the prefix.
+    counts[SW]=total;
+    __sync_synchronize();
+    noc_semaphore_set(compact_sync,N+3);
+    TileGather<false> gather;
+    gather.compact_planes(counts,total);
+    // Only output delivery needs both halves. Consume the ACK before reset.
+    noc_semaphore_wait_min(compact_sync,N+4);
+    noc_semaphore_set(compact_sync,0);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_DELIVER_B", 0);
 #endif
@@ -923,7 +1083,11 @@ void kernel_main() {
             const uint32_t src_begin=lo-start,out_begin=lo-begin,take=hi-lo;
             const uint32_t idp=out+ID_OUT_OFF+owner*ID_STRIDE+(out_begin*4&15u);
             auto oi=reinterpret_cast<tt_l1_ptr uint32_t*>(idp);
+#if SKV4_LOCAL_MIDDLE
+            for(uint32_t j=0;j<take;++j) oi[j]=packed_ids[src_begin+j];
+#else
             for(uint32_t j=0;j<take;++j) oi[j]=token_ids[selected[src_begin+j]];
+#endif
             __sync_synchronize();
             noc_async_write(idp,get_noc_addr(slot,ids_out)+(owner*M+out_begin)*4,take*4);
             for(uint32_t sent=0;sent<take;) {
@@ -939,6 +1103,9 @@ void kernel_main() {
     if(worker==0) {
         __sync_synchronize(); noc_async_write(out+OC_OFF,get_noc_addr(slot,counts_out),G*4);
     }
+#if SKV4_LOCAL_MIDDLE
+    gather.finish();
+#endif
     noc_async_write_barrier();
     cb_pop_front(SKV4_CB_TOKEN_IDS,1);
 #if SKV4_PROFILE
@@ -1416,7 +1583,7 @@ void kernel_main() {
     )
 
 
-def writer(*, profile, debug=True, head_dim=256):
+def writer(*, profile, debug=True, head_dim=256, local_args=""):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
@@ -1431,6 +1598,7 @@ def writer(*, profile, debug=True, head_dim=256):
 #include "api/dataflow/dataflow_api.h"
 """
             + COPY_PREFIX_RUNS
+            + local_middle(local_args)
             + BITMAP_FILL
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
@@ -1817,18 +1985,60 @@ void kernel_main() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_COMPACT_HELP_B", 0);
 #endif
-    const uint32_t compact_count=*(
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_CONTROL))+worker);
-    const uint32_t compact_split=compact_count/2;
+    auto local_count=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_CONTROL))+worker;
     auto compact_selected=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_write_ptr(SKV4_CB_UNION_LAYOUT)+POS_OFF);
+#if SKV4_LOCAL_MIDDLE
+    auto source_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_TOKEN_IDS));
+    auto packed_ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LOCAL_MIDDLE));
+    uint32_t i=0;
+    for(;;) {
+        const uint32_t ready=*compact_sync;
+        invalidate_l1_cache();
+        const uint32_t limit=ready>N ? *local_count : ready;
+        // Keep four address calculations independent, even with volatile L1.
+        for(;i+4<=limit;i+=4) {
+            const uint32_t a=compact_selected[i], b=compact_selected[i+1];
+            const uint32_t c=compact_selected[i+2], d=compact_selected[i+3];
+            const uint32_t x=source_ids[a], y=source_ids[b], z=source_ids[c], w=source_ids[d];
+            packed_ids[i]=x; packed_ids[i+1]=y; packed_ids[i+2]=z; packed_ids[i+3]=w;
+        }
+        if(ready>N) {
+            for(;i<limit;++i) packed_ids[i]=source_ids[compact_selected[i]];
+            break;
+        }
+        // Leave up to three IDs for the next group. N+1 also covers empty input.
+        noc_semaphore_wait_min(compact_sync,ready+1);
+    }
+    __sync_synchronize();
+    noc_semaphore_wait_min(compact_sync,N+2);
+    // A peer count read may overwrite the original count after notification.
+    const uint32_t compact_count=i;
+    const uint32_t compact_split=early_prefix_split(compact_count);
+    notify(SKV4_SEM_EPOCH_JOIN,0);
+#else
+    const uint32_t compact_count=*local_count;
+    const uint32_t compact_split=compact_count/2;
+#endif
     const uint32_t compact_keys=get_write_ptr(SKV4_CB_PACKED_PREFIX),compact_out=get_write_ptr(SKV4_CB_UNION_RECORDS);
     copy_prefix_runs(compact_selected, 0, compact_split, compact_keys, compact_out);
     __sync_synchronize();
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_COMPACT_HELP_E", 0);
 #endif
+#if SKV4_LOCAL_MIDDLE
+    // ACK the prefix only after seeing the immutable table. NCRISC may
+    // consume this signal immediately, even if this DM has no live tile.
+    noc_semaphore_wait_min(compact_sync,N+3);
+    noc_semaphore_set(compact_sync,N+4);
+    auto lengths=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UNION_CONTROL));
+    TileGather<true> gather;
+    gather.compact_planes(lengths,lengths[SW]);
+    gather.finish();
+    noc_async_write_barrier();
+#else
     noc_semaphore_set(compact_sync,2);
+#endif
     if (!compact_pair) cb_pop_front(SKV4_CB_FRONTIER_VALUES,2);
     if (!compact_pair || !(shard&1u)) cb_pop_front(SKV4_CB_FRONTIER_INDICES,2);
 }

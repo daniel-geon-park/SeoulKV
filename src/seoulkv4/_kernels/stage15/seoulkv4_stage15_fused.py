@@ -104,6 +104,7 @@ def build_stage15(
     device_postings=None,
     posting_bound_fn=None,
     scratch_in_dram=False,
+    middle_plane=None,
 ):
     """Build the sole production Stage-1.5 program.
 
@@ -170,6 +171,7 @@ def build_stage15(
         union_m15=union_m15,
         debug_snapshots=debug_snapshots,
         cluster_ingest=ingest,
+        middle_plane=middle_plane,
         scratch_in_dram=scratch_in_dram,
     )
     from seoulkv4._kernels.stage15.seoulkv4_stage15_ingest import attach

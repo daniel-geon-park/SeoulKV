@@ -13,7 +13,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
     STAGE2_UNION_MAX,
 )
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
-from seoulkv4._kernels.codegen.compact_rows import GATHER
+from seoulkv4._kernels.codegen.compact_rows import GATHER, MIDDLE_PARTITION
 from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROWS
 from seoulkv4._spec import MIDDLE_BLOCK_ROWS, TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
@@ -165,22 +165,28 @@ void kernel_main() {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=live;
     cb_push_back(SKV4_CB_LIVE_CONTROL,1);
     auto tokens=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta+64+skip);
-    const uint32_t chunks=(live+31)/32;
-    const uint32_t first=part*(chunks/4)+(part<chunks%4?part:chunks%4);
-    const uint32_t count=chunks/4+(part<chunks%4);
+    const MiddlePartition tiles(live, part);
+    const uint32_t first=tiles.first, count=tiles.count;
+    const uint32_t hits = SKV4_LOCAL_MIDDLE ? tiles.cached : 0;
     if(count) cb_reserve_back(SKV4_CB_PACKED_MIDDLE,count);
     const uint32_t packed=get_write_ptr(SKV4_CB_PACKED_MIDDLE);
     for(uint32_t c=0;c<count;++c) {
         const uint32_t begin=(first+c)*32;
         const uint32_t rows = live-begin < 32 ? live-begin : 32;
-        for (uint32_t row = 0; row < rows; ++row) {
-            const uint32_t key = slot * context + tokens[begin + row];
-            mid_rows.issue(r2, key, row);
+        if(c>=hits) {
+            for (uint32_t row = 0; row < rows; ++row) {
+                const uint32_t key = slot * context + tokens[begin + row];
+                mid_rows.issue(r2, key, row);
+            }
         }
         for(uint32_t face=0;face<2;++face) {
             const uint32_t at=begin+face*16;
             const uint32_t valid=at<live?(live-at<16?live-at:16):0;
             const uint32_t dst=packed + c * PAGE + (2 * face + 1) * FACE;
+#if SKV4_LOCAL_MIDDLE
+            if(c<hits) noc_async_read(get_noc_addr((slot*4+shard)*MIDDLE_PAGES+at/16,middle),
+                                      dst-FACE,FACE);
+#endif
             if(valid) noc_async_read(get_noc_addr((slot*4+shard)*PREFIX_PAGES+at/PREFIX_KEYS,upper)
                                      +(at%PREFIX_KEYS)*ROW,dst,valid*ROW);
             if(valid<16) {
@@ -196,10 +202,10 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        mid_rows.finish(packed + c * PAGE, rows);
+        if(c>=hits) mid_rows.finish(packed + c * PAGE, rows);
         cb_push_back(SKV4_CB_PACKED_MIDDLE,1);
     }
-    for(uint32_t face=0;face<count*2;++face)
+    for(uint32_t face=hits*2;face<count*2;++face)
         noc_async_write(packed+face*2*FACE,
             get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face,middle),FACE);
     noc_async_write_barrier();
@@ -484,16 +490,18 @@ def compute(*, local, id_bits, head_dim=256):
     )
 
 
-def reader(*, local, id_bits, head_dim=256, retained_dram=False):
+def reader(*, local, id_bits, head_dim=256, retained_dram=False, local_middle=False):
     from seoulkv4._spec import kernel_layout
 
     return (
         kernel_layout(head_dim)
         + f"#define SKV4_MIDDLE_BLOCK_ROWS {MIDDLE_BLOCK_ROWS}\n"
+        + f"#define SKV4_LOCAL_MIDDLE {int(local_middle)}\n"
         + f"#define SKV4_RETAINED_DRAM {int(retained_dram)}\n"
         + header("reader", local=local, id_bits=id_bits)
         + DATAFLOW
         + GATHER
+        + MIDDLE_PARTITION
         + RESIDUAL_ROWS
         + READER
     )
