@@ -4,7 +4,7 @@
 
 **Speed up your attention layer.**
 
-**928 us/layer (TTNN FlashDecode) --> 410 us/layer (SeoulKV4, 2.26x Speedup)!**
+**930 us/layer (TTNN FlashDecode) --> 351 us/layer (SeoulKV4, 2.66x Speedup)!**
 
 ## How SeoulKV4 works
 
