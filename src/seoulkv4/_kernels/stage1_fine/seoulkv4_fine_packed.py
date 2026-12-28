@@ -88,7 +88,7 @@ void kernel_main() {
     const uint32_t ip = get_write_ptr(2);
     auto selected = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ip);
     for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
-        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(5) / 16 + page, ids), ip + page * 64, 64);
+        noc_async_read(ids.get_noc_addr(get_arg_val<uint32_t>(5) / 16 + page), ip + page * 64, 64);
     }
     noc_async_read_barrier();
 
@@ -106,7 +106,7 @@ void kernel_main() {
     for (uint32_t key = 0; key < LIVE; ++key) {
         const uint32_t page = selected[key] / 512;
         if (page != last_page) {
-            noc_async_read(get_noc_addr(page, tables),
+            noc_async_read(tables.get_noc_addr(page),
                 meta + CACHE_OFF + page_count * 64, 64);
             ++page_count;
             last_page = page;
@@ -126,8 +126,8 @@ void kernel_main() {
     for (uint32_t row = 0; row < 32 && row < LIVE; ++row) {
         const uint32_t key = selected[row];
         const uint32_t dst = first_tile + (row / 16) * 2048 + (row % 16) * 64;
-        noc_async_read(get_noc_addr(key, lower), dst, 64);
-        noc_async_read(get_noc_addr(key, upper), dst + 1024, 64);
+        noc_async_read(lower.get_noc_addr(key), dst, 64);
+        noc_async_read(upper.get_noc_addr(key), dst + 1024, 64);
     }
 
     auto table_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
@@ -150,7 +150,7 @@ void kernel_main() {
 
     cb_reserve_back(0, 8);
     for (uint32_t t = 0; t < 8; ++t) {
-        noc_async_read(get_noc_addr(t, query), get_write_ptr(0) + t * 2048, 2048);
+        noc_async_read(query.get_noc_addr(t), get_write_ptr(0) + t * 2048, 2048);
     }
     noc_async_read_barrier();
     cb_push_back(0, 8);
@@ -166,8 +166,8 @@ void kernel_main() {
         for (uint32_t row = 0; row < 32 && chunk * 32 + row < LIVE; ++row) {
             const uint32_t key = selected[chunk * 32 + row];
             const uint32_t dst = tile + (row / 16) * 2048 + (row % 16) * 64;
-            noc_async_read(get_noc_addr(key, lower), dst, 64);
-            noc_async_read(get_noc_addr(key, upper), dst + 1024, 64);
+            noc_async_read(lower.get_noc_addr(key), dst, 64);
+            noc_async_read(upper.get_noc_addr(key), dst + 1024, 64);
         }
         noc_async_read_barrier();
         cb_push_back(5, 1);
@@ -301,7 +301,7 @@ void kernel_main() {
         cb_wait_front(CB, TILES);
         for (uint32_t t = 0; t < TILES; ++t) {
             noc_async_write(get_read_ptr(CB) + t * 2048,
-                get_noc_addr((get_arg_val<uint32_t>(1) + chunk) * TILES + t, output), 2048);
+                output.get_noc_addr((get_arg_val<uint32_t>(1) + chunk) * TILES + t), 2048);
         }
         noc_async_write_barrier();
         cb_pop_front(CB, TILES);

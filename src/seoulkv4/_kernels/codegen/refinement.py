@@ -1895,12 +1895,12 @@ void kernel_main() {
     constexpr uint32_t LIST_BYTES=((M16+1)*4+63)/64*64;
     // Four bulk reads, not a per-candidate remote notification protocol.
     for(uint32_t h=0;h<G;++h)
-        noc_async_read(get_noc_addr(slot*W+h,handoff),raw+h*LIST_BYTES,LIST_BYTES);
+        noc_async_read(handoff.get_noc_addr(slot*W+h),raw+h*LIST_BYTES,LIST_BYTES);
     // Frontiers contain candidate POSITIONS. The persistent Stage1.5 ID
     // map supplies token IDs; it is L1, never a new GDDR fetch.
     const uint32_t skip=(shard*LOCAL16*4)&63u;
     const uint32_t idp=raw+G*LIST_BYTES;
-    noc_async_read(get_noc_addr(slot,cand)+(shard*LOCAL16*4-skip),
+    noc_async_read(cand.get_noc_addr(slot)+(shard*LOCAL16*4-skip),
                    idp,((skip+LOCAL16*4+63)/64)*64);
 #else
     if(!owner) return;
@@ -1934,7 +1934,7 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_SELECTOR_CHANNEL,1);
     const uint32_t final_page=get_write_ptr(SKV4_CB_SELECTOR_CHANNEL);
-    noc_async_read(get_noc_addr(slot*W+shard,handoff),
+    noc_async_read(handoff.get_noc_addr(slot*W+shard),
                    final_page,128*4);
 #endif
     noc_async_read_barrier();
@@ -1976,13 +1976,13 @@ void kernel_main() {
         const uint32_t tile=dst+(local_count/32)*12288;
         const uint32_t lane=(row/16)*2048+(row%16)*64;
         const uint32_t p2_page=(slot*W+shard)*SKV4_PREFIX_PAGES+local/SKV4_PREFIX_PAGE_KEYS;
-        noc_async_read(get_noc_addr(p2_page,p2)+(local%SKV4_PREFIX_PAGE_KEYS)*64,tile+lane,64);
+        noc_async_read(p2.get_noc_addr(p2_page)+(local%SKV4_PREFIX_PAGE_KEYS)*64,tile+lane,64);
         const uint32_t mp=(slot*W+shard)*MIDDLE_PAGES+local/16;
-        noc_async_read(get_noc_addr(mp,middle_cache)+(local%16)*64,tile+4096+lane,64);
+        noc_async_read(middle_cache.get_noc_addr(mp)+(local%16)*64,tile+4096+lane,64);
 #if SKV4_CODEGEN_HAS_ID_BITS
-        const uint64_t low=get_noc_addr(slot*context+(tag&SKV4_ID_MASK),r4);
+        const uint64_t low=r4.get_noc_addr(slot*context+(tag&SKV4_ID_MASK));
 #else
-        const uint64_t low=get_noc_addr(slot*context+(tag&((1u<<20)-1)),r4);
+        const uint64_t low=r4.get_noc_addr(slot*context+(tag&((1u<<20)-1)));
 #endif
 #if SKV4_PROFILE
         if (local_count == 0) {
@@ -2047,7 +2047,7 @@ void kernel_main() {
     // Read the whole aligned 16-B count packet. A narrow read at shard*4
     // into an aligned destination violates NoC's matching-low-address rule
     // and made every shard consume shard 0's count on Blackhole.
-    noc_async_read(get_noc_addr(slot,input_counts),
+    noc_async_read(input_counts.get_noc_addr(slot),
                    scratch+INPUT_COUNT_OFFSET,G*sizeof(uint32_t));
     noc_async_read_barrier();
     const uint32_t stage16_count_raw=
@@ -2073,10 +2073,10 @@ void kernel_main() {
     if(owner) cb_reserve_back(SKV4_CB_SCORE_SCRATCH,1);
 #if SKV4_CODEGEN_DYNAMIC
     if(stage16_live) noc_async_read(
-        get_noc_addr(slot,cand)+cand_offset-cand_prefix,
+        cand.get_noc_addr(slot)+cand_offset-cand_prefix,
         cand_l1,stage16_live*4+cand_prefix);
 #else
-    noc_async_read(get_noc_addr(slot,cand)+cand_offset-cand_prefix,
+    noc_async_read(cand.get_noc_addr(slot)+cand_offset-cand_prefix,
                    cand_l1,LOCAL16*4+cand_prefix);
 #endif
     noc_async_read_barrier();
@@ -2101,13 +2101,13 @@ void kernel_main() {
 #else
             const uint32_t source=local<LOCAL16?local:0;
 #endif
-            noc_async_read(get_noc_addr(slot*context+candidates[source],r2),
+            noc_async_read(r2.get_noc_addr(slot*context+candidates[source]),
                 packed_tiles+(chunk-first)*4096+(row/16)*2048+(row%16)*64,64);
             // Upper bits were fetched by Stage 1.5: L1 only, into unused
             // right faces. Middle persistence below still exports left only.
             const uint32_t prefix_page=(slot*W+shard)*SKV4_PREFIX_PAGES+
                 source/SKV4_PREFIX_PAGE_KEYS;
-            noc_async_read(get_noc_addr(prefix_page,p2)+
+            noc_async_read(p2.get_noc_addr(prefix_page)+
                 (source%SKV4_PREFIX_PAGE_KEYS)*64,
                 packed_tiles+(chunk-first)*4096+(row/16)*2048+1024+(row%16)*64,64);
 #else
@@ -2127,7 +2127,7 @@ void kernel_main() {
     // Read the whole aligned 16-B count packet. A narrow read at shard*4
     // into an aligned destination violates NoC's matching-low-address rule
     // and made every shard consume shard 0's count on Blackhole.
-    noc_async_read(get_noc_addr(slot,input_counts),
+    noc_async_read(input_counts.get_noc_addr(slot),
                    scratch+INPUT_COUNT_OFFSET,G*sizeof(uint32_t));
     noc_async_read_barrier();
     const uint32_t stage16_count_raw=
@@ -2162,10 +2162,10 @@ void kernel_main() {
     if(owner) cb_reserve_back(SKV4_CB_SCORE_SCRATCH,1);
 #if SKV4_CODEGEN_DYNAMIC
     if(stage16_live) noc_async_read(
-        get_noc_addr(slot,cand)+cand_offset-cand_prefix,
+        cand.get_noc_addr(slot)+cand_offset-cand_prefix,
         cand_l1,stage16_live*4+cand_prefix);
 #else
-    noc_async_read(get_noc_addr(slot,cand)+cand_offset-cand_prefix,
+    noc_async_read(cand.get_noc_addr(slot)+cand_offset-cand_prefix,
                    cand_l1,LOCAL16*4+cand_prefix);
 #endif
     noc_async_read_barrier();
@@ -2192,7 +2192,7 @@ void kernel_main() {
 #else
             const uint32_t source=local<LOCAL16?local:0;
 #endif
-            noc_async_read(get_noc_addr(slot*context+candidates[source],r2),
+            noc_async_read(r2.get_noc_addr(slot*context+candidates[source]),
                 packed_tiles+(chunk-first)*4096+(row/16)*2048+(row%16)*64,64);
 #else
     cb_wait_front(SKV4_CB_SELECTOR_CHANNEL, 1);
@@ -2236,7 +2236,7 @@ void kernel_main() {
 #ifdef SKV4_RETAIN_MIDDLE
     for(uint32_t face=0;face<count*2;++face) {
         const uint32_t page=(slot*W+shard)*MIDDLE_PAGES+first*2+face;
-        noc_async_write(packed_tiles+face*2048,get_noc_addr(page,middle_cache),1024);
+        noc_async_write(packed_tiles+face*2048,middle_cache.get_noc_addr(page),1024);
     }
     noc_async_write_barrier();
 #endif
@@ -2254,7 +2254,7 @@ void kernel_main() {
             const uint32_t dst=packed_tiles+(chunk-first)*4096+face*2048+1024;
             if(valid) {
                 const uint32_t pg=(slot*W+shard)*SKV4_PREFIX_PAGES+local/SKV4_PREFIX_PAGE_KEYS;
-                noc_async_read(get_noc_addr(pg,p2)+(local%SKV4_PREFIX_PAGE_KEYS)*64,dst,valid*64);
+                noc_async_read(p2.get_noc_addr(pg)+(local%SKV4_PREFIX_PAGE_KEYS)*64,dst,valid*64);
 #else
 #if !SKV4_CODEGEN_WAIT_FRONTIER
     noc.async_read_barrier();
@@ -2324,7 +2324,7 @@ void kernel_main() {
 #if SKV4_CODEGEN_ROLE == SKV4_ROLE_STAGE16
             // Match the original source0 padding; never consume stale tails.
             for(uint32_t j=valid;j<16;++j)
-                noc_async_read(get_noc_addr((slot*W+shard)*SKV4_PREFIX_PAGES,p2),dst+j*64,64);
+                noc_async_read(p2.get_noc_addr((slot*W+shard)*SKV4_PREFIX_PAGES),dst+j*64,64);
 #else
     mask_cb.push_back(1);
     cb_pop_front(SKV4_CB_SELECTOR_CHANNEL, 1);
@@ -2362,9 +2362,9 @@ void kernel_main() {
         noc_async_read(get_noc_addr(my_x[0],my_y[0],retained+oldlane),
                        dst+tile*12288+4096+lane,64);
 #if SKV4_CODEGEN_HAS_ID_BITS
-        const uint64_t src=get_noc_addr(slot*context+(tag&SKV4_ID_MASK),r4);
+        const uint64_t src=r4.get_noc_addr(slot*context+(tag&SKV4_ID_MASK));
 #else
-        const uint64_t src=get_noc_addr(slot*context+(tag&((1u<<20)-1)),r4);
+        const uint64_t src=r4.get_noc_addr(slot*context+(tag&((1u<<20)-1)));
 #endif
         noc_async_read(src,dst+tile*12288+8192+lane,64);
         noc_async_read(src+64,dst+tile*12288+8192+lane+1024,64);
@@ -2444,7 +2444,7 @@ void kernel_main() {
 #ifdef SKV4_RETAIN_MIDDLE
     for(uint32_t face=0;face<count*2;++face) {
         const uint32_t page=(slot*W+shard)*MIDDLE_PAGES+first*2+face;
-        noc_async_write(packed_tiles+face*2048,get_noc_addr(page,middle_cache),1024);
+        noc_async_write(packed_tiles+face*2048,middle_cache.get_noc_addr(page),1024);
     }
     noc_async_write_barrier();
 #endif
@@ -2485,7 +2485,7 @@ void kernel_main() {
     noc_semaphore_wait(ready,1); noc_semaphore_set(ready,0);
     cb_wait_front(SKV4_CB_SELECTOR_CHANNEL,1);
     const uint32_t meta=get_read_ptr(SKV4_CB_SELECTOR_CHANNEL);
-    const uint64_t target=get_noc_addr(slot*W+shard,handoff);
+    const uint64_t target=handoff.get_noc_addr(slot*W+shard);
     noc_async_write(meta,target,META_BYTES);
     noc_async_write_barrier();
     // Middle bits are already persisted by the distributed scorers. Only
@@ -2771,7 +2771,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         cb_reserve_back(SKV4_CB_MATRIX_QUERY,8);
         const uint32_t qp=get_write_ptr(SKV4_CB_MATRIX_QUERY);
         for(uint32_t t=0;t<8;++t)
-            noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+            noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
         noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,8);
     }
     cb_wait_front(SKV4_CB_SHARED_SCRATCH, 1);
@@ -2787,7 +2787,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         // in the inherited-score window, before scoring or scratch reuse.
         noc_async_write(
             shared_scratch + INHERITED_OFFSET,
-            get_noc_addr(slot * G + part, debug_scores), LOCAL16 * 2);
+            debug_scores.get_noc_addr(slot * G + part), LOCAL16 * 2);
         noc_async_write_barrier();
     }
     if constexpr (PROFILE < 3) {
@@ -2896,9 +2896,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
         if(shard==0) {
             noc_async_write(reinterpret_cast<uint32_t>(topk_pages),
 #if SKV4_CODEGEN_DYNAMIC
-                get_noc_addr(slot*G+part,debug_scores),stage16_live*2);
+                debug_scores.get_noc_addr(slot*G+part),stage16_live*2);
 #else
-                get_noc_addr(slot*G+part,debug_scores),LOCAL16*2);
+                debug_scores.get_noc_addr(slot*G+part),LOCAL16*2);
 #endif
             noc_async_write_barrier();
         }
@@ -2974,7 +2974,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
                 compact[src*KLOCAL+rank]=pages[src*1024+lane];
             }
             noc_async_write(shared_scratch,
-                get_noc_addr(slot*G+shard,debug_scores),4*KLOCAL*4);
+                debug_scores.get_noc_addr(slot*G+shard),4*KLOCAL*4);
             noc_async_write_barrier();
         }
         cb_pop_front(SKV4_CB_SHARED_SCRATCH, 1);
@@ -3021,7 +3021,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
             for (uint32_t j = 0; j < M16; ++j) probe[j] = hi16[j]; // stop5 diagnostic: candidate position, not token ID
             noc_async_write(
-                receive, get_noc_addr(slot * G + shard, debug_scores), M16 * 4);
+                receive, debug_scores.get_noc_addr(slot * G + shard), M16 * 4);
             noc_async_write_barrier();
             cb_pop_front(SKV4_CB_SHARED_SCRATCH, 1);
             return;
@@ -3076,7 +3076,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
             cb_reserve_back(SKV4_CB_MATRIX_QUERY,16);
             const uint32_t qp=get_write_ptr(SKV4_CB_MATRIX_QUERY);
             for(uint32_t t=0;t<16;++t)
-                noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+                noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
             noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,16);
         }
     }
@@ -3147,7 +3147,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
     if constexpr (DEBUG_INDICES) {
         final_ids[K]=union_count;
         noc_async_write(reinterpret_cast<uint32_t>(final_ids),
-                        get_noc_addr(slot * G + shard, debug), padded_topk * 4);
+                        debug.get_noc_addr(slot * G + shard), padded_topk * 4);
         noc_async_write_barrier();
     }
     if constexpr (DEBUG_INDICES) final_ids[K]=0xffffffffu;
@@ -3171,7 +3171,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         cb_reserve_back(SKV4_CB_MATRIX_QUERY,8);
         const uint32_t qp=get_write_ptr(SKV4_CB_MATRIX_QUERY);
         for(uint32_t t=0;t<8;++t)
-            noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+            noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
         noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,8);
     }
 #if SKV4_CODEGEN_PHASE == SKV4_PHASE_FULL
@@ -3194,7 +3194,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         // in the inherited-score window, before scoring or scratch reuse.
         noc_async_write(
             shared_scratch + INHERITED_OFFSET,
-            get_noc_addr(slot * G + part, debug_scores), LOCAL16 * 2);
+            debug_scores.get_noc_addr(slot * G + part), LOCAL16 * 2);
         noc_async_write_barrier();
     }
     if constexpr (PROFILE < 3) {
@@ -3338,9 +3338,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
         if(shard==0) {
             noc_async_write(reinterpret_cast<uint32_t>(topk_pages),
 #if SKV4_CODEGEN_DYNAMIC
-                get_noc_addr(slot*G+part,debug_scores),stage16_live*2);
+                debug_scores.get_noc_addr(slot*G+part),stage16_live*2);
 #else
-                get_noc_addr(slot*G+part,debug_scores),LOCAL16*2);
+                debug_scores.get_noc_addr(slot*G+part),LOCAL16*2);
 #endif
             noc_async_write_barrier();
         }
@@ -3429,7 +3429,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
                 compact[src*KLOCAL+rank]=pages[src*1024+lane];
             }
             noc_async_write(shared_scratch,
-                get_noc_addr(slot*G+shard,debug_scores),4*KLOCAL*4);
+                debug_scores.get_noc_addr(slot*G+shard),4*KLOCAL*4);
             noc_async_write_barrier();
         }
         cb_pop_front(SKV4_CB_SHARED_SCRATCH, 1);
@@ -3519,7 +3519,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
             for (uint32_t j = 0; j < M16; ++j) probe[j] = hi16[j]; // stop5 diagnostic: candidate position, not token ID
             noc_async_write(
-                receive, get_noc_addr(slot * G + shard, debug_scores), M16 * 4);
+                receive, debug_scores.get_noc_addr(slot * G + shard), M16 * 4);
             noc_async_write_barrier();
             cb_pop_front(SKV4_CB_SHARED_SCRATCH, 1);
             return;
@@ -3613,7 +3613,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
     if constexpr (DEBUG_INDICES) {
         final_ids[K]=union_count;
         noc_async_write(reinterpret_cast<uint32_t>(final_ids),
-                        get_noc_addr(slot * G + shard, debug), padded_topk * 4);
+                        debug.get_noc_addr(slot * G + shard), padded_topk * 4);
         noc_async_write_barrier();
     }
     if constexpr (DEBUG_INDICES) final_ids[K]=0xffffffffu;
@@ -3633,7 +3633,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
         cb_reserve_back(SKV4_CB_MATRIX_QUERY,16);
         const uint32_t qp=get_write_ptr(SKV4_CB_MATRIX_QUERY);
         for(uint32_t t=0;t<16;++t)
-            noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+            noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
         noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,16);
 #if SKV4_PROFILE
         const uint32_t tick = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
@@ -3760,7 +3760,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
     if constexpr(PROFILE==8) {
         if(shard==0) {
             noc_async_write(score_page,
-                get_noc_addr(slot*G+part,debug_scores),TOPK_N*2);
+                debug_scores.get_noc_addr(slot*G+part),TOPK_N*2);
             noc_async_write_barrier();
         }
         cb_pop_front(SKV4_CB_SHARED_SCRATCH,1); return;
@@ -3900,11 +3900,11 @@ __attribute__((optimize("Os"))) void kernel_main() {
         for(uint32_t j=0;j<padded_topk;++j)
             final_ids[j]=j<K?hi[j]:0xffffffffu;
         noc_async_write(local_packet,
-                        get_noc_addr(slot*W+shard,handoff),
+                        handoff.get_noc_addr(slot*W+shard),
                         padded_topk*4);
         if constexpr(DEBUG_INDICES) {
             final_ids[K]=union_count;
-            noc_async_write(local_packet,get_noc_addr(slot*G+shard,debug),
+            noc_async_write(local_packet,debug.get_noc_addr(slot*G+shard),
                             padded_topk*4);
         }
         noc_async_write_barrier();
@@ -3923,7 +3923,7 @@ __attribute__((optimize("Os"))) void kernel_main() {
     if constexpr (DEBUG_INDICES) {
         final_ids[K]=union_count;
         noc_async_write(reinterpret_cast<uint32_t>(final_ids),
-                        get_noc_addr(slot * G + shard, debug), padded_topk * 4);
+                        debug.get_noc_addr(slot * G + shard), padded_topk * 4);
         noc_async_write_barrier();
     }
     if constexpr (DEBUG_INDICES) final_ids[K]=0xffffffffu;

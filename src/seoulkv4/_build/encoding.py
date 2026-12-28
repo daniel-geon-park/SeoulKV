@@ -13,7 +13,7 @@ const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto tiles=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
 auto rows=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+16384);
 for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUILD_RT_LAST);++b) {
-    for(uint32_t t=0;t<dim/32;++t)noc_async_read(get_noc_addr(b*(dim/32)+t,source),base+t*2048,2048);
+    for(uint32_t t=0;t<dim/32;++t)noc_async_read(source.get_noc_addr(b*(dim/32)+t),base+t*2048,2048);
     noc_async_read_barrier();
     const uint32_t head=b/blocks,first=(b%blocks)*32;
     for(uint32_t r=0;r<32 && first+r<context;++r) {
@@ -21,7 +21,7 @@ for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUI
             const uint32_t face=(r/16)*2+(d%32)/16;
             rows[r*256+d]=tiles[(d/32)*1024+face*256+(r%16)*16+d%16];
         }
-        noc_async_write(base+16384+r*512,get_noc_addr(head*context+first+r,output),dim*2);
+        noc_async_write(base+16384+r*512,output.get_noc_addr(head*context+first+r),dim*2);
     }
     noc_async_write_barrier();
 }
@@ -70,14 +70,14 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr float*>(base+2048);
 for(uint32_t d=0;d<256;++d) output[d]=0;
 const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
 for(uint32_t shard=0;shard<shards;++shard) {
-    noc_async_read(get_noc_addr(head*shards+shard,partials),base,dim*2);noc_async_read_barrier();
+    noc_async_read(partials.get_noc_addr(head*shards+shard),base,dim*2);noc_async_read_barrier();
     for(uint32_t d=0;d<dim;++d) {
         const float v=from_bf16(input[d]);
         if(v>output[d]) output[d]=v;
     }
 }
 for(uint32_t d=0;d<256;++d) if(output[d]<1e-9f) output[d]=1e-9f;
-noc_async_write(base+1024,get_noc_addr(head,scales),1024);
+noc_async_write(base+1024,scales.get_noc_addr(head),1024);
 constexpr uint32_t faces = get_compile_time_arg_val(BUILD_CT_SCALE_FACES);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_SCALE_PAGE_BYTES);
 static_assert(page_bytes == 4 * 16 * sizeof(float));
@@ -87,7 +87,7 @@ for (uint32_t face = 0; face < faces; ++face) {
         for (uint32_t col = 0; col < 16; ++col)
             packet[face * 64 + row * 16 + col] = output[face * 16 + col];
     noc_async_write(base + 2048 + face * page_bytes,
-                    get_noc_addr(head * faces + face, query_scales), page_bytes);
+                    query_scales.get_noc_addr(head * faces + face), page_bytes);
 }
 noc_async_write_barrier();
 """
@@ -100,12 +100,12 @@ const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 uint32_t error = 0;
 for (uint32_t i = 0; i < get_compile_time_arg_val(BUILD_CT_PACKETS); ++i) {
-    noc_async_read(get_noc_addr(i, flags), base, 64);
+    noc_async_read(flags.get_noc_addr(i), base, 64);
     noc_async_read_barrier();
     error |= packet[0];
 }
 packet[0] = error;
-noc_async_write(base, get_noc_addr(0, result), 64);
+noc_async_write(base, result.get_noc_addr(0), 64);
 noc_async_write_barrier();
 """
 

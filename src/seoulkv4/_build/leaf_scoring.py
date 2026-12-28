@@ -47,13 +47,13 @@ void kernel_main() {
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         cb_reserve_back(SKV4_CB_KEYS, depth);
         for (uint32_t k = 0; k < depth; ++k)
-            noc_async_read(get_noc_addr((key_start+b)*LEAF_STRIDE+k, keys), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
+            noc_async_read(keys.get_noc_addr((key_start+b)*LEAF_STRIDE+k), get_write_ptr(SKV4_CB_KEYS)+k*page, page);
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_KEYS, depth);
         for (uint32_t c = 0; c < columns; ++c) {
             cb_reserve_back(SKV4_CB_CENTERS, depth);
             for (uint32_t k = 0; k < depth; ++k)
-                noc_async_read(get_noc_addr((center_start+c)*LEAF_STRIDE+k, centers), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
+                noc_async_read(centers.get_noc_addr((center_start+c)*LEAF_STRIDE+k), get_write_ptr(SKV4_CB_CENTERS)+k*page, page);
             noc_async_read_barrier();
             cb_push_back(SKV4_CB_CENTERS, depth);
         }
@@ -301,16 +301,20 @@ void kernel_main() {
     constexpr auto oa = TensorAccessorArgs<0>();
     const auto output = TensorAccessor(oa, LEAF_ARG(LEAF_OUTPUT), page);
     const uint32_t key_row = LEAF_ARG(LEAF_KEY_ROW);
-    const uint32_t route_page = LEAF_ARG(LEAF_ROUTE_PAGE);
     const uint32_t n = LEAF_ARG(LEAF_ROWS);
+#if !COARSE_PACKED_IDS
+    const uint32_t route_page = LEAF_ARG(LEAF_ROUTE_PAGE);
     const uint32_t live = LEAF_ARG(LEAF_LEAVES);
     const uint32_t route_base = LEAF_ARG(LEAF_ROUTES);
     const auto routes = TensorAccessor(oa, route_base, page);
     const uint32_t groups = (live + 31) / 32;
+#endif
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const bool track = LEAF_ARG(LEAF_TRACK_CHANGES);
+#if !COARSE_PACKED_IDS
     uint32_t moved = 0;
+#endif
     // Use a separate scratch page for old IDs. Zero padding once per worker.
     constexpr uint32_t words = COARSE_PACKED_IDS ? page / sizeof(uint32_t) : rows*16;
     for (uint32_t w = 0; w < words; ++w) labels[w] = 0;
@@ -318,7 +322,7 @@ void kernel_main() {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         if (track) {
             for (uint32_t r = 0; r < count; ++r)
-                noc_async_read(get_noc_addr(key_row+b*rows+r, output), base+(rows+r)*page, page);
+                noc_async_read(output.get_noc_addr(key_row+b*rows+r), base+(rows+r)*page, page);
             noc_async_read_barrier();
         }
         cb_wait_front(SKV4_CB_SCORE, 1);
@@ -329,7 +333,7 @@ void kernel_main() {
         for (uint32_t r = 0; r < count; ++r)
             ids[r] = tile[(r/16)*512 + (r%16)*16] & 0xffu;
         cb_pop_front(SKV4_CB_SCORE, 1);
-        noc_async_write(base, get_noc_addr(b, output), page);
+        noc_async_write(base, output.get_noc_addr(b), page);
 #else
         for (uint32_t r = 0; r < count; ++r) {
             const uint32_t row = (r/16)*512 + (r%16)*16;
@@ -349,10 +353,10 @@ void kernel_main() {
             route_rows(addr, groups, count, track, labels);
             reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(addr)->moved = moved;
             for (uint32_t g = 0; g < groups; ++g)
-                noc_async_write(addr+g*page, get_noc_addr(route_page+b*groups+g, routes), page);
+                noc_async_write(addr+g*page, routes.get_noc_addr(route_page+b*groups+g), page);
         }
         for (uint32_t r = 0; r < count; ++r)
-            noc_async_write(base+r*page, get_noc_addr(key_row+b*rows+r, output), page);
+            noc_async_write(base+r*page, output.get_noc_addr(key_row+b*rows+r), page);
 #endif
         noc_async_write_barrier();
     }

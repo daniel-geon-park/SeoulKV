@@ -128,7 +128,7 @@ __attribute__((noinline)) uint32_t read_prefix_tile(
         const uint32_t block = token / 4;
         if (block != previous) {
             page = ring + requests++ * PAGE;
-            noc_async_read(get_noc_addr(block, table), page, PAGE);
+            noc_async_read(table.get_noc_addr(block), page, PAGE);
             previous = block;
         }
         src[i-begin] = page + (token % 4) * ROW;
@@ -255,8 +255,8 @@ struct TileGather {
                 noc_async_read_one_packet_with_state(rows.source[i], dst+i*ROW);
             noc_async_read_barrier();
             const auto middle = TensorAccessor(saved_args,get_arg_val<uint32_t>(SKV4_LOCAL_RT_SAVED_MIDDLE),FACE);
-            noc_async_write(dst, get_noc_addr(page,middle), FACE);
-            noc_async_write(dst+FACE, get_noc_addr(page+1,middle), FACE);
+            noc_async_write(dst, middle.get_noc_addr(page), FACE);
+            noc_async_write(dst+FACE, middle.get_noc_addr(page+1), FACE);
         }
 #if SKV4_PROFILE
         DeviceTimestampedData("SKV_S15D_LOCAL_MID_E", requests);
@@ -465,7 +465,7 @@ __attribute__((noinline)) uint32_t gather_prefixes(
             const uint32_t block = token / BLOCK_ROWS;
             if (block != previous) {
                 slot = (slot + 1) & (TILE_ROWS - 1);
-                noc_async_read(get_noc_addr(block, table), scratch + slot * PREFIX_PAGE, PREFIX_PAGE);
+                noc_async_read(table.get_noc_addr(block), scratch + slot * PREFIX_PAGE, PREFIX_PAGE);
                 previous = block;
                 if constexpr (DIAGNOSTICS) ++requests;
             }
@@ -531,7 +531,7 @@ __attribute__((noinline)) void run() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_SETUP_B", 0);
 #endif
-    noc_async_read(get_noc_addr(0, fine), base, 64);
+    noc_async_read(fine.get_noc_addr(0), base, 64);
     noc_async_read_barrier();
     const uint32_t n = f[0];
     uint32_t error = f[1] ? 1 : 0;
@@ -539,7 +539,7 @@ __attribute__((noinline)) void run() {
         error = 2;
     if (!error)
         for (uint32_t t = 1; t < (16 + n + 15) / 16; ++t)
-            noc_async_read(get_noc_addr(t, fine), base + t * 64, 64);
+            noc_async_read(fine.get_noc_addr(t), base + t * 64, 64);
     noc_async_read_barrier();
     const uint32_t first = error ? 0 : posting_cut(worker, n);
     const uint32_t last = error ? 0 : posting_cut(worker + 1, n);
@@ -585,7 +585,7 @@ __attribute__((noinline)) void run() {
     // batch of descriptor reads in flight through the bitmap fanout.
     const uint32_t prefetch = count < BATCH ? count : BATCH;
     for (uint32_t i = 0; i < prefetch; ++i)
-        noc_async_read(get_noc_addr(f[16 + first + i] / 16, descriptors), dp + i * 64, 64);
+        noc_async_read(descriptors.get_noc_addr(f[16 + first + i] / 16), dp + i * 64, 64);
     if (!worker) {
         root_wait(1);
         for (uint32_t w = 1; w < NW; ++w)
@@ -603,7 +603,7 @@ __attribute__((noinline)) void run() {
     for (uint32_t off = prefetch; off < count; off += BATCH) {
         const uint32_t end = off + BATCH < count ? off + BATCH : count;
         for (uint32_t i = off; i < end; ++i)
-            noc_async_read(get_noc_addr(f[16 + first + i] / 16, descriptors), dp + i * 64, 64);
+            noc_async_read(descriptors.get_noc_addr(f[16 + first + i] / 16), dp + i * 64, 64);
         noc_async_read_barrier();
     }
 #if SKV4_PROFILE
@@ -627,7 +627,7 @@ __attribute__((noinline)) void run() {
                     error = 6;
                     continue;
                 }
-            noc_async_read(get_noc_addr(pg, blocks) + at, rp + i * BLOCK, size);
+            noc_async_read(blocks.get_noc_addr(pg) + at, rp + i * BLOCK, size);
             if constexpr (DIAGNOSTICS) {
                 read_bytes += size;
                 ++requests;
@@ -826,7 +826,7 @@ __attribute__((noinline)) void run() {
         for (uint32_t j = 0; j < active; j += step) {
             const uint32_t logical = (scorer_first + j) * 64;
             noc_async_write(direct_base + j * COMPACT_STRIDE,
-                            get_noc_addr(logical / 4096, prefix) + logical % 4096,
+                            prefix.get_noc_addr(logical / 4096) + logical % 4096,
                             step * COMPACT_STRIDE);
         }
         for (uint32_t copied = 0; copied < active * 4;) {
@@ -835,7 +835,7 @@ __attribute__((noinline)) void run() {
                 ? active * 4 - copied : 64 - logical % 64;
             noc_async_write(
                 own_idp + copied,
-                get_noc_addr(logical / 64, ids_out) + logical % 64,
+                ids_out.get_noc_addr(logical / 64) + logical % 64,
                 bytes);
             copied += bytes;
         }
@@ -856,7 +856,7 @@ __attribute__((noinline)) void run() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_INGEST_JOIN_RESET_E", 0);
 #endif
-        noc_async_read(get_noc_addr(SLOT, status), sp, 64);
+        noc_async_read(status.get_noc_addr(SLOT), sp, 64);
         noc_async_read_barrier();
         auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(sp);
         const uint32_t previous_error = s[1];
@@ -879,7 +879,7 @@ __attribute__((noinline)) void run() {
             s[9] = uint32_t(end);
             s[10] = uint32_t(end >> 32);
         }
-        noc_async_write(sp, get_noc_addr(SLOT, status), 64);
+        noc_async_write(sp, status.get_noc_addr(SLOT), 64);
         noc_async_write_barrier();
         publish();
     }
@@ -922,7 +922,7 @@ void kernel_main() {
     if(query_worker) notify(SKV4_SEM_QUERY_DESTINATIONS_READY,0);
     if(query_worker==0) {
         for(uint32_t t=0;t<SKV4_TILES;++t)
-            noc_async_read(get_noc_addr(query_slot*8+t,query_early),
+            noc_async_read(query_early.get_noc_addr(query_slot*8+t),
                            query_ptr+t*2048,2048);
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
@@ -941,7 +941,6 @@ void kernel_main() {
     const uint32_t LIVE_CHUNKS=LIVE_KEYS?(LIVE_KEYS+31)/32:1;
     const uint32_t worker=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER),slot=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
     const uint32_t ctx=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_CONTEXT);
-    const auto query=TensorAccessor(qa,get_arg_val<uint32_t>(ADDR),2048);
     const auto ids_out=TensorAccessor(oa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_IDS),G*M*4);
     constexpr uint32_t PAGES=(M+1023)/1024;
     const auto prefix_out=TensorAccessor(pa,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_PREFIX),1024*(SKV4_DIM/4));
@@ -1212,19 +1211,19 @@ void kernel_main() {
             for(uint32_t j=0;j<take;++j) oi[j]=token_ids[selected[src_begin+j]];
 #endif
             __sync_synchronize();
-            noc_async_write(idp,get_noc_addr(slot,ids_out)+(owner*M+out_begin)*4,take*4);
+            noc_async_write(idp,ids_out.get_noc_addr(slot)+(owner*M+out_begin)*4,take*4);
             for(uint32_t sent=0;sent<take;) {
                 const uint32_t at=out_begin+sent,room=1024-at%1024;
                 const uint32_t n=take-sent<room?take-sent:room;
                 noc_async_write(out+(src_begin+sent)*(SKV4_DIM/4),
-                    get_noc_addr((slot*G+owner)*PAGES+at/1024,prefix_out)+(at%1024)*(SKV4_DIM/4),n*(SKV4_DIM/4));
+                    prefix_out.get_noc_addr((slot*G+owner)*PAGES+at/1024)+(at%1024)*(SKV4_DIM/4),n*(SKV4_DIM/4));
                 sent+=n;
             }
         }
         if(worker==0) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out+OC_OFF)[owner]=live;
     }
     if(worker==0) {
-        __sync_synchronize(); noc_async_write(out+OC_OFF,get_noc_addr(slot,counts_out),G*4);
+        __sync_synchronize(); noc_async_write(out+OC_OFF,counts_out.get_noc_addr(slot),G*4);
     }
 #if SKV4_LOCAL_MIDDLE
     gather.finish();
@@ -1991,9 +1990,9 @@ void kernel_main() {
         for(uint32_t h=0;h<G;++h) {
             const uint32_t row=(slot*W+shard)*G+h;
             const uint32_t src=base+h*N*2;
-            noc_async_write(src,get_noc_addr(row,ds)+quarter*N*2,N*2);
-            noc_async_write(tmp,get_noc_addr(row,di)+quarter*N*4,(N+(quarter==3?tail:0))*4);
-            if(quarter==3 && tail) noc_async_write(tmp+(N+tail)*4,get_noc_addr(row,ds)+G*N*2,tail*2);
+            noc_async_write(src,ds.get_noc_addr(row)+quarter*N*2,N*2);
+            noc_async_write(tmp,di.get_noc_addr(row)+quarter*N*4,(N+(quarter==3?tail:0))*4);
+            if(quarter==3 && tail) noc_async_write(tmp+(N+tail)*4,ds.get_noc_addr(row)+G*N*2,tail*2);
         }
         noc_async_write_barrier();
     }
@@ -2044,8 +2043,8 @@ void kernel_main() {
                                  ((v & 1024u) >> 2) | ((v & 48u) << 5);
                 }
             }
-            noc_async_write(local_values,get_noc_addr(row,ds)+shard*K*2,K*2);
-            noc_async_write(local_ids,get_noc_addr(row,di)+shard*K*4,K*4);
+            noc_async_write(local_values,ds.get_noc_addr(row)+shard*K*2,K*2);
+            noc_async_write(local_ids,di.get_noc_addr(row)+shard*K*4,K*4);
             noc_async_write_barrier();
         }
 #endif
@@ -2084,8 +2083,8 @@ void kernel_main() {
         if constexpr(DEBUG) {
             const auto ds=TensorAccessor(dhs,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_SCORES),K*2);
             const auto di=TensorAccessor(dhi,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_INDICES),K*4);
-            noc_async_write(get_read_ptr(SKV4_CB_MERGED_VALUES),get_noc_addr(slot*G+worker,ds),K*2);
-            noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),get_noc_addr(slot*G+worker,di),K*4);
+            noc_async_write(get_read_ptr(SKV4_CB_MERGED_VALUES),ds.get_noc_addr(slot*G+worker),K*2);
+            noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),di.get_noc_addr(slot*G+worker),K*4);
             noc_async_write_barrier();
         }
 #endif

@@ -44,7 +44,7 @@ inline void fine_post_scale(uint32_t address) {
         sfpi::vUInt odd_hi = uint32_t(scales[face * 32 + 3]);
         #pragma GCC unroll 1
         for (uint32_t j = 1; j < 8; ++j) {
-            v_if ((sfpi::vConstTileId & 15) >= 2 * j) {
+            v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * j)) {
                 even_lo = uint32_t(scales[face * 32 + 4 * j]);
                 even_hi = uint32_t(scales[face * 32 + 4 * j + 1]);
                 odd_lo = uint32_t(scales[face * 32 + 4 * j + 2]);

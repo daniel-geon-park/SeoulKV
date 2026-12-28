@@ -12,7 +12,6 @@ from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_d
 from seoulkv4._kernels.stage1_fine.abi import FineCB as CB
 
 import math
-import os
 
 import torch
 
@@ -332,7 +331,7 @@ void kernel_main() {
         const uint32_t offset = first * 32 * 4 + copied;
         const uint32_t page_left = 4096 - offset % 4096;
         const uint32_t bytes = N * 4 - copied < page_left ? N * 4 - copied : page_left;
-        noc_async_read(get_noc_addr(offset / 4096, tags) + offset % 4096,
+        noc_async_read(tags.get_noc_addr(offset / 4096) + offset % 4096,
             scratch + copied, bytes);
         copied += bytes;
     }
@@ -342,7 +341,7 @@ void kernel_main() {
         const uint32_t address = get_read_ptr(16);
         auto tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(address);
         // Keep the diagnostic device-score tensor unchanged (unmasked).
-        noc_async_write(address, get_noc_addr(first + chunk, scores), 2048);
+        noc_async_write(address, scores.get_noc_addr(first + chunk), 2048);
         for (uint32_t h = 0; h < 4; ++h) {
             for (uint32_t j = 0; j < 32; ++j) {
                 const uint32_t pos = chunk * 32 + j;
@@ -414,7 +413,7 @@ void kernel_main() {
     // untimed host checker maps it to cluster IDs.
     /*@FN_DU_BITMAP_B*/
     auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
+    noc_async_write(scratch, heads.get_noc_addr(head), P * 4);
 
     const uint32_t union_scratch = get_write_ptr(27);
     constexpr uint32_t BITMAP_PAGES = (TOTAL + 511) / 512;
@@ -478,7 +477,7 @@ void kernel_main() {
         const uint32_t page_left = 4096 - logical % 4096;
         const uint32_t bytes = owner_keys * 4 - copied < page_left
             ? owner_keys * 4 - copied : page_left;
-        noc_async_read(get_noc_addr(logical / 4096, tags) + logical % 4096,
+        noc_async_read(tags.get_noc_addr(logical / 4096) + logical % 4096,
             union_scratch + LOOKUP_OFF + copied, bytes);
         copied += bytes;
     }
@@ -582,7 +581,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 16; ++j) header[j] = 0xffffffff;
         header[0] = total;
         header[1] = status;
-        noc_async_write(reinterpret_cast<uint32_t>(header), get_noc_addr(0, output), 64);
+        noc_async_write(reinterpret_cast<uint32_t>(header), output.get_noc_addr(0), 64);
     } else {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_UNION_OFFSETS_READY)), 1);
@@ -614,7 +613,7 @@ void kernel_main() {
         const uint32_t bytes = emitted * 4 - copied < 64 - logical % 64
             ? emitted * 4 - copied : 64 - logical % 64;
         noc_async_write(list_addr + copied,
-            get_noc_addr(logical / 64, output) + logical % 64, bytes);
+            output.get_noc_addr(logical / 64) + logical % 64, bytes);
         copied += bytes;
     }
     noc_async_write_barrier();

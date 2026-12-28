@@ -46,7 +46,7 @@ _CONVERGENCE = r"""
         auto pages = reinterpret_cast<const volatile tt_l1_ptr LeafRoute*>(base);
         for (uint32_t j = 1; j <= tasks; ++j) {
             const uint32_t tile = blocks*j/tasks - 1;
-            noc_async_read(get_noc_addr(first+tile*groups, flags), base+(j-1)*64, 64);
+            noc_async_read(flags.get_noc_addr(first+tile*groups), base+(j-1)*64, 64);
         }
         noc_async_read_barrier();
         uint32_t changed = 0;
@@ -263,7 +263,7 @@ const uint32_t head = step / batches;
 const uint32_t source = get_arg_val<uint32_t>(BUILD_RT_TABLE0 + head);
 const auto table = TensorAccessor(work_args, source, bytes);
 const uint32_t index = (step % batches)*workers + get_arg_val<uint32_t>(BUILD_RT_WORKER);
-noc_async_read(get_noc_addr(index,table), get_arg_val<uint32_t>(BUILD_RT_LOCAL), bytes);
+noc_async_read(table.get_noc_addr(index), get_arg_val<uint32_t>(BUILD_RT_LOCAL), bytes);
 noc_async_read_barrier();
 cursor[0] = step + 1;
 """

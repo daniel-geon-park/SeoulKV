@@ -31,7 +31,7 @@ const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t n = last-r < batch ? last-r : batch;
     for (uint32_t i = 0; i < n; ++i)
-        noc_async_read(get_noc_addr(r+i, memberships), base + 64*i, 64);
+        noc_async_read(memberships.get_noc_addr(r+i), base + 64*i, 64);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t a = ids[16*i], b = ids[16*i+1];
@@ -39,8 +39,8 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
             error = 1;
             continue;
         }
-        noc_async_read(get_noc_addr(a/16, inverse), lut + 128*i, 64);
-        noc_async_read(get_noc_addr(b/16, inverse), lut + 128*i + 64, 64);
+        noc_async_read(inverse.get_noc_addr(a/16), lut + 128*i, 64);
+        noc_async_read(inverse.get_noc_addr(b/16), lut + 128*i + 64, 64);
     }
     noc_async_read_barrier();
     if (error) break;
@@ -51,15 +51,15 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
         ids[16*i+1] = b;
         ++count[a];
         ++count[b];
-        noc_async_write(base + 64*i, get_noc_addr(r+i, remapped), 64);
+        noc_async_write(base + 64*i, remapped.get_noc_addr(r+i), 64);
     }
     noc_async_write_barrier();
 }
 const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
-noc_async_write(counters, get_noc_addr(worker, partials), nc*4);
+noc_async_write(counters, partials.get_noc_addr(worker), nc*4);
 for (uint32_t d = 0; d < 16; ++d) ids[d] = 0;
 ids[0] = error;
-noc_async_write(base, get_noc_addr(worker, errors), 64);
+noc_async_write(base, errors.get_noc_addr(worker), 64);
 noc_async_write_barrier();
 """
 
@@ -77,7 +77,7 @@ for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     const uint32_t first = slab * width;
     const uint32_t size = nc - first < width ? nc - first : width;
     for (uint32_t w = 0; w < nw; ++w)
-        noc_async_read(get_noc_addr(w, partials) + first*4, base + w*stride, size*4);
+        noc_async_read(partials.get_noc_addr(w) + first*4, base + w*stride, size*4);
     noc_async_read_barrier();
     for (uint32_t j = 0; j < size; ++j) counts[j] = 0;
     for (uint32_t w = 0; w < nw; ++w) {
@@ -86,9 +86,9 @@ for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
             starts[w*width+j] = counts[j];
             counts[j] += value;
         }
-        noc_async_write(base + w*stride, get_noc_addr(w, cursors) + first*4, size*4);
+        noc_async_write(base + w*stride, cursors.get_noc_addr(w) + first*4, size*4);
     }
-    noc_async_write(totals_addr, get_noc_addr(0, totals) + first*4, size*4);
+    noc_async_write(totals_addr, totals.get_noc_addr(0) + first*4, size*4);
     noc_async_write_barrier();
 }
 """
@@ -106,8 +106,8 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(temp);
 uint32_t total=0,error=0,max_count=0,max_block=0,sum_block=0;
 for(uint32_t c=0;c<nc+16;++c)off[c]=0;
 for(uint32_t c=0;c<512;++c)heap[c]=0;
-for(uint32_t w=0;w<nw;++w) {noc_async_read(get_noc_addr(w,errors),temp,64);noc_async_read_barrier();error|=packet[0];}
-noc_async_read(get_noc_addr(0,totals),base+65536,nc*4);
+for(uint32_t w=0;w<nw;++w) {noc_async_read(errors.get_noc_addr(w),temp,64);noc_async_read_barrier();error|=packet[0];}
+noc_async_read(totals.get_noc_addr(0),base+65536,nc*4);
 noc_async_read_barrier();
 // Reserve original memberships before moving excess ones. Keep the parallel
 // histogram and worker cursors untouched for the usual, already bounded case.
@@ -126,13 +126,13 @@ if (overflow && !error) {
     auto pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     uint32_t dest = 0;
     for (uint32_t w = 0; w < nw && !error; ++w) {
-        noc_async_write(base + 65536 + nc*4, get_noc_addr(w, cursors), nc*4);
+        noc_async_write(base + 65536 + nc*4, cursors.get_noc_addr(w), nc*4);
         noc_async_write_barrier();
         const uint32_t end = n * (w + 1) / nw;
         for (uint32_t r = n * w / nw; r < end && !error; r += batch) {
             const uint32_t rows = end - r < batch ? end - r : batch;
             for (uint32_t i = 0; i < rows; ++i)
-                noc_async_read(get_noc_addr(r+i, remapped), base + 64*i, 64);
+                noc_async_read(remapped.get_noc_addr(r+i), base + 64*i, 64);
             noc_async_read_barrier();
             for (uint32_t i = 0; i < rows && !error; ++i) {
                 auto pair = pairs + i * 16;
@@ -158,7 +158,7 @@ if (overflow && !error) {
                     ++off[cid];
                 }
                 if (changed)
-                    noc_async_write(base + 64*i, get_noc_addr(r+i, remapped), 64);
+                    noc_async_write(base + 64*i, remapped.get_noc_addr(r+i), 64);
             }
             noc_async_write_barrier();
         }
@@ -181,7 +181,7 @@ for(uint32_t c=0;c<nc;++c) {
 }
 off[nc]=total;
 if(total!=2*n)error|=2;
-noc_async_write(base+65536+nc*4,get_noc_addr(0,offsets),(nc+16)*4);
+noc_async_write(base+65536+nc*4,offsets.get_noc_addr(0),(nc+16)*4);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
 uint32_t page = 0, at = 0;
 for(uint32_t c=0;c<nc;++c) {
@@ -191,7 +191,7 @@ for(uint32_t c=0;c<nc;++c) {
     packet[c % 16] = (line << 8) | num;
     at += bytes;
     if (c % 16 == 15) {
-        noc_async_write(temp, get_noc_addr(c / 16, descriptors), 64);
+        noc_async_write(temp, descriptors.get_noc_addr(c / 16), 64);
         noc_async_write_barrier();
     }
 }
@@ -204,11 +204,11 @@ for(uint32_t end=512;end>1;--end) {
 }
 for(uint32_t c=0;c<528;++c)bound[c]=0;
 for(uint32_t c=0;c<512;++c)bound[c+1]=bound[c]+heap[c];
-for(uint32_t c=0;c<33;++c)noc_async_write(hp+2048+c*64,get_noc_addr(c,bounds),64);
+for(uint32_t c=0;c<33;++c)noc_async_write(hp+2048+c*64,bounds.get_noc_addr(c),64);
 for(uint32_t c=0;c<16;++c){packet[c]=0;}
 packet[0]=error;packet[1]=max_count;packet[2]=max_block;packet[3]=page_bytes;
 packet[4]=page+1;packet[5]=total;packet[6]=sum_block;
-noc_async_write(temp,get_noc_addr(0,status),64);noc_async_write_barrier();
+noc_async_write(temp,status.get_noc_addr(0),64);noc_async_write_barrier();
 """
 
 # At 128K, 2*n records plus at most 56B of alignment per list are
@@ -221,7 +221,7 @@ GUARD = r"""
 // the same immutable header before dereferencing any dynamic offsets.
 {
     const uint32_t addr = get_write_ptr(BUILD_SCRATCH);
-    noc_async_read(get_noc_addr(0, status), addr, 64);
+    noc_async_read(status.get_noc_addr(0), addr, 64);
     noc_async_read_barrier();
     const auto* words = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(addr);
     if (words[0] || words[3] != get_compile_time_arg_val(BUILD_CT_FIXED_BYTES) ||
@@ -241,14 +241,14 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+nc*4+64);
 for(uint32_t d=0;d<16;++d)packet[d]=0;
 const uint32_t offsets_addr = base + nc*4 + 128;
 const auto cluster_start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(offsets_addr);
-noc_async_read(get_noc_addr(0,offsets), offsets_addr, nc*4);
-noc_async_read(get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),cursors),base,nc*4);
+noc_async_read(offsets.get_noc_addr(0), offsets_addr, nc*4);
+noc_async_read(cursors.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)),base,nc*4);
 noc_async_read_barrier();
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,remapped),base+nc*4,64);noc_async_read_barrier();
+    noc_async_read(remapped.get_noc_addr(r),base+nc*4,64);noc_async_read_barrier();
     for(uint32_t s=0;s<2;++s) {
         packet[0]=r+r0;packet[1]=label[1-s];
-        noc_async_write(base+nc*4+64,get_noc_addr(cluster_start[label[s]] + cursor[label[s]]++,entries),64);noc_async_write_barrier();
+        noc_async_write(base+nc*4+64,entries.get_noc_addr(cluster_start[label[s]] + cursor[label[s]]++),64);noc_async_write_barrier();
     }
 }
 """
@@ -261,7 +261,7 @@ for(uint32_t d=0;d<1024;++d)p[d]=0;
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r)
     for(uint32_t at=0;at<page_bytes;at+=4096) {
         uint32_t size=page_bytes-at<4096?page_bytes-at:4096;
-        noc_async_write(base,get_noc_addr(r,pages)+at,size);
+        noc_async_write(base,pages.get_noc_addr(r)+at,size);
     }
 noc_async_write_barrier();
 """
@@ -278,8 +278,8 @@ auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+192);
 uint32_t last_desc = 0xffffffffu;
 for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
     if (c / 16 != last_desc) {
-        noc_async_read(get_noc_addr(c / 16, descriptors), base, 64);
-        noc_async_read(get_noc_addr(0, offsets) + (c / 16)*64, base + 64, 64);
+        noc_async_read(descriptors.get_noc_addr(c / 16), base, 64);
+        noc_async_read(offsets.get_noc_addr(0) + (c / 16)*64, base + 64, 64);
         noc_async_read_barrier();
         last_desc = c / 16;
     }
@@ -289,8 +289,8 @@ for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUI
     const uint32_t n = word & 255, start = off[c % 16];
     for(uint32_t j=0;j<n;j+=8) {
         for(uint32_t d=0;d<16;++d)packet[d]=0;
-        for(uint32_t k=0;k<8 && j+k<n;++k){noc_async_read(get_noc_addr(start+j+k,entries),base+128,64);noc_async_read_barrier();packet[k*2]=entry[0];packet[k*2+1]=entry[1];}
-        noc_async_write(base+192,get_noc_addr(page,pages)+at+j*8,64);noc_async_write_barrier();
+        for(uint32_t k=0;k<8 && j+k<n;++k){noc_async_read(entries.get_noc_addr(start+j+k),base+128,64);noc_async_read_barrier();packet[k*2]=entry[0];packet[k*2+1]=entry[1];}
+        noc_async_write(base+192,pages.get_noc_addr(page)+at+j*8,64);noc_async_write_barrier();
     }
 }
 
@@ -308,7 +308,7 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_BLOCK_BEGIN); b < last; b += ba
     for (uint32_t i = 0; i < count * rows; ++i) {
         const uint32_t token = origin + b * rows + i;
         const auto src = token >= begin && token < end
-            ? get_noc_addr(head * context + token, prefix) : get_noc_addr(MEM_ZEROS_BASE);
+            ? prefix.get_noc_addr(head * context + token) : get_noc_addr(MEM_ZEROS_BASE);
         noc_async_read(src, base + i * 64, 64);
     }
     noc_async_read_barrier();
@@ -320,7 +320,7 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_BLOCK_BEGIN); b < last; b += ba
                 for (uint32_t k = 0; k < width / 4; ++k)
                     words[at/4 + j * (width/4) + k] = words[at/4 + j * 16 + k];
         }
-        noc_async_write(base + at, get_noc_addr(b + i, token_rows), rows * width);
+        noc_async_write(base + at, token_rows.get_noc_addr(b + i), rows * width);
     }
     noc_async_write_barrier();
 }

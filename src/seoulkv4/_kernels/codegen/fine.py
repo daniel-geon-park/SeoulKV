@@ -162,10 +162,12 @@ void kernel_main() {
     constexpr auto ta = TensorAccessorArgs<la.next_compile_time_args_offset()>();
     constexpr auto ia = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
     constexpr auto qa = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
+#if !SKV4_CODEGEN_DUAL_RISC
 #if SKV4_CODEGEN_SHARED_UPPER
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #else
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 64);
+#endif
 #endif
     PlaneGather<SKV4_PLANE, SKV4_FINE_BLOCK_ROWS, 64> gather(get_write_ptr(SKV4_CB_ROW_SCRATCH));
     const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), gather.block_bytes);
@@ -206,7 +208,7 @@ void kernel_main() {
     // the same 32-entry partition; no host count or per-worker control DMA.
     const uint32_t directory_addr = meta;
     auto directory = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(directory_addr);
-    noc_async_read(get_noc_addr(0, ids), directory_addr, SKV4_DIRECTORY_WORDS * 4);
+    noc_async_read(ids.get_noc_addr(0), directory_addr, SKV4_DIRECTORY_WORDS * 4);
     noc_async_read_barrier();
     const uint32_t TOTAL_LIVE = directory[0];
     const uint32_t TOTAL_CHUNKS = (TOTAL_LIVE + 31) / 32;
@@ -247,7 +249,7 @@ void kernel_main() {
         const uint32_t page_left = 4096 - logical % 4096;
         const uint32_t bytes = ID_BYTES - copied_ids < page_left
             ? ID_BYTES - copied_ids : page_left;
-        noc_async_read(get_noc_addr(logical / 4096, ids) + logical % 4096,
+        noc_async_read(ids.get_noc_addr(logical / 4096) + logical % 4096,
                        ip + copied_ids, bytes);
         copied_ids += bytes;
     }
@@ -255,13 +257,13 @@ void kernel_main() {
 #endif
 #else
     for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
-        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
+        noc_async_read(ids.get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page), ip + page * 64, 64);
     }
     noc_async_read_barrier();
 #endif
 #else
     for (uint32_t page = 0; page < CHUNKS * 2; ++page) {
-        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page, ids), ip + page * 64, 64);
+        noc_async_read(ids.get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) / 16 + page), ip + page * 64, 64);
     }
     noc_async_read_barrier();
 #endif
@@ -315,7 +317,7 @@ void kernel_main() {
         const uint32_t page = selected[key] / 512;
 #endif
         if (page != last_page) {
-            noc_async_read(get_noc_addr(page, tables),
+            noc_async_read(tables.get_noc_addr(page),
                 meta + CACHE_OFF + page_count * 64, 64);
             ++page_count;
             last_page = page;
@@ -407,7 +409,7 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                noc_async_read(upper.get_noc_addr(block >> 1) + (block & 1u) * 8 * SKV4_DIM,
                                upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
@@ -442,7 +444,7 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                noc_async_read(upper.get_noc_addr(block >> 1) + (block & 1u) * 8 * SKV4_DIM,
                                upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
@@ -488,7 +490,7 @@ void kernel_main() {
         }
 #endif
 #else
-        noc_async_read(get_noc_addr(key, upper), dst + 1024, 64);
+        noc_async_read(upper.get_noc_addr(key), dst + 1024, 64);
 #endif
     }
 #if SKV4_CODEGEN_SELECT
@@ -645,7 +647,7 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
     for (uint32_t t = 0; t < SKV4_TILES; ++t) {
-        noc_async_read(get_noc_addr(t, query), get_write_ptr(SKV4_CB_QUERY) + t * 2048, 2048);
+        noc_async_read(query.get_noc_addr(t), get_write_ptr(SKV4_CB_QUERY) + t * 2048, 2048);
     }
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
@@ -796,7 +798,7 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                    noc_async_read(upper.get_noc_addr(block >> 1) + (block & 1u) * 8 * SKV4_DIM,
                                upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
@@ -831,7 +833,7 @@ void kernel_main() {
                 { const uint32_t sample = skv_tick();
 #endif
 #endif
-                    noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * 8 * SKV4_DIM,
+                    noc_async_read(upper.get_noc_addr(block >> 1) + (block & 1u) * 8 * SKV4_DIM,
                                upper_cache, 8 * SKV4_DIM);
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
@@ -851,7 +853,7 @@ void kernel_main() {
 #endif
 #endif
 #else
-            noc_async_read(get_noc_addr(key, upper), dst + 1024, 64);
+            noc_async_read(upper.get_noc_addr(key), dst + 1024, 64);
 #endif
         }
 #if SKV4_CODEGEN_SHARED_UPPER
@@ -1226,7 +1228,7 @@ inline void fine_post_scale(uint32_t address) {
         sfpi::vUInt odd_hi = uint32_t(scales[face * 32 + 3]);
         #pragma GCC unroll 1
         for (uint32_t j = 1; j < 8; ++j) {
-            v_if ((sfpi::vConstTileId & 15) >= 2 * j) {
+            v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * j)) {
                 even_lo = uint32_t(scales[face * 32 + 4 * j]);
                 even_hi = uint32_t(scales[face * 32 + 4 * j + 1]);
                 odd_lo = uint32_t(scales[face * 32 + 4 * j + 2]);
@@ -1870,7 +1872,7 @@ void kernel_main() {
 #if SKV4_CODEGEN_DYNAMIC
     // Read only the count header first. Writer independently derives the
     // same chunk partition as NCRISC, so no RISC-to-RISC control message.
-    noc_async_read(get_noc_addr(0, tags), scratch, 64);
+    noc_async_read(tags.get_noc_addr(0), scratch, 64);
     noc_async_read_barrier();
     auto coarse_header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     const uint32_t LIVE = coarse_header[0];
@@ -1909,7 +1911,7 @@ void kernel_main() {
 #endif
         const uint32_t page_left = 4096 - offset % 4096;
         const uint32_t bytes = N * 4 - copied < page_left ? N * 4 - copied : page_left;
-        noc_async_read(get_noc_addr(offset / 4096, tags) + offset % 4096,
+        noc_async_read(tags.get_noc_addr(offset / 4096) + offset % 4096,
             scratch + copied, bytes);
         copied += bytes;
     }
@@ -1925,7 +1927,7 @@ void kernel_main() {
     constexpr uint32_t block_bytes = 8 * SKV4_DIM;
     uint32_t slot = 0;
     auto request_block = [&](uint32_t block, uint32_t offset) {
-        noc_async_read(get_noc_addr(block >> 1, upper) + (block & 1u) * block_bytes,
+        noc_async_read(upper.get_noc_addr(block >> 1) + (block & 1u) * block_bytes,
                        upper_cache + offset, block_bytes);
     };
     auto service_upper = [&]() {
@@ -2040,7 +2042,7 @@ void kernel_main() {
         const uint32_t address = get_read_ptr(SKV4_CB_SCORE_TILES);
         const auto tile_pairs = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(address);
         // Keep the diagnostic device-score tensor unchanged (unmasked).
-        noc_async_write(address, get_noc_addr(first + chunk, scores), 2048);
+        noc_async_write(address, scores.get_noc_addr(first + chunk), 2048);
         for (uint32_t j = 0; j < 32; j += 2) {
             const uint32_t pos = chunk * 32 + j;
             // Read each tag once for the whole GQA group. LIVE clipping also
@@ -2057,7 +2059,7 @@ void kernel_main() {
 #else
         for (uint32_t t = 0; t < TILES; ++t) {
             noc_async_write(get_read_ptr(CB) + t * 2048,
-                get_noc_addr((get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) + chunk) * TILES + t, output), 2048);
+                output.get_noc_addr((get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST) + chunk) * TILES + t), 2048);
 #endif
         }
         noc_async_write_barrier();
@@ -2210,7 +2212,7 @@ void kernel_main() {
     }
     cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
     __sync_synchronize();
-    noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
+    noc_async_write(scratch, heads.get_noc_addr(head), P * 4);
     noc_async_write_barrier();
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_BITMAP_E", 0);
@@ -2264,7 +2266,7 @@ void kernel_main() {
         const uint32_t page_left = 4096 - logical % 4096;
         const uint32_t bytes = owner_keys * 4 - copied < page_left
             ? owner_keys * 4 - copied : page_left;
-        noc_async_read(get_noc_addr(logical / 4096, tags) + logical % 4096,
+        noc_async_read(tags.get_noc_addr(logical / 4096) + logical % 4096,
             union_scratch + LOOKUP_OFF + copied, bytes);
         copied += bytes;
     }
@@ -2365,7 +2367,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 16; ++j) header[j] = 0xffffffff;
         header[0] = total;
         header[1] = status;
-        noc_async_write(reinterpret_cast<uint32_t>(header), get_noc_addr(0, output), 64);
+        noc_async_write(reinterpret_cast<uint32_t>(header), output.get_noc_addr(0), 64);
     } else {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_UNION_OFFSETS_READY)), 1);
@@ -2402,7 +2404,7 @@ void kernel_main() {
         const uint32_t bytes = emitted * 4 - copied < 64 - logical % 64
             ? emitted * 4 - copied : 64 - logical % 64;
         noc_async_write(list_addr + copied,
-            get_noc_addr(logical / 64, output) + logical % 64, bytes);
+            output.get_noc_addr(logical / 64) + logical % 64, bytes);
         copied += bytes;
     }
     noc_async_write_barrier();

@@ -54,11 +54,11 @@ auto lab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_t>(BUILD_RT_LAST); ++b) {
     const uint32_t count = n-b*32 < 32 ? n-b*32 : 32;
     for (uint32_t r = 0; r < count; ++r)
-        noc_async_read(get_noc_addr(b*32+r, labels), base+r*64, 64);
+        noc_async_read(labels.get_noc_addr(b*32+r), base+r*64, 64);
     noc_async_read_barrier();
     route_rows(base+2048, groups, count, get_arg_val<uint32_t>(BUILD_RT_TRACK), lab);
     for (uint32_t g = 0; g < groups; ++g)
-        noc_async_write(base+2048+g*64, get_noc_addr(b*groups+g, routes), 64);
+        noc_async_write(base+2048+g*64, routes.get_noc_addr(b*groups+g), 64);
     noc_async_write_barrier();
 }
 """

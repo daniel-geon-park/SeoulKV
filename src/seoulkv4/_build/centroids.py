@@ -6,7 +6,7 @@ from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs
 
 HALF = r"""
-auto half_word=[](float x)->uint16_t {
+inline uint16_t half_word(float x) {
     FloatWord w;w.f=x;uint32_t sign=(w.u>>16)&0x8000u,exp=(w.u>>23)&255,m=w.u&0x7fffffu;
     if(exp==255) return uint16_t(sign|(m?0x7e00u:0x7c00u));
     int e=int(exp)-112;
@@ -17,17 +17,16 @@ auto half_word=[](float x)->uint16_t {
     else {q=(uint32_t(e)<<10)|(m>>13);rem=m&8191u;tie=4096;}
     if(rem>tie || (rem==tie && (q&1u))) ++q;
     return uint16_t(sign|q);
-};
-auto half_float=[](uint16_t x)->float {
+}
+inline float half_float(uint16_t x) {
     uint32_t exp=(x>>10)&31,m=x&1023u,sign=uint32_t(x&0x8000u)<<16;
     if(!exp) {float v=float(m)*5.9604644775390625e-8f;return sign?-v:v;}
     FloatWord w;w.u=sign|((exp==31?255:exp+112)<<23)|(m<<13);return w.f;
-};
+}
 """
 
-ROW_QUANT = HALF + centroid_sfpu.ROW
-
-GROUP = HALF + centroid_sfpu.GROUP
+ROW_QUANT = centroid_sfpu.ROW
+GROUP = centroid_sfpu.GROUP
 
 
 def build(
@@ -54,6 +53,7 @@ def build(
         device,
         ROW_QUANT,
         dict(source=source, rows=rows, ranges=ranges),
+        preamble=HALF,
         queue=queue,
         pages=dict(source=2 * int(source.shape[-1]), rows=256, ranges=256),
         scalars=dict(dim=dim),
@@ -111,6 +111,7 @@ def build(
         device,
         GROUP,
         tensors,
+        preamble=HALF,
         queue=queue,
         pages=dict(
             rows=256,

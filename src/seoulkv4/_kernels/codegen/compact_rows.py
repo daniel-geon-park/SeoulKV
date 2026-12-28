@@ -42,7 +42,7 @@ struct PlaneGather {
         const uint32_t block = key / rows;
         if (block != previous) {
             slot = (slot + 1) & (slots - 1);
-            noc_async_read(get_noc_addr(block, plane), ring + slot * block_bytes, block_bytes);
+            noc_async_read(plane.get_noc_addr(block), ring + slot * block_bytes, block_bytes);
             previous = block;
         }
         source[row] = ring + slot * block_bytes + (key % rows) * row_bytes;

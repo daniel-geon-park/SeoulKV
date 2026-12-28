@@ -24,10 +24,10 @@ uint32_t cached=0xffffffffu;
 for(uint32_t i=first;i<last;++i) {
     if(i<live) {
         const uint32_t pos = LEAF_ARG(BUILD_RT_ID_OFFSET) + i;
-        if(pos/16!=cached) {noc_async_read(get_noc_addr(pos/16,indices),base,64);noc_async_read_barrier();cached=pos/16;}
-        noc_async_read(get_noc_addr(key_row+ids[pos%16],source),base+64,2*SKV4_DIM);noc_async_read_barrier();
+        if(pos/16!=cached) {noc_async_read(indices.get_noc_addr(pos/16),base,64);noc_async_read_barrier();cached=pos/16;}
+        noc_async_read(source.get_noc_addr(key_row+ids[pos%16]),base+64,2*SKV4_DIM);noc_async_read_barrier();
     } else for(uint32_t d=0;d<SKV4_DIM;++d) row[d]=0;
-    noc_async_write(base+64,get_noc_addr(center_row+i,dest),2*SKV4_DIM);noc_async_write_barrier();
+    noc_async_write(base+64,dest.get_noc_addr(center_row+i),2*SKV4_DIM);noc_async_write_barrier();
 }
 """
 
@@ -40,7 +40,7 @@ auto values=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto labels=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);
 for(uint32_t i=0;i<16;++i) labels[i]=0;
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,scores),base,width*4);noc_async_read_barrier();
+    noc_async_read(scores.get_noc_addr(r),base,width*4);noc_async_read_barrier();
     uint32_t a=0,b=0,ai=0,bi=0;
     for(uint32_t c=0;c<live;++c) {
         uint32_t bits=values[c];
@@ -48,7 +48,7 @@ for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUI
         if(v>a) {b=a;bi=ai;a=v;ai=c;} else if(v>b) {b=v;bi=c;}
     }
     labels[0]=ai;labels[1]=bi;
-    noc_async_write(out,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_OFFSET)+r,output),64);noc_async_write_barrier();
+    noc_async_write(out,output.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_OFFSET)+r),64);noc_async_write_barrier();
 }
 """
 

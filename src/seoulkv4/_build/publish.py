@@ -23,10 +23,10 @@ for (uint32_t j = 0; j < get_compile_time_arg_val(BUILD_CT_COUNT); ++j) {
     for (uint32_t i = rows * worker / workers; i < end; ) {
         const uint32_t n = end - i < capacity ? end - i : capacity;
         for (uint32_t k = 0; k < n; ++k)
-            noc_async_read(get_noc_addr(i+k, in), base+k*bytes, bytes);
+            noc_async_read(in.get_noc_addr(i+k), base+k*bytes, bytes);
         noc_async_read_barrier();
         for (uint32_t k = 0; k < n; ++k)
-            noc_async_write(base+k*bytes, get_noc_addr(i+k, out), bytes);
+            noc_async_write(base+k*bytes, out.get_noc_addr(i+k), bytes);
         noc_async_write_barrier();
         i += n;
     }

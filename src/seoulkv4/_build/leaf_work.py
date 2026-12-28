@@ -79,7 +79,7 @@ const uint32_t stage = get_arg_val<uint32_t>(BUILD_RT_STAGE);
 const uint32_t batch = get_arg_val<uint32_t>(BUILD_RT_BATCH);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto* slices = reinterpret_cast<BucketSlice*>(base);
-noc_async_read(get_noc_addr(batch, placement), base, slots * sizeof(BucketSlice));
+noc_async_read(placement.get_noc_addr(batch), base, slots * sizeof(BucketSlice));
 const uint32_t start = base + slots * sizeof(BucketSlice);
 auto* data = reinterpret_cast<uint32_t*>(start);
 for (uint32_t j = 0; j < worker_count*16; ++j) data[j] = 0;
@@ -178,7 +178,7 @@ if (stage == op_READER || stage == op_WRITER) {
     }
 }
 for (uint32_t w=0; w<worker_count; ++w)
-    noc_async_write(start + 64*w, get_noc_addr(batch*worker_count+w, work) + 64*stage, 64);
+    noc_async_write(start + 64*w, work.get_noc_addr(batch*worker_count+w) + 64*stage, 64);
 noc_async_write_barrier();
 """
 

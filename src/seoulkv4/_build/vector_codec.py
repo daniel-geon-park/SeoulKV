@@ -43,7 +43,7 @@ const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 #if BUILD_SCRATCH == CODEC_READER
-noc_async_read(get_noc_addr(head, scales), base, 1024);
+noc_async_read(scales.get_noc_addr(head), base, 1024);
 noc_async_read_barrier();
 auto scale = reinterpret_cast<volatile tt_l1_ptr float*>(base);
 cb_reserve_back(SKV4_CB_PARAMETERS, 1);
@@ -70,8 +70,8 @@ for (uint32_t start = first; start < last; start += 4) {
     const uint32_t ptr = get_write_ptr(SKV4_CB_INPUT);
     for (uint32_t j = 0; j < count; ++j) {
         const uint32_t row = head * context + start + j;
-        noc_async_read(get_noc_addr(row, keys), ptr + j*1024, 2*dim);
-        noc_async_read(get_noc_addr(row, values), ptr + j*1024 + 512, 2*dim);
+        noc_async_read(keys.get_noc_addr(row), ptr + j*1024, 2*dim);
+        noc_async_read(values.get_noc_addr(row), ptr + j*1024 + 512, 2*dim);
         if constexpr (dim < 256) {
             // Internal SFPU tiles and Lloyd scratch have a fixed width.
             auto buf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr + j*1024);
@@ -111,16 +111,16 @@ for (uint32_t start = first; start < last; start += 4) {
         }
         invalid |= bad_key;
         const uint32_t row = head * context + start + j;
-        noc_async_write(row_base, get_noc_addr(row, prefix), plane);
-        noc_async_write(row_base + 64, get_noc_addr(row/rows2, residual2) + (row%rows2)*plane, plane);
-        noc_async_write(row_base + 128, get_noc_addr(row/rows4, residual4) + (row%rows4)*2*plane, 2*plane);
-        noc_async_write(row_base + 256, get_noc_addr(row, kv8), 2*dim);
+        noc_async_write(row_base, prefix.get_noc_addr(row), plane);
+        noc_async_write(row_base + 64, residual2.get_noc_addr(row/rows2) + (row%rows2)*plane, plane);
+        noc_async_write(row_base + 128, residual4.get_noc_addr(row/rows4) + (row%rows4)*2*plane, 2*plane);
+        noc_async_write(row_base + 256, kv8.get_noc_addr(row), 2*dim);
         const uint32_t i = start + j;
         if (i >= r0 && i < r1) {
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);
             const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;
-            noc_async_write(src, get_noc_addr(head*(r1-r0) + i-r0, normalized), 2*dim);
+            noc_async_write(src, normalized.get_noc_addr(head*(r1-r0) + i-r0), 2*dim);
         }
     }
     noc_async_write_barrier();
@@ -129,7 +129,7 @@ for (uint32_t start = first; start < last; start += 4) {
 auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 flags[0] = (invalid & 0x80808080u) != 0;
 const uint32_t packet = head * get_compile_time_arg_val(BUILD_CT_SHARDS) + shard;
-noc_async_write(base, get_noc_addr(packet, status), 64);
+noc_async_write(base, status.get_noc_addr(packet), 64);
 noc_async_write_barrier();
 #endif
 """

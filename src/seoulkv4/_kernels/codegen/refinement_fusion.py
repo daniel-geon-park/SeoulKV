@@ -154,11 +154,11 @@ void kernel_main() {
     const uint32_t row_x=get_arg_val<uint32_t>(SKV4_ARG_RF_RT_ROW_START_X);
     cb_reserve_back(SKV4_CB_SOURCE_IDS,1);
     const uint32_t meta=get_write_ptr(SKV4_CB_SOURCE_IDS);
-    noc_async_read(get_noc_addr(slot,counts),meta,16); noc_async_read_barrier();
+    noc_async_read(counts.get_noc_addr(slot),meta,16); noc_async_read_barrier();
     const uint32_t live=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[shard];
     if(live>LOCAL) __builtin_trap();
     const uint32_t skip=(shard*LOCAL*4)&63u;
-    if(live) noc_async_read(get_noc_addr(slot,ids)+shard*LOCAL*4-skip,
+    if(live) noc_async_read(ids.get_noc_addr(slot)+shard*LOCAL*4-skip,
                             meta+64,live*4+skip);
     noc_async_read_barrier(); cb_push_back(SKV4_CB_SOURCE_IDS,1);
     cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
@@ -184,10 +184,10 @@ void kernel_main() {
             const uint32_t valid=at<live?(live-at<16?live-at:16):0;
             const uint32_t dst=packed + c * PAGE + (2 * face + 1) * FACE;
 #if SKV4_LOCAL_MIDDLE
-            if(c<hits) noc_async_read(get_noc_addr((slot*4+shard)*MIDDLE_PAGES+at/16,middle),
+            if(c<hits) noc_async_read(middle.get_noc_addr((slot*4+shard)*MIDDLE_PAGES+at/16),
                                       dst-FACE,FACE);
 #endif
-            if(valid) noc_async_read(get_noc_addr((slot*4+shard)*PREFIX_PAGES+at/PREFIX_KEYS,upper)
+            if(valid) noc_async_read(upper.get_noc_addr((slot*4+shard)*PREFIX_PAGES+at/PREFIX_KEYS)
                                      +(at%PREFIX_KEYS)*ROW,dst,valid*ROW);
             if(valid<16) {
                 // Both faces ignore these positions at selection. Avoid dummy
@@ -207,7 +207,7 @@ void kernel_main() {
     }
     for(uint32_t face=hits*2;face<count*2;++face)
         noc_async_write(packed+face*2*FACE,
-            get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face,middle),FACE);
+            middle.get_noc_addr((slot*4+shard)*MIDDLE_PAGES+first*2+face),FACE);
     noc_async_write_barrier();
     // Reserve the same single-page destination everywhere before reporting
     // that our last middle-plane write has completed.
@@ -248,11 +248,9 @@ void kernel_main() {
         for (uint32_t row = 0; row < rows; ++row) {
             const uint32_t tag = tags[1 + begin + row];
             const uint32_t local = tag >> ID_BITS;
-            const uint64_t hi = get_noc_addr(
-                (slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS, upper)
+            const uint64_t hi = upper.get_noc_addr((slot * 4 + shard) * PREFIX_PAGES + local / PREFIX_KEYS)
                 + (local % PREFIX_KEYS) * ROW;
-            const uint64_t mid = get_noc_addr(
-                (slot * 4 + shard) * MIDDLE_PAGES + local / 16, middle)
+            const uint64_t mid = middle.get_noc_addr((slot * 4 + shard) * MIDDLE_PAGES + local / 16)
                 + (local % 16) * ROW;
 #if SKV4_RETAINED_DRAM && SKV4_TILES < 8
             upper_rows.issue(hi, row, tile + FACE);
@@ -263,7 +261,7 @@ void kernel_main() {
             noc_async_read(mid, lane, ROW);
 #endif
             const uint32_t key = slot * context + (tag & ID_MASK);
-            const uint64_t low = get_noc_addr(key / SKV4_ROWS4, r4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
+            const uint64_t low = r4.get_noc_addr(key / SKV4_ROWS4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
             low_rows.issue(low, row, tile + PAGE);
         }
         noc_async_read_barrier();
@@ -533,7 +531,7 @@ void kernel_main() {
     }
     cb_reserve_back(SKV4_CB_MATRIX_QUERY,SKV4_TILES);
     for(uint32_t t=0;t<SKV4_TILES;++t)
-        noc_async_read(get_noc_addr(slot*16+t,q),get_write_ptr(SKV4_CB_MATRIX_QUERY)+t*2048,2048);
+        noc_async_read(q.get_noc_addr(slot*16+t),get_write_ptr(SKV4_CB_MATRIX_QUERY)+t*2048,2048);
     noc_async_read_barrier(); cb_push_back(SKV4_CB_MATRIX_QUERY,SKV4_TILES);
     cb_wait_front(SKV4_CB_SOURCE_IDS,1);
     auto meta=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SOURCE_IDS));
@@ -567,7 +565,7 @@ void kernel_main() {
     // Two 8-tile storage rows, two compact operands in the scoring CB.
     for (uint32_t row=0; row<2; ++row)
         for (uint32_t t=0; t<SKV4_TILES; ++t)
-            noc_async_read(get_noc_addr(slot*16+row*8+t,q),
+            noc_async_read(q.get_noc_addr(slot*16+row*8+t),
                            get_write_ptr(SKV4_CB_STAGE2_QUERY)+(row*SKV4_TILES+t)*2048,2048);
     noc_async_read_barrier(); cb_push_back(SKV4_CB_STAGE2_QUERY,2*SKV4_TILES);
     const uint32_t halves=live>1024?2:1;
@@ -728,10 +726,10 @@ void kernel_main() {
             if (rank + 1 < 100) values[winner] = p[pos + 2];
         }
         __sync_synchronize();
-        noc_async_write(final_ids,get_noc_addr(slot*4+shard,handoff),512);
+        noc_async_write(final_ids,handoff.get_noc_addr(slot*4+shard),512);
         if constexpr(DEBUG) {
             final[100]=total; __sync_synchronize();
-            noc_async_write(final_ids,get_noc_addr(slot*4+shard,debug),512);
+            noc_async_write(final_ids,debug.get_noc_addr(slot*4+shard),512);
         }
         noc_async_write_barrier();
 #if SKV4_CODEGEN_FUSED_ATTENTION

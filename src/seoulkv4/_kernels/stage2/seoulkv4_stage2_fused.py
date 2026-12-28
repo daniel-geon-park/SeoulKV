@@ -66,14 +66,14 @@ void kernel_main() {
     // the same on-core L1 page; only the writer pops it after all scoring.
     cb_reserve_back(24, 1);
     const uint32_t idx_l1 = get_write_ptr(24);
-    noc_async_read(get_noc_addr(slot, idx), idx_l1, N * sizeof(uint32_t));
+    noc_async_read(idx.get_noc_addr(slot), idx_l1, N * sizeof(uint32_t));
 
     // Q is padded to 32 rows because tilization/matmul are tile-native.  Only
     // rows [0,G) are selected, but the padding never leaves this core.
     cb_reserve_back(0, 32);
     const uint32_t q_l1 = get_write_ptr(0);
     for (uint32_t row = 0; row < 32; ++row) {
-        noc_async_read(get_noc_addr(slot * 32 + row, q), q_l1 + row * q_row_bytes, q_row_bytes);
+        noc_async_read(q.get_noc_addr(slot * 32 + row), q_l1 + row * q_row_bytes, q_row_bytes);
     }
     noc_async_read_barrier();
     cb_push_back(24, 1);
@@ -87,7 +87,7 @@ void kernel_main() {
         for (uint32_t row = 0; row < 32; ++row) {
             const uint32_t natural = ids[chunk * 32 + row];
             const uint32_t page = slot * context + natural;
-            noc_async_read(get_noc_addr(page, k), dst + row * k_row_bytes, k_row_bytes);
+            noc_async_read(k.get_noc_addr(page), dst + row * k_row_bytes, k_row_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(2, 32);
@@ -238,7 +238,7 @@ void kernel_main() {
             final[j] = j < K ? heap_index[j] : 0xffffffffu;
         }
         noc_async_write(reinterpret_cast<uint32_t>(final),
-                        get_noc_addr(row, out), PAD * sizeof(uint32_t));
+                        out.get_noc_addr(row), PAD * sizeof(uint32_t));
         noc_async_write_barrier();
     }
 
@@ -329,11 +329,11 @@ void kernel_main() {
     // ---- Stage II: one owner core, no remote-L1 addresses. ----
     cb_reserve_back(27, 1);
     const uint32_t cand_l1 = get_write_ptr(27);
-    noc_async_read(get_noc_addr(slot, cand), cand_l1, N * 4);
+    noc_async_read(cand.get_noc_addr(slot), cand_l1, N * 4);
     cb_reserve_back(23, 32);
     const uint32_t sq_l1 = get_write_ptr(23);
     for (uint32_t row = 0; row < 32; ++row) {
-        noc_async_read(get_noc_addr(slot * 32 + row, sq), sq_l1 + row * D * 2, D * 2);
+        noc_async_read(sq.get_noc_addr(slot * 32 + row), sq_l1 + row * D * 2, D * 2);
     }
     noc_async_read_barrier();
     cb_push_back(27, 1);
@@ -346,7 +346,7 @@ void kernel_main() {
         const uint32_t dst = get_write_ptr(25);
         for (uint32_t row = 0; row < 32; ++row) {
             const uint32_t page = slot * context + candidates[chunk * 32 + row];
-            noc_async_read(get_noc_addr(page, sk), dst + row * D, D);
+            noc_async_read(sk.get_noc_addr(page), dst + row * D, D);
         }
         noc_async_read_barrier();
         cb_push_back(25, 32);
@@ -663,12 +663,12 @@ void kernel_main() {
     // preceding eight IDs.
     const uint32_t cand_offset = rank * LOCAL_N * 4;
     const uint32_t cand_prefix = cand_offset & 63;
-    noc_async_read(get_noc_addr(slot, cand) + cand_offset - cand_prefix,
+    noc_async_read(cand.get_noc_addr(slot) + cand_offset - cand_prefix,
                    cand_l1, LOCAL_N * 4 + cand_prefix);
     cb_reserve_back(23, 32);
     const uint32_t sq_l1 = get_write_ptr(23);
     for (uint32_t row = 0; row < 32; ++row) {
-        noc_async_read(get_noc_addr(slot * 32 + row, sq),
+        noc_async_read(sq.get_noc_addr(slot * 32 + row),
                        sq_l1 + row * D * 2, D * 2);
     }
     noc_async_read_barrier();
@@ -686,7 +686,7 @@ void kernel_main() {
             // record avoids a scalar 6 KiB zero-fill on the dataflow RISC.
             const uint32_t natural = candidates[local < LOCAL_N ? local : 0];
             const uint32_t page = slot * context + natural;
-            noc_async_read(get_noc_addr(page, sk), dst + row * D, D);
+            noc_async_read(sk.get_noc_addr(page), dst + row * D, D);
         }
         noc_async_read_barrier();
         cb_push_back(25, 32);
@@ -907,7 +907,7 @@ void kernel_main() {
     }
     if constexpr (DEBUG_INDICES) {
         noc_async_write(reinterpret_cast<uint32_t>(packet),
-                        get_noc_addr(rank, debug), PACKET_BYTES);
+                        debug.get_noc_addr(rank), PACKET_BYTES);
         noc_async_write_barrier();
     }
     cb_pop_front(28, LOCAL_PAD / 32);
@@ -1026,7 +1026,7 @@ void kernel_main() {
         }
         if constexpr (DEBUG_INDICES) {
             noc_async_write(reinterpret_cast<uint32_t>(dst),
-                            get_noc_addr(W, debug) + row * 128 * 4, 128 * 4);
+                            debug.get_noc_addr(W) + row * 128 * 4, 128 * 4);
         }
         cb_push_back(17, 1);
     }

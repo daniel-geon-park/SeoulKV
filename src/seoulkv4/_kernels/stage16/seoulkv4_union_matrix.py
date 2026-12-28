@@ -217,7 +217,7 @@ READER = (
                        dst+tile*12288+lane,64);
         noc_async_read(get_noc_addr(my_x[0],my_y[0],retained+oldlane),
                        dst+tile*12288+4096+lane,64);
-        const uint64_t src=get_noc_addr(slot*context+(tag&((1u<<20)-1)),r4);
+        const uint64_t src=r4.get_noc_addr(slot*context+(tag&((1u<<20)-1)));
         noc_async_read(src,dst+tile*12288+8192+lane,64);
         noc_async_read(src+64,dst+tile*12288+8192+lane+1024,64);
     }
@@ -275,7 +275,7 @@ HANDOFF = (
             cb_reserve_back(23,16);
             const uint32_t qp=get_write_ptr(23);
             for(uint32_t t=0;t<16;++t)
-                noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+                noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
             noc_async_read_barrier(); cb_push_back(23,16);
         }
     }

@@ -133,7 +133,7 @@ QUERY = r"""
         cb_reserve_back(23,8);
         const uint32_t qp=get_write_ptr(23);
         for(uint32_t t=0;t<8;++t)
-            noc_async_read(get_noc_addr(slot*16+t,uq),qp+t*2048,2048);
+            noc_async_read(uq.get_noc_addr(slot*16+t),qp+t*2048,2048);
         noc_async_read_barrier(); cb_push_back(23,8);
     }
 

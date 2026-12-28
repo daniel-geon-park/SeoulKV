@@ -36,8 +36,8 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
         const uint32_t input = get_write_ptr(in);
         for (uint32_t j = 0; j < live; ++j) {
             const uint32_t page = (w+j)*count + c;
-            noc_async_read(get_noc_addr(page, sums), input + j*1024, 4*SKV4_DIM);
-            noc_async_read(get_noc_addr(page, counts), base + j*64, 64);
+            noc_async_read(sums.get_noc_addr(page), input + j*1024, 4*SKV4_DIM);
+            noc_async_read(counts.get_noc_addr(page), base + j*64, 64);
         }
         noc_async_read_barrier();
         cb_push_back(in, 1);
@@ -45,7 +45,7 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     }
     cb_wait_front(out, 1);
     if (!n) {
-        noc_async_read(get_noc_addr(cfirst+c, previous), output_row, 2*SKV4_DIM);
+        noc_async_read(previous.get_noc_addr(cfirst+c), output_row, 2*SKV4_DIM);
         noc_async_read_barrier();
     } else {
         auto sum = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(out));
@@ -60,7 +60,7 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
         for (uint32_t d = 0; d < SKV4_DIM; ++d) row[d] = to_bf16(sum[d]*inv);
     }
     cb_pop_front(out, 1);
-    noc_async_write(output_row, get_noc_addr(cfirst+c, output), 2*SKV4_DIM);
+    noc_async_write(output_row, output.get_noc_addr(cfirst+c), 2*SKV4_DIM);
     noc_async_write_barrier();
 }
 """

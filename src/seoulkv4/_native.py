@@ -21,8 +21,8 @@ def _copy_record_storage(tt, device, value, out):
         r"""
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 for(uint32_t row=get_arg_val<uint32_t>(BUILD_RT_FIRST);row<get_arg_val<uint32_t>(BUILD_RT_LAST);++row) {
-    noc_async_read(get_noc_addr(row,source),base,get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_read_barrier();
-    noc_async_write(base,get_noc_addr(row,output),get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_write_barrier();
+    noc_async_read(source.get_noc_addr(row),base,get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_read_barrier();
+    noc_async_write(base,output.get_noc_addr(row),get_compile_time_arg_val(BUILD_CT_WIDTH));noc_async_write_barrier();
 }
 """,
         dict(source=value, output=out),

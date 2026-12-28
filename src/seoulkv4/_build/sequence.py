@@ -37,7 +37,7 @@ class LayerSequence:
             readers[name] = tensor
             size = pages[name] = 4 * int(tensor.shape[-1])
             reads.append(
-                f"noc_async_read(get_noc_addr(0, {name}), base + {offset}, {size});"
+                f"noc_async_read({name}.get_noc_addr(0), base + {offset}, {size});"
             )
             offset += size
         self.words = offset // 4
@@ -47,7 +47,7 @@ class LayerSequence:
                 "const uint32_t base = get_write_ptr(BUILD_SCRATCH);",
                 *reads,
                 "noc_async_read_barrier();",
-                f"noc_async_write(base, get_noc_addr(0, report), {offset});",
+                f"noc_async_write(base, report.get_noc_addr(0), {offset});",
                 "noc_async_write_barrier();",
             ]
         )

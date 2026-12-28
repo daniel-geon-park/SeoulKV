@@ -47,7 +47,7 @@ const uint32_t tiles = (last+31)/32 - first/32;
 auto tags = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(buf);
 auto lengths = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + tiles*64);
 for (uint32_t t = 0; t < tiles; ++t)
-    noc_async_read(get_noc_addr(first/32+t, labels), buf+t*64, 64);
+    noc_async_read(labels.get_noc_addr(first/32+t), buf+t*64, 64);
 noc_async_read_barrier();
 for (uint32_t t = 0; t < tiles; ++t) {
     const uint32_t begin = (first/32+t)*32;
@@ -77,10 +77,10 @@ for (uint32_t group = 0; group < count; group += 32) {
             cb_reserve_back(in, BANK_WIDTH);
 #if !COARSE_PACKED_IDS
             for (uint32_t r = lo; r < hi; ++r)
-                noc_async_read(get_noc_addr(b*32+r, labels), buf+r*64, 64);
+                noc_async_read(labels.get_noc_addr(b*32+r), buf+r*64, 64);
 #endif
             for (uint32_t t = 0; t < BANK_WIDTH; ++t)
-                noc_async_read(get_noc_addr(b*SKV4_TILES+bank+t, keys), get_write_ptr(in)+t*2048, 2048);
+                noc_async_read(keys.get_noc_addr(b*SKV4_TILES+bank+t), get_write_ptr(in)+t*2048, 2048);
             noc_async_read_barrier();
             // The matrix engine rounds colliding terms within a dot product.
             // Give every center at most one key per pass, in row order.
@@ -132,7 +132,7 @@ for (uint32_t group = 0; group < count; group += 32) {
                 const uint32_t off = (bank+t)*128 + (f%2)*64;
                 const uint32_t page = worker*count + group + (f/2)*16;
                 for (uint32_t r = 0; r < 16; ++r)
-                    noc_async_write(packed+t*4096+f*1024+r*64, get_noc_addr(page+r, sums, off), 64);
+                    noc_async_write(packed+t*4096+f*1024+r*64, sums.get_noc_addr(page+r, off), 64);
             }
         }
         noc_async_write_barrier();
@@ -140,7 +140,7 @@ for (uint32_t group = 0; group < count; group += 32) {
     }
 }
 for (uint32_t c = 0; c < count; ++c)
-    noc_async_write(base+c*64, get_noc_addr(worker*count+c, counts), 64);
+    noc_async_write(base+c*64, counts.get_noc_addr(worker*count+c), 64);
 noc_async_write_barrier();
 """
 

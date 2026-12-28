@@ -22,12 +22,12 @@ const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t head = get_arg_val<uint32_t>(BUILD_RT_HEAD);
 const uint32_t page = get_arg_val<uint32_t>(BUILD_RT_PAGE);
 constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
-noc_async_read(get_noc_addr(head, source), base, 2 * width);
+noc_async_read(source.get_noc_addr(head), base, 2 * width);
 noc_async_read_barrier();
 auto row = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(base);
 auto record = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base + 1024);
 for (uint32_t d = 0; d < width; ++d) record[d] = fp8(row[d]);
-noc_async_write(base + 1024, get_noc_addr(page, records), width);
+noc_async_write(base + 1024, records.get_noc_addr(page), width);
 noc_async_write_barrier();
 """,
         dict(source=source, records=records),

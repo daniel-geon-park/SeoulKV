@@ -61,7 +61,7 @@ uint32_t dirty = 0;
 for (uint32_t b = 0; b < blocks; b += batch_rows) {
     const uint32_t end = b+batch_rows < blocks ? b+batch_rows : blocks;
     for (uint32_t j = b; j < end; ++j)
-        noc_async_read(get_noc_addr(route_page + j*stride + first/width, owner_routes), route_addr + j*64, 64);
+        noc_async_read(owner_routes.get_noc_addr(route_page + j*stride + first/width), route_addr + j*64, 64);
     noc_async_read_barrier();
     for (uint32_t j = b; j < end; ++j) dirty |= packets[j].dirty;
 }
@@ -101,7 +101,7 @@ for (uint32_t g = 0; g < 8; ++g) {
         cb_reserve_back(input_cb, 1);
         const uint32_t ptr = get_write_ptr(input_cb);
         for (uint32_t i = 0; i < 4 && r < n; ++i) {
-            noc_async_read(get_noc_addr(key_row + r, x), ptr+i*512, 2*SKV4_DIM);
+            noc_async_read(x.get_noc_addr(key_row + r), ptr+i*512, 2*SKV4_DIM);
             word |= owners[r] << (4*i);
             r = links[r];
         }
@@ -145,10 +145,10 @@ for (uint32_t c = 0; c < width; ++c) {
     uint64_t src;
     if (counts[c]) {
         const uint32_t addr = packed + (loc[c/4]*4 + c%4)*512;
-        noc_async_write(addr, get_noc_addr(center_row + first + c, dst), 2*SKV4_DIM);
+        noc_async_write(addr, dst.get_noc_addr(center_row + first + c), 2*SKV4_DIM);
         src = get_noc_addr(addr);
     } else {
-        src = get_noc_addr(center_row + first + c, dst);
+        src = dst.get_noc_addr(center_row + first + c);
     }
     if (pack_tiles) noc_async_read(src, get_write_ptr(rows_cb) + c*2*SKV4_DIM, 2*SKV4_DIM);
 }
@@ -161,7 +161,7 @@ cb_pop_front(out_cb, groups);
 if (pack_tiles) {
     cb_wait_front(tiles_cb, SKV4_TILES);
     for (uint32_t t = 0; t < SKV4_TILES; ++t)
-        noc_async_write(get_read_ptr(tiles_cb)+t*2048, get_noc_addr((center_row + first) / 32 * SKV4_TILES + t, tiled), 2048);
+        noc_async_write(get_read_ptr(tiles_cb)+t*2048, tiled.get_noc_addr((center_row + first) / 32 * SKV4_TILES + t), 2048);
     noc_async_write_barrier();
     cb_pop_front(tiles_cb, SKV4_TILES);
 }
@@ -374,11 +374,11 @@ const uint32_t last = LEAF_ARG(BUILD_RT_LAST);
 for (uint32_t row = LEAF_ARG(BUILD_RT_FIRST); row < last; row += depth) {
     const uint32_t count = last-row < depth ? last-row : depth;
     for (uint32_t i = 0; i < count; ++i)
-        noc_async_read(get_noc_addr(offset+row+i, keys), base+i*row_bytes, row_bytes);
+        noc_async_read(keys.get_noc_addr(offset+row+i), base+i*row_bytes, row_bytes);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < count; ++i) {
-        noc_async_write(base+i*row_bytes, get_noc_addr(key_row+row+i, dst), row_bytes);
-        noc_async_write(init, get_noc_addr(key_row+row+i, ids), 64);
+        noc_async_write(base+i*row_bytes, dst.get_noc_addr(key_row+row+i), row_bytes);
+        noc_async_write(init, ids.get_noc_addr(key_row+row+i), 64);
     }
     noc_async_write_barrier();
 }

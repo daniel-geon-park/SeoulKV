@@ -28,7 +28,7 @@ ENUMERATE = r"""
             const uint32_t room = 4096 - offset % 4096;
             const uint32_t left_bytes = (end - begin) / 2 - copied;
             const uint32_t bytes = left_bytes < room ? left_bytes : room;
-            noc_async_read(get_noc_addr(offset / 4096, ids) + offset % 4096,
+            noc_async_read(ids.get_noc_addr(offset / 4096) + offset % 4096,
                            mask_data + copied, bytes);
             copied += bytes;
         }
@@ -98,7 +98,7 @@ ENUMERATE = r"""
             const uint32_t room = 4096 - offset % 4096;
             const uint32_t bytes = LOCAL_PADDED * 4 - copied < room ? LOCAL_PADDED * 4 - copied : room;
             noc_async_write(ip + copied,
-                get_noc_addr(offset / 4096, ids) + offset % 4096, bytes);
+                ids.get_noc_addr(offset / 4096) + offset % 4096, bytes);
             copied += bytes;
         }
     }

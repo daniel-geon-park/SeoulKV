@@ -464,10 +464,10 @@ void kernel_main() {
     cb_reserve_back(31, 1);
     const uint32_t scratch = get_write_ptr(31);
     noc_async_read(
-        get_noc_addr(slot * G + part, s2) + shard * LOCAL16 * 2,
+        s2.get_noc_addr(slot * G + part) + shard * LOCAL16 * 2,
         scratch + INHERITED_OFFSET, LOCAL16 * 2);
     if (owner) {
-        noc_async_read(get_noc_addr(slot * 32 + shard, sq),
+        noc_async_read(sq.get_noc_addr(slot * 32 + shard),
                        scratch + Q2_ROW_OFFSET, D * 2);
     }
 
@@ -479,7 +479,7 @@ void kernel_main() {
         const uint32_t cand_offset = shard * LOCAL16 * 4;
         cand_prefix = cand_offset & 63;
         const uint32_t cand_page = PER_HEAD_INPUT ? slot * G + part : slot;
-        noc_async_read(get_noc_addr(cand_page, cand) + cand_offset - cand_prefix,
+        noc_async_read(cand.get_noc_addr(cand_page) + cand_offset - cand_prefix,
                        cand_l1, LOCAL16 * 4 + cand_prefix);
     }
     noc_async_read_barrier();
@@ -500,7 +500,7 @@ void kernel_main() {
                 const uint32_t face = row < 16 ? 0 : 2;
                 const uint32_t rr = row & 15;
                 noc_async_read(
-                    get_noc_addr(slot * context + candidates[source], r2),
+                    r2.get_noc_addr(slot * context + candidates[source]),
                     packed_tiles + chunk * 4096 + face * 1024 + rr * 64,
                     D / 4);
             }
@@ -606,7 +606,7 @@ void kernel_main() {
     if constexpr (PROFILE == 6) {
         for (uint32_t j = 0; j < M16; ++j) {
             const uint32_t id = ids16[j] < context ? ids16[j] : 0;
-            noc_async_read(get_noc_addr(slot * context + id, r4),
+            noc_async_read(r4.get_noc_addr(slot * context + id),
                            scratch + (j & 31u) * (D / 2), D / 2);
             if ((j & 31u) == 31u) noc_async_read_barrier();
         }
@@ -623,8 +623,7 @@ void kernel_main() {
             const uint32_t local = chunk * 32 + row;
             const uint32_t source = local < M16 ? local : 0;
             const uint32_t id = ids16[source];
-            const uint64_t src = get_noc_addr(
-                slot * context + id, r4);
+            const uint64_t src = r4.get_noc_addr(slot * context + id);
             const uint32_t face = row < 16 ? 0 : 2;
             const uint32_t rr = row & 15;
             noc_async_read(src, tile + face * 1024 + rr * 64, 64);
@@ -848,7 +847,7 @@ void kernel_main() {
     // so its first 512 bytes are safe raw scratch. Do not advance its CB
     // pointers: the sparse tail later reserves the complete 128-page ring.
     const uint32_t q16_row = get_write_ptr(2);
-    noc_async_read(get_noc_addr(slot * 32 + part, sq), q16_row, D * 2);
+    noc_async_read(sq.get_noc_addr(slot * 32 + part), q16_row, D * 2);
     noc_async_read_barrier();
 
     cb_reserve_back(24, 2);
@@ -894,7 +893,7 @@ void kernel_main() {
         // in the inherited-score window, before scoring or scratch reuse.
         noc_async_write(
             shared_scratch + INHERITED_OFFSET,
-            get_noc_addr(slot * G + part, debug_scores), LOCAL16 * 2);
+            debug_scores.get_noc_addr(slot * G + part), LOCAL16 * 2);
         noc_async_write_barrier();
     }
     if constexpr (PROFILE < 3) {
@@ -1105,7 +1104,7 @@ void kernel_main() {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
             for (uint32_t j = 0; j < M16; ++j) probe[j] = hi16[j] & ID_MASK;
             noc_async_write(
-                receive, get_noc_addr(slot * G + shard, debug_scores), M16 * 4);
+                receive, debug_scores.get_noc_addr(slot * G + shard), M16 * 4);
             noc_async_write_barrier();
             cb_pop_front(31, 1);
             return;
@@ -1203,7 +1202,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 32; ++j) trace[4 * M16 + j] = qtrace[j];
         noc_async_write(
             shared_scratch,
-            get_noc_addr(slot * G + shard, debug_scores), M16_PAD * 16);
+            debug_scores.get_noc_addr(slot * G + shard), M16_PAD * 16);
         noc_async_write_barrier();
     }
 
@@ -1224,7 +1223,7 @@ void kernel_main() {
     }
     if constexpr (DEBUG_INDICES) {
         noc_async_write(reinterpret_cast<uint32_t>(final_ids),
-                        get_noc_addr(slot * G + shard, debug), padded_topk * 4);
+                        debug.get_noc_addr(slot * G + shard), padded_topk * 4);
         noc_async_write_barrier();
     }
     cb_push_back(30, 1);

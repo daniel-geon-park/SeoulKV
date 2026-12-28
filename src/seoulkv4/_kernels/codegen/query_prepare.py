@@ -76,12 +76,12 @@ void kernel_main() {
     QP_END(R_SETUP)
     QP_BEGIN(R_FETCH)
     if constexpr (SKV4_QP_DIM == 256) {
-        noc_async_read(get_noc_addr(group, q), get_write_ptr(SKV4_CB_RAW_QUERY), 2048);
+        noc_async_read(q.get_noc_addr(group), get_write_ptr(SKV4_CB_RAW_QUERY), 2048);
     } else {
         for (uint32_t h = 0; h < 4; ++h) {
             const uint32_t dst = get_write_ptr(SKV4_CB_RAW_QUERY) + 512*h;
-            noc_async_read(get_noc_addr(group, q) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
-            noc_async_read(get_noc_addr(0, zeros), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
+            noc_async_read(q.get_noc_addr(group) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
+            noc_async_read(zeros.get_noc_addr(0), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
         }
     }
     noc_async_read_barrier();
@@ -90,7 +90,7 @@ void kernel_main() {
     auto raw = reinterpret_cast<const uint16_t*>(get_write_ptr(SKV4_CB_RAW_QUERY));
     cb_reserve_back(SKV4_CB_QUERY_TILES, SKV4_TILES);
     auto qt = reinterpret_cast<uint32_t*>(get_write_ptr(SKV4_CB_QUERY_TILES));
-    noc_async_read(get_noc_addr(0, zeros), get_write_ptr(SKV4_CB_QUERY_TILES), SKV4_TILES * 2048);
+    noc_async_read(zeros.get_noc_addr(0), get_write_ptr(SKV4_CB_QUERY_TILES), SKV4_TILES * 2048);
     noc_async_read_barrier();
     QP_END(R_ZERO)
     QP_BEGIN(R_LAYOUT)
@@ -117,13 +117,13 @@ void kernel_main() {
     // Only the product needs scales. Fill its tiles while MATH computes Q norms.
     cb_reserve_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     const uint32_t scale_base = get_write_ptr(SKV4_CB_SCALE_TILES);
-    noc_async_read(get_noc_addr(0, zeros), scale_base, SKV4_TILES * 4096);
+    noc_async_read(zeros.get_noc_addr(0), scale_base, SKV4_TILES * 4096);
     noc_async_read_barrier();
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         for (uint32_t face = 0; face < 2; ++face) {
             const uint32_t page = group * SKV4_QP_SCALE_FACES + tile * 2 + face;
             const uint32_t dst = scale_base + tile * 4096 + face * 1024;
-            noc_async_read(get_noc_addr(page, scales), dst, SKV4_QP_SCALE_PAGE_BYTES);
+            noc_async_read(scales.get_noc_addr(page), dst, SKV4_QP_SCALE_PAGE_BYTES);
         }
     }
     noc_async_read_barrier();
@@ -356,7 +356,7 @@ void kernel_main() {
     // The NoC implementation may split this into physical burst packets.
     cb_reserve_back(SKV4_CB_OUTPUT_SCRATCH, 1);
     const uint32_t scratch = get_write_ptr(SKV4_CB_OUTPUT_SCRATCH);
-    noc_async_read(get_noc_addr(0, zeros), scratch, SKV4_QP_SCRATCH_BYTES);
+    noc_async_read(zeros.get_noc_addr(0), scratch, SKV4_QP_SCRATCH_BYTES);
     QP_END(W_SETUP)
     QP_BEGIN(W_WAIT_RAW)
     if (worker == 0) {
@@ -408,9 +408,9 @@ void kernel_main() {
     __sync_synchronize();
     for (uint32_t tile = 0; tile < SKV4_TILES / SKV4_QP_WRITERS; ++tile) {
         const uint32_t dest = worker * (SKV4_TILES / SKV4_QP_WRITERS) + tile;
-        noc_async_write(scratch + tile * 2048, get_noc_addr(dest, coarse), 2048);
+        noc_async_write(scratch + tile * 2048, coarse.get_noc_addr(dest), 2048);
     }
-    if (worker == 0) noc_async_write(scratch + 5 * SKV4_QP_PACKET_BYTES, get_noc_addr(0, norm), 64);
+    if (worker == 0) noc_async_write(scratch + 5 * SKV4_QP_PACKET_BYTES, norm.get_noc_addr(0), 64);
     noc_async_write_barrier();
     QP_END(W_EARLY_PUBLISH)
     QP_BEGIN(W_EARLY_JOIN)
@@ -500,15 +500,15 @@ void kernel_main() {
     }
     for (uint32_t h = worker; h < 4; h += SKV4_QP_WRITERS)
         noc_async_write(get_read_ptr(SKV4_CB_RAW_QUERY) + h * 512,
-                        get_noc_addr(group * 4 + h, compact), 2 * SKV4_QP_DIM);
+                        compact.get_noc_addr(group * 4 + h), 2 * SKV4_QP_DIM);
     QP_END(W_LAYOUT)
     QP_BEGIN(W_ISSUE)
     for (uint32_t tile = 0; tile < SKV4_QP_PACKET_BYTES / 2048; ++tile) {
         const uint32_t dest = worker * (SKV4_QP_PACKET_BYTES / 2048) + tile;
-        noc_async_write(scratch + SKV4_QP_PACKET_BYTES + tile * 2048, get_noc_addr(dest, fine), 2048);
-        noc_async_write(scratch + 2 * SKV4_QP_PACKET_BYTES + tile * 2048, get_noc_addr(group * 8 + dest, stage15), 2048);
-        noc_async_write(scratch + 3 * SKV4_QP_PACKET_BYTES + tile * 2048, get_noc_addr(group * 16 + dest, matrix), 2048);
-        noc_async_write(scratch + 4 * SKV4_QP_PACKET_BYTES + tile * 2048, get_noc_addr(group * 16 + 8 + dest, matrix), 2048);
+        noc_async_write(scratch + SKV4_QP_PACKET_BYTES + tile * 2048, fine.get_noc_addr(dest), 2048);
+        noc_async_write(scratch + 2 * SKV4_QP_PACKET_BYTES + tile * 2048, stage15.get_noc_addr(group * 8 + dest), 2048);
+        noc_async_write(scratch + 3 * SKV4_QP_PACKET_BYTES + tile * 2048, matrix.get_noc_addr(group * 16 + dest), 2048);
+        noc_async_write(scratch + 4 * SKV4_QP_PACKET_BYTES + tile * 2048, matrix.get_noc_addr(group * 16 + 8 + dest), 2048);
     }
     QP_END(W_ISSUE)
     QP_BEGIN(W_BARRIER)

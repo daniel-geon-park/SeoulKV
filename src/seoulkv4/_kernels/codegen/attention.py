@@ -73,7 +73,7 @@ void kernel_main() {
 #if SKV4_GROWING_WINDOW
     constexpr auto ea = TensorAccessorArgs<ia.next_compile_time_args_offset()>();
     const auto end = TensorAccessor(ea, get_arg_val<uint32_t>(SKV4_ATTN_R_RT_VISIBLE_END), 64);
-    noc_async_read(get_noc_addr(0, end), scratch, sizeof(uint32_t));
+    noc_async_read(end.get_noc_addr(0), scratch, sizeof(uint32_t));
     noc_async_read_barrier();
     const uint32_t local = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch) - local_begin;
 #else
@@ -104,7 +104,7 @@ void kernel_main() {
             DeviceTimestampedData("SKV_AOV_READY_E", 0);
             DeviceTimestampedData("SKV_ATTN_R_IMPORT_TOP100_B", 0);
 #endif
-            noc_async_read(get_noc_addr(slot * 4 + head, ids), scratch, RETRIEVAL_PACKET_BYTES);
+            noc_async_read(ids.get_noc_addr(slot * 4 + head), scratch, RETRIEVAL_PACKET_BYTES);
             noc_async_read_barrier();
             imported = true;
 #if SKV4_PROFILE

@@ -33,7 +33,7 @@ for (uint32_t c = first; c < last; c += 8) {
     const uint32_t tile = get_write_ptr(in);
     constexpr uint32_t bytes = 2*get_compile_time_arg_val(BUILD_CT_DIM);
     for (uint32_t j = 0; j < 8; ++j) {
-        noc_async_read(get_noc_addr(c+j, source), tile + 512*j, bytes);
+        noc_async_read(source.get_noc_addr(c+j), tile + 512*j, bytes);
         if constexpr (bytes < 512)
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), tile+512*j+bytes, 512-bytes);
     }
@@ -62,10 +62,10 @@ for (uint32_t c = first; c < last; c += 8) {
         const float a = from_bf16(peak);
         packet[c%16 + j] = (half_word(a * 0.9375f) & 0x7fffu) |
                            (uint32_t(peak >= 0x7f80u) << 15);
-        noc_async_write(get_read_ptr(out) + 256*j, get_noc_addr(c+j, rows), 256);
+        noc_async_write(get_read_ptr(out) + 256*j, rows.get_noc_addr(c+j), 256);
     }
     if (c % 16)
-        noc_async_write(base, get_noc_addr(c/64, ranges) + (c%64/16)*64, 64);
+        noc_async_write(base, ranges.get_noc_addr(c/64) + (c%64/16)*64, 64);
     noc_async_write_barrier();
     cb_pop_front(out, 1);
 }
@@ -227,11 +227,11 @@ const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
     table[g%16] = 0;
     if (g*32 < nc) {
-        noc_async_read(get_noc_addr(g*2, permutation), base + order_off, 64);
-        noc_async_read(get_noc_addr(g*2+1, permutation), base + order_off + 64, 64);
+        noc_async_read(permutation.get_noc_addr(g*2), base + order_off, 64);
+        noc_async_read(permutation.get_noc_addr(g*2+1), base + order_off + 64, 64);
         noc_async_read_barrier();
         // Stable ordering puts the largest magnitude at the end of the group.
-        noc_async_read(get_noc_addr(order[31]/64, ranges) + (order[31]%64/16)*64,
+        noc_async_read(ranges.get_noc_addr(order[31]/64) + (order[31]%64/16)*64,
                        base + range_off, 64);
         noc_async_read_barrier();
         const float recovered = half_float(keys[order[31]%16] & 0x7fffu) * (16.f/15.f);
@@ -259,7 +259,7 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
                 params[1] = t12;
                 params[2] = t14;
                 for (uint32_t j = 0; j < 4; ++j)
-                    noc_async_read(get_noc_addr(order[r+batch+j], rows), ptr+256+256*j, 256);
+                    noc_async_read(rows.get_noc_addr(order[r+batch+j]), ptr+256+256*j, 256);
                 noc_async_read_barrier();
                 cb_push_back(in, 1);
             }
@@ -268,10 +268,10 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
             auto norms = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(result + 2048);
             for (uint32_t j = 0; j < 16; ++j) {
                 rn[r+j] = norms[64*(j/4) + 16*(j%4)] >> 16;
-                noc_async_write(result + 64*j, get_noc_addr((32*g+r+j)/group_rows, lower) + j%group_rows*plane, plane);
+                noc_async_write(result + 64*j, lower.get_noc_addr((32*g+r+j)/group_rows) + j%group_rows*plane, plane);
             }
             for (uint32_t k = 0; k < dim/64; ++k)
-                noc_async_write(result + 1024 + k*256, get_noc_addr(g/2, upper)
+                noc_async_write(result + 1024 + k*256, upper.get_noc_addr(g/2)
                     + (g%2)*8*dim + 512*k + 16*r, 256);
             noc_async_write_barrier();
             cb_pop_front(out, 1);
@@ -282,15 +282,15 @@ for (uint32_t g = get_arg_val<uint32_t>(BUILD_RT_FIRST); g < last; ++g) {
         // At most one padded half-page per head.
         static_assert(MEM_ZEROS_SIZE >= 512);
         for (uint32_t d = 0; d < 8*dim; d += 512)
-            noc_async_write(MEM_ZEROS_BASE, get_noc_addr(g/2, upper) + 8*dim + d, 512);
+            noc_async_write(MEM_ZEROS_BASE, upper.get_noc_addr(g/2) + 8*dim + d, 512);
         scale[0] = 0;
     }
     if (g < upper_groups) {
-        noc_async_write(g*32 < nc ? base + rn_off : MEM_ZEROS_BASE, get_noc_addr(g, residual), 64);
-        noc_async_write(base + scale_off, get_noc_addr(g, scales), 64);
+        noc_async_write(g*32 < nc ? base + rn_off : MEM_ZEROS_BASE, residual.get_noc_addr(g), 64);
+        noc_async_write(base + scale_off, scales.get_noc_addr(g), 64);
     }
     // Four-byte writes have matching low address bits and one writer/scale.
-    noc_async_write(base + table_off + 4*(g%16), get_noc_addr(g/16, tables) + 4*(g%16), 4);
+    noc_async_write(base + table_off + 4*(g%16), tables.get_noc_addr(g/16) + 4*(g%16), 4);
     noc_async_write_barrier();
 }
 """

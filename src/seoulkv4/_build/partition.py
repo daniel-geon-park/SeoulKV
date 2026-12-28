@@ -9,10 +9,10 @@ auto labels_in=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto cnt=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
 for(uint32_t c=0;c<width;++c) cnt[c]=0;
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,labels),base,64);noc_async_read_barrier();
+    noc_async_read(labels.get_noc_addr(r),base,64);noc_async_read_barrier();
     if(labels_in[0]<width) ++cnt[labels_in[0]];
 }
-noc_async_write(base+64,get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER),partials),width*4);noc_async_write_barrier();
+noc_async_write(base+64,partials.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)),width*4);noc_async_write_barrier();
 """
 
 PREFIX = r"""
@@ -20,7 +20,7 @@ const uint32_t width=get_compile_time_arg_val(BUILD_CT_WIDTH),workers=get_compil
 const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto rows=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto sums=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+workers*width*4);
-for(uint32_t w=0;w<workers;++w) noc_async_read(get_noc_addr(w,partials),base+w*width*4,width*4);
+for(uint32_t w=0;w<workers;++w) noc_async_read(partials.get_noc_addr(w),base+w*width*4,width*4);
 noc_async_read_barrier();
 uint32_t prefix=0;
 for(uint32_t c=0;c<width;++c) {
@@ -28,8 +28,8 @@ for(uint32_t c=0;c<width;++c) {
     for(uint32_t w=0;w<workers;++w) {uint32_t v=rows[w*width+c];rows[w*width+c]=prefix+total;total+=v;}
     sums[c]=total;prefix+=total;
 }
-for(uint32_t w=0;w<workers;++w) noc_async_write(base+w*width*4,get_noc_addr(w,cursors),width*4);
-noc_async_write(base+workers*width*4,get_noc_addr(0,counts),width*4);noc_async_write_barrier();
+for(uint32_t w=0;w<workers;++w) noc_async_write(base+w*width*4,cursors.get_noc_addr(w),width*4);
+noc_async_write(base+workers*width*4,counts.get_noc_addr(0),width*4);noc_async_write_barrier();
 """
 
 SCATTER = r"""
@@ -40,16 +40,16 @@ auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+width*4);
 const uint32_t input=base+width*4+64,packet=input+512;
 auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packet);
 for(uint32_t d=0;d<16;++d) token[d]=0;
-noc_async_read(get_noc_addr(worker,cursors),base,width*4);noc_async_read_barrier();
+noc_async_read(cursors.get_noc_addr(worker),base,width*4);noc_async_read_barrier();
 for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(r,labels),base+width*4,64);
-    noc_async_read(get_noc_addr(r,keys),input,2*SKV4_DIM);noc_async_read_barrier();
+    noc_async_read(labels.get_noc_addr(r),base+width*4,64);
+    noc_async_read(keys.get_noc_addr(r),input,2*SKV4_DIM);noc_async_read_barrier();
     uint32_t c=label[0];
     if(c>=width) continue;
     const uint32_t dest=cursor[c]++;
     token[0]=r0+r;
-    noc_async_write(input,get_noc_addr(dest,output),2*SKV4_DIM);
-    noc_async_write(packet,get_noc_addr(dest,tokens),64);noc_async_write_barrier();
+    noc_async_write(input,output.get_noc_addr(dest),2*SKV4_DIM);
+    noc_async_write(packet,tokens.get_noc_addr(dest),64);noc_async_write_barrier();
 }
 """
 
@@ -66,14 +66,14 @@ const uint32_t base=get_write_ptr(BUILD_SCRATCH);
 auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
 for(uint32_t r=LEAF_ARG(BUILD_RT_FIRST);r<LEAF_ARG(BUILD_RT_LAST);++r) {
-    noc_async_read(get_noc_addr(key_row+r,source_labels),base,64);
-    noc_async_read(get_noc_addr(offset+r,tokens),base+64,64);noc_async_read_barrier();
+    noc_async_read(source_labels.get_noc_addr(key_row+r),base,64);
+    noc_async_read(tokens.get_noc_addr(offset+r),base+64,64);noc_async_read_barrier();
     label[0]+=leaf;label[1]+=leaf;
-    noc_async_write(base,get_noc_addr(token[0]-r0,memberships),64);noc_async_write_barrier();
+    noc_async_write(base,memberships.get_noc_addr(token[0]-r0),64);noc_async_write_barrier();
 }
 for(uint32_t c=LEAF_ARG(BUILD_RT_CFIRST);c<LEAF_ARG(BUILD_RT_CLAST);++c) {
-    noc_async_read(get_noc_addr(center_row+c,source_centroids),base+128,2*SKV4_DIM);noc_async_read_barrier();
-    noc_async_write(base+128,get_noc_addr(leaf+c,centroids),2*SKV4_DIM);noc_async_write_barrier();
+    noc_async_read(source_centroids.get_noc_addr(center_row+c),base+128,2*SKV4_DIM);noc_async_read_barrier();
+    noc_async_write(base+128,centroids.get_noc_addr(leaf+c),2*SKV4_DIM);noc_async_write_barrier();
 }
 """
 

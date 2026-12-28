@@ -32,7 +32,7 @@ auto packet = counts + 128;
 auto leaves = packet + 16 + 256;
 auto order = leaves + 128;
 auto rank = reinterpret_cast<float*>(order + 128);
-noc_async_read(get_noc_addr(0, histogram), base, get_compile_time_arg_val(BUILD_CT_COUNT_BYTES));
+noc_async_read(histogram.get_noc_addr(0), base, get_compile_time_arg_val(BUILD_CT_COUNT_BYTES));
 noc_async_read_barrier();
 std::fill_n(packet, get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES) / 4, 0u);
 const float ratio = float(nc) / float(n);
@@ -120,7 +120,7 @@ header[5] = end_key;
 header[6] = end_leaf;
 for (uint32_t j=0; j<buckets; ++j)
     if (counts[j] > header[7]) header[7] = counts[j];
-noc_async_write(reinterpret_cast<uint32_t>(header), get_noc_addr(0, status), 128);
+noc_async_write(reinterpret_cast<uint32_t>(header), status.get_noc_addr(0), 128);
 #ifdef BUILD_CT_FIXED_LAYER
 // There is no host branch inside a layer replay. On overflow, keep the
 // rejection in the header and drain every consumer with safe in-bounds
@@ -144,14 +144,14 @@ if (!packet[3]) {
             rp += item.keys()*item.groups();
         }
         while (used < slots) target[used++] = {};
-        noc_async_write(reinterpret_cast<uint32_t>(target), get_noc_addr(j, placement),
+        noc_async_write(reinterpret_cast<uint32_t>(target), placement.get_noc_addr(j),
                         slots*sizeof(BucketSlice));
     }
 }
 #endif
 #endif
 noc_async_write(uint32_t(reinterpret_cast<uintptr_t>(packet)),
-                get_noc_addr(0, schedule), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
+                schedule.get_noc_addr(0), get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
 noc_async_write_barrier();
 """
 )

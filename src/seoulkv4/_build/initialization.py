@@ -89,7 +89,7 @@ auto flush = [&]() {
     // Two adjacent seed jobs can share an output page. Only write this
     // worker's aligned subrange, never its neighbor's prefix or suffix.
     const uint32_t offset = 4 * (pending%16);
-    noc_async_write(base + 128 + offset, get_noc_addr(pending/16, indices) + offset,
+    noc_async_write(base + 128 + offset, indices.get_noc_addr(pending/16) + offset,
                     4 * (written-pending));
     noc_async_write_barrier();
     pending = written;
@@ -115,17 +115,17 @@ auto shuffle = [&](uint32_t n, uint32_t k, uint32_t local_seed) {
     }
     for (uint32_t i = 0; i < n; i += 16) {
         for (uint32_t a = 0; a < 16; ++a) page[a] = i+a;
-        noc_async_write(base, get_noc_addr(i/16, scratch_perm), 64);
+        noc_async_write(base, scratch_perm.get_noc_addr(i/16), 64);
         noc_async_write_barrier();
     }
     for (uint32_t i = 0; i < k; ++i) {
         uint32_t j = i + fallback->draw() % (n-i);
-        noc_async_read(get_noc_addr(i/16, scratch_perm), base, 64);
-        noc_async_read(get_noc_addr(j/16, scratch_perm), base+64, 64);
+        noc_async_read(scratch_perm.get_noc_addr(i/16), base, 64);
+        noc_async_read(scratch_perm.get_noc_addr(j/16), base+64, 64);
         noc_async_read_barrier();
         append(page[16+j%16]);
         page[16+j%16] = page[i%16];
-        noc_async_write(base+64, get_noc_addr(j/16, scratch_perm), 64);
+        noc_async_write(base+64, scratch_perm.get_noc_addr(j/16), 64);
         noc_async_write_barrier();
     }
 };
@@ -150,7 +150,7 @@ LOCAL = (
     COMMON
     + r"""
 const uint32_t buckets = get_arg_val<uint32_t>(BUILD_RT_BUCKETS);
-noc_async_read(get_noc_addr(0, schedule), base+5248,
+noc_async_read(schedule.get_noc_addr(0), base+5248,
                get_compile_time_arg_val(BUILD_CT_SCHEDULE_BYTES));
 noc_async_read_barrier();
 auto size = [&](uint32_t i, uint32_t field) {

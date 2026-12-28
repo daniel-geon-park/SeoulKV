@@ -127,9 +127,9 @@ void kernel_main() {
     cb_reserve_back(SKV4_CB_METADATA, 1);
     const uint32_t table = get_write_ptr(SKV4_CB_METADATA);
     for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-        noc_async_read(get_noc_addr(first_chunk + chunk, scales),
+        noc_async_read(scales.get_noc_addr(first_chunk + chunk),
                        table + chunk * 64, 64);
-        noc_async_read(get_noc_addr(first_chunk + chunk, residual),
+        noc_async_read(residual.get_noc_addr(first_chunk + chunk),
                        table + CHUNKS * 64 + chunk * 64, 64);
     }
 #if SKV4_CODEGEN_WAIT_QUERY
@@ -138,7 +138,7 @@ void kernel_main() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_semaphore(SKV4_SEM_QUERY_READY)), 1);
 #endif
-    noc_async_read(get_noc_addr(0, qnorm), table + CHUNKS * 128, 64);
+    noc_async_read(qnorm.get_noc_addr(0), table + CHUNKS * 128, 64);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_end_CO_R_METADATA=skv_tick(); skv_valid_CO_R_METADATA=true;
@@ -148,7 +148,7 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile)
-        noc_async_read(get_noc_addr(tile, query),
+        noc_async_read(query.get_noc_addr(tile),
                        get_write_ptr(SKV4_CB_QUERY) + tile * 2048, 2048);
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_METADATA, 1);
@@ -165,7 +165,7 @@ void kernel_main() {
     for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
         cb_reserve_back(SKV4_CB_PACKED_UPPER, 1);
         const uint32_t global = first_chunk + chunk;
-        noc_async_read(get_noc_addr(global >> 1, upper)
+        noc_async_read(upper.get_noc_addr(global >> 1)
                            + (global & 1u) * 8 * SKV4_DIM,
                        get_write_ptr(SKV4_CB_PACKED_UPPER), 8 * SKV4_DIM);
         noc_async_read_barrier();
@@ -455,7 +455,7 @@ inline void coarse_scale_interval(
         // Constant lane thresholds avoid rebuilding seven dynamic predicates.
         #pragma GCC unroll 7
         for (uint32_t column = 1; column < 8; ++column) {
-            v_if ((sfpi::vConstTileId & 15) >= 2 * column) {
+            v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * column)) {
                 even = uint32_t(norms[face * 16 + 2 * column]);
                 odd = uint32_t(norms[face * 16 + 2 * column + 1]);
             } v_endif;
@@ -919,9 +919,9 @@ void kernel_main() {
         cb_wait_front(SKV4_CB_LOWER_SCORE_TILES, 1);
         cb_wait_front(SKV4_CB_UPPER_SCORE_TILES, 1);
         noc_async_write(get_read_ptr(SKV4_CB_LOWER_SCORE_TILES),
-                        get_noc_addr((first_chunk + chunk) * 2, output), 2048);
+                        output.get_noc_addr((first_chunk + chunk) * 2), 2048);
         noc_async_write(get_read_ptr(SKV4_CB_UPPER_SCORE_TILES),
-                        get_noc_addr((first_chunk + chunk) * 2 + 1, output), 2048);
+                        output.get_noc_addr((first_chunk + chunk) * 2 + 1), 2048);
         noc_async_write_barrier();
         cb_pop_front(SKV4_CB_LOWER_SCORE_TILES, 1);
         cb_pop_front(SKV4_CB_UPPER_SCORE_TILES, 1);
@@ -994,7 +994,7 @@ void kernel_main() {
                 (debug_rank >> 5) + ((debug_rank & 31u) << 4);
             positions[debug_rank] = native[debug_lane];
         }
-        noc_async_write(scratch, get_noc_addr(head, heads), P * 4);
+        noc_async_write(scratch, heads.get_noc_addr(head), P * 4);
 #else
         // The high half of each native 32-bit lane is the BF16 score.
 #endif
@@ -1086,7 +1086,7 @@ void kernel_main() {
         const uint32_t left = 4096 - logical % 4096;
         const uint32_t bytes = N / 2 - copied < left ? N / 2 - copied : left;
         noc_async_write(mask_data + copied,
-            get_noc_addr(logical / 4096, output) + logical % 4096, bytes);
+            output.get_noc_addr(logical / 4096) + logical % 4096, bytes);
         copied += bytes;
     }
     noc_async_write_barrier();
@@ -1118,7 +1118,7 @@ void kernel_main() {
     uint32_t tp_CO_W_EXPORT=skv_tick();
 #endif
     if (worker == 0) {
-        noc_async_write(scratch, get_noc_addr(0, output), 64 + 16 * workers);
+        noc_async_write(scratch, output.get_noc_addr(0), 64 + 16 * workers);
         noc_async_write_barrier();
     }
     // Remote semaphore increments are non-posted NoC atomics.  A program may

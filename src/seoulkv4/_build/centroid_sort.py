@@ -14,7 +14,7 @@ const bool high = get_arg_val<uint32_t>(BUILD_RT_HIGH);
 auto keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 for (uint32_t j = 0; j < n; j += 64) {
     const uint32_t page = (first+j)/64;
-    noc_async_read(high ? get_noc_addr(page, tagged) : get_noc_addr(page, ranges),
+    noc_async_read(high ? tagged.get_noc_addr(page) : ranges.get_noc_addr(page),
                    base + 4*j, 256);
 }
 """
@@ -28,7 +28,7 @@ for (uint32_t i = 0; i < 256; ++i) counts[i] = 0;
 noc_async_read_barrier();
 for (uint32_t i = 0; i < n; ++i)
     ++counts[(keys[i] >> (high ? 24 : 0)) & 255u];
-noc_async_write(bins, get_noc_addr(shard/4, hist) + 1024*(shard%4), 1024);
+noc_async_write(bins, hist.get_noc_addr(shard/4) + 1024*(shard%4), 1024);
 noc_async_write_barrier();
 """
 )
@@ -41,7 +41,7 @@ constexpr auto in = SKV4_CB_INPUT, out = SKV4_CB_OUTPUT;
 const uint32_t shards = get_arg_val<uint32_t>(BUILD_RT_SHARDS);
 for (uint32_t i = 0; i < shards; i += 4) {
     cb_reserve_back(in, 1);
-    noc_async_read(get_noc_addr(i/4, hist), get_write_ptr(in), 4096);
+    noc_async_read(hist.get_noc_addr(i/4), get_write_ptr(in), 4096);
     noc_async_read_barrier();
     cb_push_back(in, 1);
 }
@@ -68,17 +68,17 @@ for (uint32_t j = 0; j < n; ++j) {
         const uint32_t a = addr + 4*(rank%16), b = addr + 64 + 4*(id%16);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a) = id;
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(b) = rank;
-        noc_async_write(a, get_noc_addr(rank/16, permutation)+4*(rank%16), 4);
-        noc_async_write(b, get_noc_addr(id/16, inverse)+4*(id%16), 4);
+        noc_async_write(a, permutation.get_noc_addr(rank/16)+4*(rank%16), 4);
+        noc_async_write(b, inverse.get_noc_addr(id/16)+4*(id%16), 4);
     } else {
         const uint32_t a = addr + 4*(rank%16);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a) = (value << 16) | (first+j);
-        noc_async_write(a, get_noc_addr(rank/64, tagged)+4*(rank%64), 4);
+        noc_async_write(a, tagged.get_noc_addr(rank/64)+4*(rank%64), 4);
     }
 }
 if (high && !shard) {
     for (uint32_t i = 0; i < 16; ++i) keys[i] = i == 0 ? invalid : 0;
-    noc_async_write(base, get_noc_addr(0, status), 64);
+    noc_async_write(base, status.get_noc_addr(0), 64);
 }
 noc_async_write_barrier();
 """

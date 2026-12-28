@@ -78,7 +78,7 @@ for (uint32_t pass = 0; bounded && pass < 2; ++pass) {
     for (uint32_t j=0; j<batch_count; ++j) {
         auto* start = bins + j*slots;
         for (uint32_t t=used[j]; t<slots; ++t) start[t] = {};
-        noc_async_write(reinterpret_cast<uint32_t>(start), get_noc_addr(j, placement),
+        noc_async_write(reinterpret_cast<uint32_t>(start), placement.get_noc_addr(j),
                         slots * sizeof(BucketSlice));
     }
     packet[3] = 1;

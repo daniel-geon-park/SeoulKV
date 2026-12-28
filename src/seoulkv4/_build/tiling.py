@@ -32,7 +32,7 @@ for (uint32_t b = LEAF_ARG(BUILD_RT_FIRST); b < LEAF_ARG(BUILD_RT_LAST); ++b) {
     const uint32_t base = get_write_ptr(SKV4_CB_ROWS);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t row = b * 32 + r;
-        const uint64_t addr = row < n ? get_noc_addr(row_base + row, src) : get_noc_addr(MEM_ZEROS_BASE);
+        const uint64_t addr = row < n ? src.get_noc_addr(row_base + row) : get_noc_addr(MEM_ZEROS_BASE);
         noc_async_read(addr, base + r * row_bytes, row_bytes);
     }
     noc_async_read_barrier();
@@ -40,7 +40,7 @@ for (uint32_t b = LEAF_ARG(BUILD_RT_FIRST); b < LEAF_ARG(BUILD_RT_LAST); ++b) {
     cb_wait_front(SKV4_CB_TILES, width);
     const uint32_t packed = get_read_ptr(SKV4_CB_TILES);
     for (uint32_t t = 0; t < width; ++t)
-        noc_async_write(packed + t * tile_bytes, get_noc_addr((row_base / 32 + b) * width + t, dst), tile_bytes);
+        noc_async_write(packed + t * tile_bytes, dst.get_noc_addr((row_base / 32 + b) * width + t), tile_bytes);
     noc_async_write_barrier();
     cb_pop_front(SKV4_CB_TILES, width);
 }

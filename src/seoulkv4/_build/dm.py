@@ -64,8 +64,10 @@ def _source(body, preamble, names, page_sizes, scalars, fields):
         )
         accessors.append(f"constexpr auto {name}_args = TensorAccessorArgs<{start}>();")
         previous = name + "_args"
+    # Reader and writer share the ordered tensor ABI. Each role uses a subset,
+    # and indirect jobs can reuse only the argument descriptor with a new base.
     handles = "\n".join(
-        f"const auto {n} = TensorAccessor({n}_args, LEAF_ARG(BUILD_RT_{n.upper()}), {size});"
+        f"[[maybe_unused]] const auto {n} = TensorAccessor({n}_args, LEAF_ARG(BUILD_RT_{n.upper()}), {size});"
         for n, size in zip(names, page_sizes, strict=True)
     )
     source = (

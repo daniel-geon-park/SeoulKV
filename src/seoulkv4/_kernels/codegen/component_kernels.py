@@ -24,7 +24,7 @@ void kernel_main() {
     cb_reserve_back(2, CASES);
     const uint32_t descriptors = get_write_ptr(2);
     for (uint32_t test = 0; test < CASES; ++test)
-        noc_async_read(get_noc_addr(test, desc), descriptors + test * 256, 256);
+        noc_async_read(desc.get_noc_addr(test), descriptors + test * 256, 256);
     noc_async_read_barrier();
     cb_push_back(2, CASES);
     cb_reserve_back(18, CASES);
@@ -38,14 +38,14 @@ void kernel_main() {
         const uint32_t up = get_write_ptr(0);
         // Two native blocks from persistent L1/T1, not GDDR/T2.
         for (uint32_t block = 0; block < 2; ++block)
-            noc_async_read(get_noc_addr(block, upper), up + block * 2048, 2048);
+            noc_async_read(upper.get_noc_addr(block), up + block * 2048, 2048);
         cb_reserve_back(3, 1);
         const uint32_t lp = get_write_ptr(3);
         auto pad = reinterpret_cast<tt_l1_ptr uint32_t*>(lp);
         for (uint32_t word = ids[0] * 16; word < 512; ++word) pad[word] = 0;
         // Only selected centroids fetch lower64 from T2. No payload repack.
         for (uint32_t row = 0; row < ids[0]; ++row)
-            noc_async_read(get_noc_addr(ids[row + 1] & 0x0fffffffu, lower), lp + row * 64, 64);
+            noc_async_read(lower.get_noc_addr(ids[row + 1] & 0x0fffffffu), lp + row * 64, 64);
         noc_async_read_barrier();
         __sync_synchronize();
         cb_push_back(0, 2); cb_push_back(3, 1);
@@ -486,11 +486,11 @@ void kernel_main() {
     for (uint32_t test = 0; test < CASES; ++test) {
         cb_wait_front(17, 2); cb_wait_front(16, 1); cb_wait_front(3, 1);
         const uint32_t normal = get_read_ptr(17);
-        noc_async_write(normal, get_noc_addr(test * 5, output), 2048);
-        noc_async_write(normal + 2048, get_noc_addr(test * 5 + 1, output), 2048);
-        noc_async_write(get_read_ptr(16), get_noc_addr(test * 5 + 2, output), 2048);
-        noc_async_write(get_read_ptr(3), get_noc_addr(test * 5 + 3, output), 2048);
-        noc_async_write(clocks + test * 64, get_noc_addr(test * 5 + 4, output), 64);
+        noc_async_write(normal, output.get_noc_addr(test * 5), 2048);
+        noc_async_write(normal + 2048, output.get_noc_addr(test * 5 + 1), 2048);
+        noc_async_write(get_read_ptr(16), output.get_noc_addr(test * 5 + 2), 2048);
+        noc_async_write(get_read_ptr(3), output.get_noc_addr(test * 5 + 3), 2048);
+        noc_async_write(clocks + test * 64, output.get_noc_addr(test * 5 + 4), 64);
         noc_async_write_barrier();
         cb_pop_front(17, 2); cb_pop_front(16, 1); cb_pop_front(3, 1);
     }
@@ -531,10 +531,10 @@ void kernel_main() {
     auto clocks = reinterpret_cast<tt_l1_ptr uint32_t*>(get_write_ptr(13));
     for (uint32_t w = 0; w < CASES * 32; ++w) clocks[w] = 0;
     for (uint32_t test = 0; test < CASES; ++test)
-        noc_async_read(get_noc_addr(test, desc), dp + test * 1024, 1024);
+        noc_async_read(desc.get_noc_addr(test), dp + test * 1024, 1024);
     cb_reserve_back(0, 8);
     for (uint32_t tile = 0; tile < 8; ++tile)
-        noc_async_read(get_noc_addr(tile, query), get_write_ptr(0) + tile * 2048, 2048);
+        noc_async_read(query.get_noc_addr(tile), get_write_ptr(0) + tile * 2048, 2048);
     noc_async_read_barrier(); __sync_synchronize();
     cb_push_back(11, CASES); cb_push_back(13, CASES); cb_push_back(0, 8);
     for (uint32_t test = 0; test < CASES; ++test) {
@@ -546,9 +546,9 @@ void kernel_main() {
         for (uint32_t w = 0; w < 1024; ++w) words[w] = 0;
         __sync_synchronize();
         for (uint32_t slot = 0; slot < d[1]; ++slot)
-            noc_async_read(get_noc_addr(d[66 + slot], upper), np + slot * 2048, 2048);
+            noc_async_read(upper.get_noc_addr(d[66 + slot]), np + slot * 2048, 2048);
         for (uint32_t row = 0; row < d[0]; ++row)
-            noc_async_read(get_noc_addr(d[2 + row] & 0x0fffffffu, lower),
+            noc_async_read(lower.get_noc_addr(d[2 + row] & 0x0fffffffu),
                 lp + (row / 16) * 2048 + (row % 16) * 64, 64);
         noc_async_read_barrier();
 """
@@ -822,7 +822,7 @@ inline void fine_post_scale(uint32_t address) {
                 sfpi::vUInt word = uint32_t(scales[(face * 16 + parity) * 2 + part]);
                 #pragma GCC unroll 1
                 for (uint32_t j = 1; j < 8; ++j) {
-                    v_if ((sfpi::vConstTileId & 15) >= 2 * j) {
+                    v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * j)) {
                         word = uint32_t(scales[(face * 16 + parity + 2 * j) * 2 + part]);
                     } v_endif;
                 }
@@ -1298,7 +1298,7 @@ inline void fine_post_scale(uint32_t address) {
                 sfpi::vUInt word = uint32_t(scales[(face * 16 + parity) * 2 + part]);
                 #pragma GCC unroll 1
                 for (uint32_t j = 1; j < 8; ++j) {
-                    v_if ((sfpi::vConstTileId & 15) >= 2 * j) {
+                    v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * j)) {
                         word = uint32_t(scales[(face * 16 + parity + 2 * j) * 2 + part]);
                     } v_endif;
                 }
@@ -1722,7 +1722,7 @@ void kernel_main() {
         r"""    for (uint32_t t = 0; t < TILES; ++t) {
         cb_reserve_back(0, 1);
         const uint32_t dst = get_write_ptr(0);
-        noc_async_read(get_noc_addr(ordinal * TILES + t, in), dst, 4096);
+        noc_async_read(in.get_noc_addr(ordinal * TILES + t), dst, 4096);
         noc_async_read_barrier();
         cb_push_back(0, 1);
     }
@@ -1765,12 +1765,12 @@ void kernel_main() {
     )
     if not full:
         parts.append(
-            r"""            noc_async_write(get_read_ptr(16), get_noc_addr(ordinal, out), 2048);
+            r"""            noc_async_write(get_read_ptr(16), out.get_noc_addr(ordinal), 2048);
 """
         )
     else:
         parts.append(
-            r"""            noc_async_write(get_read_ptr(17), get_noc_addr(ordinal, out), 2048);
+            r"""            noc_async_write(get_read_ptr(17), out.get_noc_addr(ordinal), 2048);
 """
         )
     parts.append(
