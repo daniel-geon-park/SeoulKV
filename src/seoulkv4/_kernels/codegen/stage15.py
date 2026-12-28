@@ -57,6 +57,105 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
 """
 
 
+# The six bitmap pages are dead until after the ingest join and score routing.
+POSTING_FILTER = r"""
+constexpr uint32_t HALF_IDS = (6 * 4096 / sizeof(uint32_t)) / 2;
+// Keep only the metadata through the spill-2 ownership test. In particular,
+// no prefix read is issued for the larger of two selected cluster IDs.
+template<bool reverse>
+inline uint32_t select_ids(uint32_t first, uint32_t begin, uint32_t end, uint32_t block, uint32_t rp,
+                           uint32_t nc, uint32_t base_token, uint32_t row_count,
+                           const volatile tt_l1_ptr uint32_t *fine,
+                           const volatile tt_l1_ptr uint32_t *desc,
+                           const volatile tt_l1_ptr uint32_t *bitmap,
+                           volatile tt_l1_ptr uint32_t *ids, uint32_t &error) {
+    uint32_t live = 0;
+    if (error) return 0;
+    for (uint32_t u = begin; u < end; ++u) {
+        const uint32_t i = reverse ? end - 1 - (u - begin) : u;
+        const uint32_t cid = fine[16 + first + i];
+        const uint32_t n = desc[i * 16 + cid % 16] & 255u;
+        const auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * block);
+        for (uint32_t v = 0; v < n; ++v) {
+            const uint32_t j = reverse ? n - 1 - v : v;
+            const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
+            if constexpr (SKV4_CODEGEN_DEBUG) {
+                if (token - base_token >= row_count || mate == cid ||
+                    (mate != 0xffffffffu && mate >= nc)) {
+                    error = 3;
+                    return 0;
+                }
+            }
+            if (mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31)))) {
+                if constexpr (reverse) *--ids = token;
+                else *ids++ = token;
+                ++live;
+            }
+        }
+    }
+    return live;
+}
+"""
+
+
+# Both RISCs read from the same worker's immutable token list. Only NCRISC
+# reserves/publishes CB25. No tile wraps in this retained, single-pass CB.
+DUAL_PREFIX = r"""
+template<typename Table>
+__attribute__((noinline)) uint32_t read_prefix_tile(
+        const Table &table, uint32_t first_token, const volatile tt_l1_ptr uint32_t *ids,
+        uint32_t active, uint32_t tile, uint32_t packed, uint32_t scratch) {
+    constexpr uint32_t ROW = SKV4_DIM / 4;
+    constexpr uint32_t PAGE = 4 * ROW;
+    static_assert(ROW == 32 || ROW == 48 || ROW == 64);
+    const uint32_t begin = tile * 32;
+    const uint32_t end = begin + 32 < active ? begin + 32 : active;
+    uint32_t first = begin;
+    // The RISC reading the first row of a same-block run also copies any
+    // continuation into the next page. A unique-ID run has at most four keys.
+    if (begin) {
+        const uint32_t preceding = (ids[begin-1] - first_token) / 4;
+        while (first < end && (ids[first] - first_token) / 4 == preceding) ++first;
+    }
+    const uint32_t ring = (scratch + 63u) & ~63u;
+    uint32_t src[32];
+    uint32_t previous = 0xffffffffu, requests = 0, page = ring;
+#if SKV4_PROFILE
+    DeviceTimestampedData("SKV_DUAL_READ_B", tile);
+#endif
+    for (uint32_t i = first; i < end; ++i) {
+        const uint32_t token = ids[i] - first_token;
+        const uint32_t block = token / 4;
+        if (block != previous) {
+            page = ring + requests++ * PAGE;
+            noc_async_read(get_noc_addr(block, table), page, PAGE);
+            previous = block;
+        }
+        src[i-begin] = page + (token % 4) * ROW;
+    }
+    for (uint32_t pos = end*ROW; pos < (begin+32)*ROW; pos += MEM_ZEROS_SIZE) {
+        const uint32_t left = (begin+32)*ROW - pos;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), packed + pos,
+                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+#if SKV4_PROFILE
+    DeviceTimestampedData("SKV_DUAL_READ_E", (tile << 8) | requests);
+#endif
+    noc_async_read_one_packet_set_state(get_noc_addr(ring), ROW);
+    for (uint32_t i = first; i < end; ++i)
+        noc_async_read_one_packet_with_state(src[i-begin], packed + i*ROW);
+    for (uint32_t i = end; i < active; ++i) {
+        const uint32_t token = ids[i] - first_token;
+        if (token / 4 != previous) break;
+        noc_async_read_one_packet_with_state(page + (token % 4)*ROW, packed + i*ROW);
+    }
+    noc_async_read_barrier();
+    return requests;
+}
+"""
+
+
 LOCAL_MIDDLE = r"""
 #if SKV4_LOCAL_MIDDLE
 constexpr auto residual_args = TensorAccessorArgs<SKV4_LOCAL_CT>();
@@ -197,6 +296,8 @@ def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_byte
             + COPY_PREFIX_RUNS
             + local_middle(local_args)
             + BITMAP_FILL
+            + POSTING_FILTER
+            + DUAL_PREFIX
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
@@ -340,36 +441,6 @@ inline void publish_peer_query(uint32_t worker) {
     DeviceTimestampedData("SKV_S15D_QUERY_JOIN_E", 0);
 #endif
 }
-// Keep only the metadata through the spill-2 ownership test. In particular,
-// no prefix read is issued for the larger of two selected cluster IDs.
-inline uint32_t select_ids(uint32_t first, uint32_t count, uint32_t block, uint32_t rp,
-                           uint32_t nc, uint32_t base_token, uint32_t row_count,
-                           const volatile tt_l1_ptr uint32_t *fine,
-                           const volatile tt_l1_ptr uint32_t *desc,
-                           const volatile tt_l1_ptr uint32_t *bitmap,
-                           volatile tt_l1_ptr uint32_t *ids, uint32_t &error) {
-    uint32_t live = 0;
-    if (error) return 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t cid = fine[16 + first + i];
-        const uint32_t n = desc[i * 16 + cid % 16] & 255u;
-        const auto tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(rp + i * block);
-        for (uint32_t j = 0; j < n; ++j) {
-            const uint32_t token = tokens[2 * j], mate = tokens[2 * j + 1];
-            if constexpr (DIAGNOSTICS) {
-                if (token - base_token >= row_count || mate == cid ||
-                    (mate != 0xffffffffu && mate >= nc)) {
-                    error = 3;
-                    return 0;
-                }
-            }
-            if (mate > cid || !(bitmap[mate >> 5] & (1u << (mate & 31))))
-                ids[live++] = token;
-        }
-    }
-    return live;
-}
-
 template<typename Table>
 __attribute__((noinline)) uint32_t gather_prefixes(
         const Table &table, uint32_t first_token, const volatile tt_l1_ptr uint32_t *ids,
@@ -455,7 +526,6 @@ __attribute__((noinline)) void run() {
     const uint32_t sp = tp + ITMP;
     auto f = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(base);
     auto d = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(dp);
-    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(ip);
     auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(bp);
     auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(cp);
 #if SKV4_PROFILE
@@ -572,8 +642,32 @@ __attribute__((noinline)) void run() {
     DeviceTimestampedData("SKV_DI_COMPACT_B", 0);
 #endif
     await_phase(1);
-    const uint32_t live = select_ids(first, count, BLOCK, rp, NC, first_token,
-                                     row_count, f, d, bitmap, ids, error);
+    // Start at the middle of CB22. The two halves grow away from each
+    // other. Reverse both loops for the first half to keep Fine order.
+    // A different index with a larger posting bound uses the original buffer.
+    const bool split = IDCAP <= HALF_IDS;
+    const uint32_t cut = split ? count / 2 : 0;
+    const uint32_t pool = split ? get_write_ptr(SKV4_CB_BITMAP_EXCHANGE) : ip;
+    const uint32_t pivot = pool + (split ? HALF_IDS * 4 : 0);
+    cb_reserve_back(SKV4_CB_QUERY_CONTROL, 1);
+    auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_QUERY_CONTROL));
+    job[0] = first; job[1] = error ? 0 : cut; job[2] = BLOCK; job[3] = rp;
+    job[4] = NC; job[5] = first_token; job[6] = row_count;
+    job[7] = base; job[8] = dp; job[9] = bp; job[10] = pivot;
+    // The Fine header's unused status words are private until the peer join.
+    f[4] = 0;
+    __sync_synchronize();
+    cb_push_back(SKV4_CB_QUERY_CONTROL, 1);
+    auto right = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pivot);
+    const uint32_t tail = select_ids<false>(first, cut, count, BLOCK, rp, NC, first_token,
+                                            row_count, f, d, bitmap, right, error);
+    noc_semaphore_wait(f + 4, 1);
+    const uint32_t head = f[5];
+    error |= f[6];
+    const uint32_t live = head + tail;
+#if SKV4_PROFILE
+    DeviceTimestampedData("SKV_DI_SPLIT_IDS", (head<<16) | tail);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_COMPACT_E", 0);
     DeviceTimestampedData("SKV_DI_COUNTS_B", 0);
@@ -582,6 +676,7 @@ __attribute__((noinline)) void run() {
         counts[worker * 8 + i] = 0;
     counts[worker * 8] = live;
     counts[worker * 8 + 1] = error;
+    counts[worker * 8 + 3] = head;
     if constexpr (DIAGNOSTICS) {
         counts[worker * 8 + 4] = postings;
         counts[worker * 8 + 5] = read_bytes;
@@ -607,7 +702,9 @@ __attribute__((noinline)) void run() {
                 err = 5;
         }
         for (uint32_t w = 0; w < NW; ++w) {
-            counts[w * 8 + 1] = err;
+            // Keep the starting position with the existing 32-byte record.
+            // All error codes fit in one byte, head is at most HALF_IDS.
+            counts[w * 8 + 1] = err | (counts[w * 8 + 3] << 8);
             counts[w * 8 + 3] = sum;
         }
         __sync_synchronize();
@@ -617,7 +714,7 @@ __attribute__((noinline)) void run() {
         publish();
     }
     await_phase(2);
-    error = counts[worker * 8 + 1];
+    error = counts[worker * 8 + 1] & 255u;
     const uint32_t unique = counts[worker * 8 + 3];
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_COUNTS_E", 0);
@@ -638,6 +735,9 @@ __attribute__((noinline)) void run() {
         for (uint32_t k = active; k < WORKER_CAP; ++k)
             own_ids[k] = 0xffffffffu;
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
+    // Reserve the full live span before either RISC writes, including the
+    // few rows that can cross from one RISC's page into the next.
+    if (publish_chunks > 1) cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
     // Each page is written once. The CB retains all rows for union delivery.
     static_assert(WORKER_CAP == N);
@@ -655,9 +755,14 @@ __attribute__((noinline)) void run() {
     live_writer[0] = active;
     live_writer[1] = publish_chunks;
     live_writer[2] = unique;
+    live_writer[3] = own_idp;
+    live_writer[4] = direct_base;
+    live_writer[5] = get_arg_val<uint32_t>(SKV4_ARG_INGEST_RT_TOKEN_ROWS);
+    live_writer[6] = first_token;
+    live_writer[7] = 0;  // last complete odd tile, reset before every CB6 push
+    live_writer[8] = 0;  // BRISC request count in diagnostics
     __sync_synchronize();
     cb_push_back(SKV4_CB_COMPUTE_CONTROL, 1);
-    cb_push_back(SKV4_CB_WRITER_CONTROL, 1);
     if (!error)
         for (uint32_t w = 0; w < NW; ++w) {
             const uint32_t src_start = counts[w * 8 + 2];
@@ -666,10 +771,11 @@ __attribute__((noinline)) void run() {
             const uint32_t b = hi_out < src_end ? hi_out : src_end;
             if (a >= b)
                 continue;
-            const uint32_t from = a - src_start, take = b - a,
+            const uint32_t off = split ? HALF_IDS - (counts[w * 8 + 1] >> 8) : 0;
+            const uint32_t from = off + a - src_start, take = b - a,
                            dest = a - lo, skip = (from * 4) & 15u;
             // Fetch only the contiguous span of IDs owned by this scorer.
-            noc_async_read(ip_peer(w, ip + (from * 4 & ~15u)), tp,
+            noc_async_read(ip_peer(w, pool + (from * 4 & ~15u)), tp,
                            ((skip + take * 4 + 15) / 16) * 16);
             noc_async_read_barrier();
             auto in = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(tp + skip);
@@ -678,11 +784,28 @@ __attribute__((noinline)) void run() {
         }
     __sync_synchronize();
     cb_push_back(SKV4_CB_TOKEN_IDS, 1);
+    // CB6 is also the release for the immutable ID buffer and the reset.
+    cb_push_back(SKV4_CB_WRITER_CONTROL, 1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_GATHER_E", 0);
     DeviceTimestampedData("SKV_DI_NATIVE_B", 0);
 #endif
-    const uint32_t prefix_reads = gather_prefixes(token_rows, first_token, own_ids, active, publish_chunks);
+    static_assert(BLOCK_ROWS == 4 && SKV4_PREFIX_BYTES == SKV4_DIM / 4);
+    uint32_t prefix_reads = 0;
+    if (publish_chunks == 1) {
+        prefix_reads = gather_prefixes(token_rows, first_token, own_ids, active, publish_chunks);
+    } else {
+        const uint32_t scratch = get_write_ptr(SKV4_CB_TILE_LAYOUT_SCRATCH);
+        for (uint32_t c = 0; c < publish_chunks; c += 2) {
+            prefix_reads += read_prefix_tile(token_rows, first_token, own_ids, active, c, direct_base, scratch);
+            cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
+            if (c+1 < publish_chunks) {
+                noc_semaphore_wait_min(live_writer + 7, c+1);
+                cb_push_back(SKV4_CB_PACKED_PREFIX, 1);
+            }
+        }
+        if constexpr (DIAGNOSTICS) prefix_reads += live_writer[8];
+    }
     if constexpr (DIAGNOSTICS) {
         counts[worker * 8 + 7] = prefix_reads;
         __sync_synchronize();
@@ -1600,6 +1723,8 @@ def writer(*, profile, debug=True, head_dim=256, local_args=""):
             + COPY_PREFIX_RUNS
             + local_middle(local_args)
             + BITMAP_FILL
+            + POSTING_FILTER
+            + DUAL_PREFIX
             + r"""constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N),W=get_compile_time_arg_val(SKV4_ARG_S15_CT_WORKERS);
 constexpr uint32_t PAD=get_compile_time_arg_val(SKV4_ARG_S15_CT_PAD),M=get_compile_time_arg_val(SKV4_ARG_S15_CT_M);
 constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_S15_CT_DEBUG);
@@ -1716,14 +1841,46 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_QUERY_FANOUT_E", 0);
 #endif
     }
+    // The reader has fenced both the posting reads and the membership bitmap.
+    cb_wait_front(SKV4_CB_QUERY_CONTROL, 1);
+    auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_QUERY_CONTROL));
+    auto fine = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(job[7]);
+    auto desc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(job[8]);
+    auto bitmap_in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(job[9]);
+    auto pivot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(job[10]);
+    uint32_t failure = 0;
+    const uint32_t head_ids = select_ids<true>(job[0], 0, job[1], job[2], job[3],
+        job[4], job[5], job[6], fine, desc, bitmap_in, pivot, failure);
+    cb_pop_front(SKV4_CB_QUERY_CONTROL, 1);
+    fine[5] = head_ids;
+    fine[6] = failure;
+    __sync_synchronize();
+    noc_semaphore_set(fine + 4, 1);
     // Only score assembly depends on the final per-worker candidate count.
     cb_wait_front(SKV4_CB_WRITER_CONTROL,1);
     const auto live=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_WRITER_CONTROL));
     const uint32_t LIVE_KEYS=live[0],LIVE_CHUNKS=live[1],UNIQUE=live[2];
+    const auto inputs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live[3]);
+    const uint32_t packed_base = live[4], first_token = live[6];
+    // token_rows is an interleaved DRAM tensor, one four-token page per row.
+    const InterleavedAddrGen<true> tokens{.bank_base_address=live[5], .page_size=SKV4_DIM};
+    // CB13 receives TopK indices only after all prefix gathers have joined.
+    const uint32_t scratch = get_write_ptr(SKV4_CB_PEER_INDICES);
+    uint32_t next_odd = 1, odd_reads = 0;
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_ASSEMBLE_B", 0);
 #endif
     for(uint32_t chunk=0;chunk<LIVE_CHUNKS;++chunk) {
+        // Service the two-page score FIFO whenever it has work. Only wait
+        // for a score after all pending reads that could unblock it are done.
+        while (next_odd < LIVE_CHUNKS && !cb_pages_available_at_front(SKV4_CB_SCORE_TILES, 1)) {
+            odd_reads += read_prefix_tile(tokens, first_token, inputs, LIVE_KEYS,
+                                          next_odd, packed_base, scratch);
+            if constexpr (SKV4_CODEGEN_DEBUG) live[8] = odd_reads;
+            __sync_synchronize();
+            noc_semaphore_set(live + 7, next_odd);
+            next_odd += 2;
+        }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_SCORE_WAIT_B", 0);
 #endif

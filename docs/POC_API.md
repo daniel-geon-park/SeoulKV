@@ -138,8 +138,17 @@ class SeoulKV4Index:
   Decode derives the aligned request length from the count. A separate
   table holds one D/4-byte prefix per retrieval token. Blocks start on
   absolute token IDs divisible by four. Rows outside the retrieval range
-  in the first and last blocks are zero. The NCRISC reader gathers a block
-  once per consecutive run on a worker and copies selected rows into CB25.
+  in the first and last blocks are zero. Stage 1.5 splits posting ownership
+  checks between BRISC and NCRISC when the per-worker posting bound fits
+  half of the bitmap exchange buffer. Larger bounds use the original
+  ingest scratch. Both cases preserve Fine order.
+
+  Once the worker's token IDs are ready, NCRISC and BRISC start reading
+  the upper two bits on opposite NoCs. NCRISC reads even 32-key tiles
+  and BRISC reads odd tiles, starting with tiles 0 and 1. A worker with
+  at most one tile only needs NCRISC. Each consecutive run in a four-row
+  block needs one read, even across a tile boundary. The RISC that starts
+  the run copies all its rows. NCRISC publishes the tiles in order on CB25.
   On device, Q scaling uses 64 pages of 256 bytes. Each page contains
   four query rows of a 16-column face. Query preparation scatters those
   pages into its existing tile buffers while computing query norms.
