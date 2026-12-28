@@ -22,6 +22,7 @@ class FineCB(IntEnum):
     ROW_SCRATCH = 9
     UPPER_JOB = 10
     UPPER_DONE = 11
+    SCORE_ROUTE = 12
     SCORE_TILES = 16
     HEAD_ROWS = 18
     LOCAL_SCORE_TILES = 19
@@ -69,6 +70,16 @@ def fine_abi(role, *, select=True, dynamic=False, dual_risc=False, direct_rows=F
             rt = rt.then(SELECT_READER_TAIL)
         if dynamic:
             rt = rt.then(WORKER_TAIL)
+        if direct_rows:
+            rt = rt.then(
+                layout(
+                    "slot",
+                    Field("all_ids", 4),
+                    Field("all_lower", 4),
+                    Field("all_tables", 4),
+                    Field("all_query", 4),
+                )
+            )
         ct = CompileABI(
             (
                 layout("capacity", "score", "chunks")
@@ -92,6 +103,8 @@ def fine_abi(role, *, select=True, dynamic=False, dual_risc=False, direct_rows=F
             rt = rt.then(WORKER_TAIL)
         if dual_risc:
             rt = rt.then(layout("upper"))
+        if direct_rows:
+            rt = rt.then(layout(Field("all_upper", 4), Field("score_xy", 54)))
         ct = CompileABI(
             layout("n", "score", "total", "live", "p", "out", "max_local"),
             outputs + (("upper",) if dual_risc else ()),

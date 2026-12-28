@@ -223,6 +223,14 @@ per query head in Stage 1.6 with a local limit of 256 per shard, and 100 final
 retrieval keys per query head. These budgets and the kernel layouts are fixed.
 The index supplies `nprobe`, `lam`, and the sink and local ranges.
 
+For D=128, 192 and 256, Stage I Fine distributes scoring across both NoC
+groups on every query. Each worker reads all four Coarse survivor counts.
+The scheduler minimizes the largest number of 32-centroid tiles assigned to
+one worker. It keeps work within each group whenever that achieves the same
+maximum. In the full 108-worker layout, 21 to 45 workers can score one KV
+head. The original owners still select and merge the scores in the same
+order. This runs inside Fine without reading counts back to the host.
+
 For a static index, Stage 1.5 fills up to three complete 32-key tiles of
 the middle two bits for each of the 64 refinement readers. Both data movers
 on each of the 96 Stage 1.5 workers gather one tile at most. The readers

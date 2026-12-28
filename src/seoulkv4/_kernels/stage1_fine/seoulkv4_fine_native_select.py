@@ -643,6 +643,7 @@ def prepare(
     external_tags=None,
     worker_cb_bytes,
     direct_rows=False,
+    score_capacity=None,
 ):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
@@ -681,6 +682,8 @@ def prepare(
         tt.L1_MEMORY_CONFIG,
     )
     max_local = max(row[2] for row in shards)
+    if score_capacity is not None:
+        max_local = max(max_local, score_capacity)
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
     bitmap_pages = math.ceil(n / 512)
     bitmap_bytes = bitmap_pages * 64

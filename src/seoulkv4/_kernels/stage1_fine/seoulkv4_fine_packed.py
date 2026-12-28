@@ -8,6 +8,7 @@ expansion, no host dequantization, no GDDR intermediate in the scoring path.
 """
 
 from seoulkv4._kernels.stage1_fine.abi import FineCB as CB
+from seoulkv4._kernels.stage1_fine.score_routes import HOME, prepare_routes
 
 import os
 
@@ -33,6 +34,7 @@ def sources(
     cleanup_profile=None,
     head_dim=256,
     direct_rows=False,
+    score_workers=HOME,
 ):
     """Generate all roles from their explicit input and selection contract."""
     from seoulkv4._kernels.codegen import fine
@@ -66,7 +68,11 @@ def sources(
         head_dim=head_dim,
         direct_rows=direct_rows,
     )
-    return tuple(emit(**options) for emit in (fine.reader, fine.compute, fine.writer))
+    return (
+        fine.reader(**options, score_workers=score_workers),
+        fine.compute(**options),
+        fine.writer(**options),
+    )
 
 
 READER = r"""
@@ -327,6 +333,8 @@ def build(
     scratch_in_dram=False,
     capture_scores=True,
     read_noc=None,
+    slot=None,
+    routes=None,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     direct_rows = not capture_scores
@@ -468,6 +476,14 @@ def build(
             )
         )
     max_local = max(row[2] for row in shards)
+    if direct_rows:
+        if routes is None or slot is None or routes.workers[slot] != len(shards):
+            raise ValueError(
+                "live Fine requires matching score routes for every selector"
+            )
+        # Same ordered allocation prefix up through CB19 in all four groups.
+        assert routes.capacity >= max_local
+        max_local = routes.capacity
     if max_local * 72 + 45056 > 750000:
         raise ValueError(
             "packed Fine worker scratch exceeds conservative750k budget; use more workers"
@@ -520,6 +536,8 @@ def build(
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
+    if direct_rows:
+        cb_specs.append((CB.SCORE_ROUTE, tt.uint32, 64, 1))
     if shared_upper is not None:
         cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1 if plan.dim == 128 else 2))
     dual_reader = shared_upper is not None and select
@@ -564,6 +582,7 @@ def build(
             external_tags=external_tags,
             worker_cb_bytes=sum(page * count for _, _, page, count in cb_specs),
             direct_rows=direct_rows,
+            score_capacity=max_local,
         )
         cbs.extend(selection["cbs"])
         semaphores = selection["semaphores"]
@@ -579,10 +598,13 @@ def build(
         dual_risc=dual_reader,
         direct_rows=direct_rows,
         head_dim=plan.dim,
+        score_workers=routes.workers if direct_rows else HOME,
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
 
-    reader_rt, reader_ct = fine_abi("reader", select=select, dynamic=dynamic_external)
+    reader_rt, reader_ct = fine_abi(
+        "reader", select=select, dynamic=dynamic_external, direct_rows=direct_rows
+    )
     compute_rt, compute_ct = fine_abi("compute", select=select)
     writer_rt, writer_ct = fine_abi(
         "writer",
@@ -613,6 +635,16 @@ def build(
         worker_fields = (
             dict(worker=index, workers=len(shards)) if dynamic_external else {}
         )
+        if direct_rows:
+            scoring = routes.inputs
+            native_args["reader"].update(
+                slot=slot,
+                all_ids=scoring["ids"],
+                all_lower=scoring["lower"],
+                all_tables=scoring["tables"],
+                all_query=scoring["query"],
+            )
+            native_args["writer"].update(all_upper=scoring["upper"], score_xy=routes.xy)
         kernel(
             reader_source,
             reader_ct.pack(
@@ -742,6 +774,18 @@ def build_all(
         raise ValueError("one shared Coarse upper tensor per Fine cell required")
     if external_queries is not None and len(external_queries) != len(cells):
         raise ValueError("one external query tensor per Fine cell required")
+    routes = None
+    if not capture_scores:
+        routes = prepare_routes(
+            tt,
+            device,
+            cells,
+            groups,
+            shared_upper,
+            external_tags,
+            external_queries,
+            static_buffers,
+        )
     states = [
         build(
             tt,
@@ -760,9 +804,10 @@ def build_all(
             static_buffers=None if static_buffers is None else static_buffers[index],
             scratch_in_dram=scratch_in_dram,
             capture_scores=capture_scores,
-            # Route the lower-plane gather by KV slot. The BRISC serving
-            # upper-plane requests stays on the opposite NoC for that slot.
+            # Physical NoCs stay with the selector even when its score input moves.
             read_noc=tt.NOC.NOC_0 if index * 2 < len(groups) else tt.NOC.NOC_1,
+            slot=index,
+            routes=routes,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

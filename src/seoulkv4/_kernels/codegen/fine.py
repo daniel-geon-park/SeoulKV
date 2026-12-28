@@ -13,6 +13,7 @@ from seoulkv4._kernels.common.cb_layout import cpp_defines
 
 from seoulkv4._kernels.codegen.preprocessor import profile_defines
 from seoulkv4._kernels.stage1_fine.abi import fine_defines
+from seoulkv4._kernels.stage1_fine.score_routes import HOME, schedule
 
 
 def reader(
@@ -25,6 +26,7 @@ def reader(
     profile,
     direct_rows=False,
     head_dim=256,
+    score_workers=HOME,
 ):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
@@ -56,7 +58,13 @@ def reader(
         + semaphore_defines(SEM)
         + GATHER
         + DIRECTORY_DEFINES
-        + fine_defines("reader", select=select, dynamic=dynamic, dual_risc=dual_risc)
+        + fine_defines(
+            "reader",
+            select=select,
+            dynamic=dynamic,
+            dual_risc=dual_risc,
+            direct_rows=direct_rows,
+        )
         + profile_defines(
             profile=profile,
             select=select,
@@ -70,6 +78,9 @@ def reader(
 #include "tools/profiler/kernel_profiler.hpp"
 #endif
 #include "api/dataflow/dataflow_api.h"
+"""
+            + (schedule(score_workers) if direct_rows else "")
+            + r"""
 #if SKV4_PROFILE_PACKED_CLOCKS
 // fine-ingest-meter-v1
 inline __attribute__((always_inline)) uint32_t skv_tick() {
@@ -170,6 +181,7 @@ void kernel_main() {
 #endif
 #endif
     PlaneGather<SKV4_PLANE, SKV4_FINE_BLOCK_ROWS, 64> gather(get_write_ptr(SKV4_CB_ROW_SCRATCH));
+#if !SKV4_CODEGEN_DIRECT_ROWS
     const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), gather.block_bytes);
     const auto tables = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_TABLES), 64);
 #if SKV4_CODEGEN_SELECT
@@ -182,6 +194,7 @@ void kernel_main() {
     const auto ids = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_RT_IDS), 64);
 #endif
     const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_RT_QUERY), 2048);
+#endif
     const uint32_t ip = get_write_ptr(SKV4_CB_SELECTED_TAGS);
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
@@ -204,8 +217,36 @@ void kernel_main() {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
-    // Program C writes total live count in the first word. Every RISC derives
-    // the same 32-entry partition; no host count or per-worker control DMA.
+#if SKV4_CODEGEN_DIRECT_ROWS
+    // Only tail lanes can move. Fetch just the remote counts elsewhere.
+    // The chosen directory and its masks expire before CB6 holds scales.
+    const uint32_t lane = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER);
+    const uint32_t slot = get_arg_val<uint32_t>(SKV4_ARG_RT_SLOT);
+    constexpr uint32_t bytes = SKV4_DIRECTORY_WORDS * 4;
+#pragma GCC unroll 4
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto source = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_IDS+i), 4096);
+        noc_async_read(source.get_noc_addr(0), meta + i*bytes,
+                       i == slot || lane >= min_workers ? bytes : 64);
+    }
+    noc_async_read_barrier();
+    auto all = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta);
+    auto hdr = all + slot * SKV4_DIRECTORY_WORDS;
+    const uint32_t selector_live = hdr[0];
+    const uint32_t selector_chunks = (selector_live + 31) / 32;
+    auto tiles = [&](uint32_t i) { return (all[i*SKV4_DIRECTORY_WORDS]+31)/32; };
+    const auto plan = score_plan(tiles(0), tiles(1), tiles(2), tiles(3), slot, lane);
+    const uint32_t own = plan.own, score_slot = plan.slot;
+    const uint32_t WORKER = plan.rank, WORKERS = plan.workers;
+    const uint32_t directory_addr = meta + score_slot*bytes;
+    auto directory = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(directory_addr);
+    const auto ids = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_IDS+score_slot), 4096);
+    const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_LOWER+score_slot), gather.block_bytes);
+    const auto tables = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_TABLES+score_slot), 64);
+    const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_QUERY+score_slot), 2048);
+    const uint32_t TOTAL_LIVE = directory[0];
+    const uint32_t TOTAL_CHUNKS = (TOTAL_LIVE + 31) / 32;
+#else
     const uint32_t directory_addr = meta;
     auto directory = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(directory_addr);
     noc_async_read(ids.get_noc_addr(0), directory_addr, SKV4_DIRECTORY_WORDS * 4);
@@ -214,6 +255,7 @@ void kernel_main() {
     const uint32_t TOTAL_CHUNKS = (TOTAL_LIVE + 31) / 32;
     const uint32_t WORKER = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKER);
     const uint32_t WORKERS = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
+#endif
     const uint32_t FIRST_CHUNK = TOTAL_CHUNKS * WORKER / WORKERS;
     const uint32_t END_CHUNK = TOTAL_CHUNKS * (WORKER + 1) / WORKERS;
     const uint32_t FIRST = FIRST_CHUNK * 32;
@@ -223,8 +265,32 @@ void kernel_main() {
         ? (TOTAL_LIVE - FIRST < LOCAL_PADDED ? TOTAL_LIVE - FIRST : LOCAL_PADDED)
         : 0;
     const uint32_t COHORT = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT);
+#if SKV4_CODEGEN_DIRECT_ROWS
+    // Release BRISC before enumeration posts any upper-plane jobs.
+    cb_reserve_back(SKV4_CB_SCORE_ROUTE, 1);
+    auto route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_SCORE_ROUTE));
+    route[0] = selector_live;
+    route[1] = hdr[3];
+    route[2] = FIRST_CHUNK;
+    route[3] = END_CHUNK;
+    route[4] = TOTAL_CHUNKS;
+    route[5] = WORKER;
+    route[6] = WORKERS;
+    route[7] = home_count(score_slot) / 4;
+    route[8] = score_slot;
+    __sync_synchronize();
+    cb_push_back(SKV4_CB_SCORE_ROUTE, 1);
+#if SKV4_PROFILE_PACKED_CLOCKS
+    const uint32_t assignment = (slot<<28) | (lane<<23) | (score_slot<<21) | (WORKER<<15) | (WORKERS<<9) | CHUNKS;
+    DeviceTimestampedData("FN_CROSS", assignment);
+#endif
+    const uint32_t groups = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORTS);
+    const uint32_t COHORT_FIRST_CHUNK = selector_chunks * COHORT / groups;
+    const uint32_t COHORT_END_CHUNK = selector_chunks * (COHORT + 1) / groups;
+#else
     const uint32_t COHORT_FIRST_CHUNK = TOTAL_CHUNKS * (COHORT * 4) / WORKERS;
     const uint32_t COHORT_END_CHUNK = TOTAL_CHUNKS * ((COHORT + 1) * 4) / WORKERS;
+#endif
     const uint32_t COHORT_BASE = COHORT_FIRST_CHUNK * 32;
     const uint32_t COHORT_WIDTH = (COHORT_END_CHUNK - COHORT_FIRST_CHUNK) * 32;
 #endif
@@ -1040,8 +1106,15 @@ void kernel_main() {
     const uint32_t chunks = (width + 511) / 512;
     cb_reserve_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
     // TopK-XL receives the exact active tail and supplies its own -inf padding.
+#if SKV4_CODEGEN_DIRECT_ROWS
+    // Count rational intersections, even if floor rounding empties a run.
+    const uint32_t arrivals = ((cohort + 1) * own + cohorts - 1) / cohorts - cohort * own / cohorts;
+    noc_semaphore_wait_min(
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), arrivals);
+#else
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 4);
+#endif
     cb_push_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
     for (uint32_t level = 0, stride = 1; stride < cohorts; ++level, stride *= 2) {
         if (cohort % (2 * stride)) break;
@@ -1103,7 +1176,7 @@ def compute(
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
         + kernel_layout(head_dim)
-        + cpp_defines(CB)
+        + cpp_defines(i for i in CB if i != CB.SCORE_ROUTE)
         + semaphore_defines(SEM)
         + COMPACT_PLANE
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
@@ -1832,13 +1905,7 @@ void kernel_main() {
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_DUAL_RISC
     constexpr auto ua = TensorAccessorArgs<ha.next_compile_time_args_offset()>();
-#if SKV4_CODEGEN_EXTERNAL_TAGS
-#if SKV4_CODEGEN_DYNAMIC
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
-#else
-    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
-#endif
-#else
+#if !SKV4_CODEGEN_DIRECT_ROWS
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
 #endif
 #endif
@@ -1870,6 +1937,18 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(SKV4_CB_SELECTOR_SCRATCH);
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
+#if SKV4_CODEGEN_DIRECT_ROWS
+    cb_wait_front(SKV4_CB_SCORE_ROUTE, 1);
+    auto route = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE_ROUTE));
+    const uint32_t LIVE = route[0], remap_base = route[1];
+    const uint32_t FIRST_CHUNK = route[2], END_CHUNK = route[3], TOTAL_CHUNKS = route[4];
+    const uint32_t WORKER = route[5], WORKERS = route[6], groups = route[7];
+    const uint32_t score_slot = route[8];
+    cb_pop_front(SKV4_CB_SCORE_ROUTE, 1);
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_UPPER+score_slot), 16 * SKV4_DIM);
+    const uint32_t N = (END_CHUNK - FIRST_CHUNK) * 32;
+    const uint32_t TOTAL = (LIVE + 31) & ~31u;
+#else
     // Read only the count header first. Writer independently derives the
     // same chunk partition as NCRISC, so no RISC-to-RISC control message.
     noc_async_read(tags.get_noc_addr(0), scratch, 64);
@@ -1886,6 +1965,7 @@ void kernel_main() {
     const uint32_t N = (END_CHUNK - FIRST_CHUNK) * 32;
     const uint32_t TOTAL = TOTAL_CHUNKS * 32;
     const uint32_t base = TOTAL_CHUNKS * (cohort * 4) / WORKERS * 32;
+#endif
 #endif
 #endif
 #if SKV4_CODEGEN_DYNAMIC
@@ -2076,6 +2156,50 @@ void kernel_main() {
 #endif
 #endif
 #if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_DIRECT_ROWS
+    // Route contiguous score runs to the original cohort and K512 lane.
+    // Static intervals can touch two cohorts. A rounded-empty intersection
+    // must still notify every destination once for the fixed fan-in.
+    const uint32_t group0 = WORKER * groups / WORKERS;
+    const uint32_t last = ((WORKER + 1) * groups - 1) / WORKERS;
+    const uint32_t destinations = last + 1 - group0;
+    // Fixed XY stride even when a short codebook needs fewer cohorts.
+    const uint32_t xy_base = SKV4_ARG_RT_SCORE_XY + score_slot * 14 + group0 * 2;
+    auto score_xy = [&](uint32_t i) {
+        const uint32_t pair = get_arg_val<uint32_t>(xy_base + i / 2);
+        return (pair >> (16 * (i & 1))) & 65535;
+    };
+    uint32_t begin = FIRST_CHUNK;
+    uint32_t group_start = TOTAL_CHUNKS * group0 / groups;
+    for (uint32_t d = 0; d < destinations; ++d) {
+        const uint32_t end = d+1 == destinations
+            ? END_CHUNK : TOTAL_CHUNKS * (group0+1) / groups;
+        for (uint32_t h = 0; h < 4; ++h) {
+            const uint32_t xy = score_xy(d * 4 + h);
+            uint32_t src = rows_addr + h * N * 2 + (begin - FIRST_CHUNK) * 64;
+            uint32_t offset = begin - group_start;
+            uint32_t left = end - begin;
+            while (left) {
+                const uint32_t slot = offset & 15;
+                const uint32_t take = left < 16 - slot ? left : 16 - slot;
+                const uint32_t dst = get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES)
+                    + (offset >> 4) * 2048 + slot * 64;
+                noc_async_write(src, get_noc_addr(xy & 255, xy >> 8, dst), take * 64);
+                src += take * 64;
+                offset += take;
+                left -= take;
+            }
+        }
+        group_start = begin = end;
+    }
+    noc_async_write_barrier();
+    cb_pop_front(SKV4_CB_HEAD_ROWS, 1);
+    for (uint32_t i = 0; i < destinations * 4; ++i) {
+        const uint32_t xy = score_xy(i);
+        noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8,
+            get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 1);
+    }
+#else
     for (uint32_t h = 0; h < 4; ++h) {
         const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS + h * 2);
         const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS_Y + h * 2);
@@ -2103,10 +2227,12 @@ void kernel_main() {
     for (uint32_t h = 0; h < 4; ++h) {
         noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS + h * 2),
             get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT_PEERS_Y + h * 2), get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 1);
+    }
+#endif
 #else
         cb_pop_front(CB, TILES);
-#endif
     }
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_CODEGEN_SELECT
     }
