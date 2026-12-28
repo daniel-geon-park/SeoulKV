@@ -1200,7 +1200,7 @@ __attribute__((noinline,noclone)) void expand_eight_planes() {
             .mode<sfpi::DataLayout::U32>());
         const sfpi::vUInt hi = compact_plane(sfpi::dst_reg[face * 16 + 8 + v]
             .mode<sfpi::DataLayout::U32>());
-        #pragma GCC unroll 1
+        #pragma GCC unroll 16
         for (uint32_t output = 0; output < 2*SKV4_TILES; ++output) {
             const uint32_t plane = output / 2, half = output % 2;
             const int shift = -int(4 * plane + 2 * half);
