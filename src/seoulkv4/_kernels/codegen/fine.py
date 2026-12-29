@@ -836,6 +836,21 @@ void kernel_main() {
         skv_sum_FP_R_TAIL_ZERO+=skv_tick()-tp_FP_R_TAIL_ZERO;
         uint32_t tp_FP_R_PLANES_FETCH=skv_tick();
 #endif
+#if SKV4_CODEGEN_SHARED_UPPER
+#if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_DUAL_RISC
+        // The tail clear is fenced. Give BRISC the upper faces before
+        // issuing this tile's lower reads into the disjoint gather ring.
+        cb_reserve_back(SKV4_CB_UPPER_JOB, 1);
+        auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_JOB));
+        job[0] = tile;
+        job[1] = chunk;
+        job[2] = LIVE - chunk * 32 < 32 ? LIVE - chunk * 32 : 32;
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_UPPER_JOB, 1);
+#endif
+#endif
+#endif
         for (uint32_t row = 0; row < 32 && chunk * 32 + row < LIVE; ++row) {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
@@ -943,16 +958,7 @@ void kernel_main() {
         }
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
-#if SKV4_CODEGEN_DUAL_RISC
-    // Zeroed tail and the descriptor must drain before BRISC sees the job.
-    cb_reserve_back(SKV4_CB_UPPER_JOB, 1);
-    auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_JOB));
-    job[0] = tile;
-    job[1] = chunk;
-    job[2] = LIVE - chunk * 32 < 32 ? LIVE - chunk * 32 : 32;
-    __sync_synchronize();
-    cb_push_back(SKV4_CB_UPPER_JOB, 1);
-#else
+#if !SKV4_CODEGEN_DUAL_RISC
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_FETCH_GROUP
             }
