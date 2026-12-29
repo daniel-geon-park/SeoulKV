@@ -197,20 +197,21 @@ void kernel_main() {
         if (cohort + stride >= cohorts) continue;
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_FRONTIER_LEVEL_0 + level)), 1);
-        cb_reserve_back(SKV4_CB_MERGE_VALUES, 1);
 #if SKV4_CODEGEN_DEBUG_HEADS
+        cb_reserve_back(SKV4_CB_MERGE_VALUES, 1);
         cb_reserve_back(SKV4_CB_MERGE_INDICES, 1);
         const uint32_t src = get_write_ptr(SKV4_CB_PEER_FRONTIERS) + level * 3072;
         noc_async_read(get_noc_addr(src), get_write_ptr(SKV4_CB_MERGE_VALUES), 1024);
         noc_async_read(get_noc_addr(src + 1024), get_write_ptr(SKV4_CB_MERGE_INDICES), 2048);
-#else
-        const uint32_t src = get_write_ptr(SKV4_CB_PEER_FRONTIERS) + level * 2048;
-        noc_async_read(get_noc_addr(src), get_write_ptr(SKV4_CB_MERGE_VALUES), 2048);
-#endif
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_MERGE_VALUES, 1);
-#if SKV4_CODEGEN_DEBUG_HEADS
         cb_push_back(SKV4_CB_MERGE_INDICES, 1);
+#else
+        // Incoming levels form a contiguous prefix. The child's write
+        // barrier precedes its ready signal. Each 2 KiB page has one
+        // writer and survives until this program ends.
+        cb_reserve_back(SKV4_CB_PEER_FRONTIERS, 1);
+        cb_push_back(SKV4_CB_PEER_FRONTIERS, 1);
 #endif
 #endif
     }
@@ -333,6 +334,29 @@ uint32_t skv_sum_CO_C_TREE;
 #endif
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+#if !SKV4_CODEGEN_DEBUG_HEADS
+// Only the score-only K512 network has zero low halves throughout.
+// The debug sorter uses those bits for indices and keeps the full LLK path.
+template <int offset>
+inline void transpose_coarse_bf16() {
+    TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2b::MOV_4_ROWS, offset);
+    TTI_MOVD2B(0, 20, ADDR_MOD_7, p_movd2b::MOV_4_ROWS, offset + 4);
+    TTI_MOVD2B(0, 24, ADDR_MOD_7, p_movd2b::MOV_4_ROWS, offset + 8);
+    TTI_MOVD2B(0, 28, ADDR_MOD_7, p_movd2b::MOV_4_ROWS, offset + 12);
+    TTI_TRNSPSRCB;
+    TTI_MOVB2D(0, 16, ADDR_MOD_7, p_movb2d::MOV_4_ROWS, offset);
+    TTI_MOVB2D(0, 20, ADDR_MOD_7, p_movb2d::MOV_4_ROWS, offset + 4);
+    TTI_MOVB2D(0, 24, ADDR_MOD_7, p_movb2d::MOV_4_ROWS, offset + 8);
+    TTI_MOVB2D(0, 28, ADDR_MOD_7, p_movb2d::MOV_4_ROWS, offset + 12);
+}
+// v0.77 Blackhole fused K512 invokes this inside its transpose CFG block.
+template <>
+inline void transpose_N_faces<2, true, 256, false>() {
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
+    transpose_coarse_bf16<0>();
+    transpose_coarse_bf16<16>();
+}
+#endif
 // Compare the exact BF16 bits, including signed zeros, using the same
 // monotone unsigned ordering as the selector. The bias makes bit 16 the
 // inclusive comparison result for each halfword, with no cross-lane carry.
@@ -719,23 +743,11 @@ void kernel_main() {
     uint32_t tp_CO_C_LOCAL_TOPK=skv_tick();
 #endif
     topk_xl_separate_indices_row_major_init_static<0, 0>();
-#endif
     fine_sort_chunk(0, chunks == 1 ? tail : 512, false);
-#if SKV4_CODEGEN_DEBUG_HEADS
     if (chunks == 1) {
         topk_xl_init<512, false>();
         topk_xl_rebuild<512, false>(0, false);
-#else
-    for (uint32_t chunk = 1; chunk < chunks; ++chunk) {
-        fine_sort_chunk(1, chunk + 1 == chunks ? tail : 512, true);
-        // K512 local sort leaves the fused merge MOP and address mods live.
-        topk_xl_merge<512, true>(0);
-        topk_xl_rebuild<512, true>(0, false);
-#endif
-#endif
     }
-#if SKV4_CODEGEN_SELECT
-#if SKV4_CODEGEN_DEBUG_HEADS
     for (uint32_t chunk = 1; chunk < chunks; ++chunk) {
         fine_sort_chunk(2, chunk + 1 == chunks ? tail : 512, true);
         topk_xl_init<512, false>();
@@ -746,6 +758,39 @@ void kernel_main() {
     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
         DST_SYNC_MODE, DST_ACCUM_MODE, global_positions, 0,
         VectorMode::None, get_arg_val<uint32_t>(SKV4_ARG_RT_BASE)));
+#else
+    const bool leaf = cohort && ((cohort & 1u) || cohort + 1 >= cohorts);
+    // All score pages are ready together. Amortize both copy and sort
+    // configuration over the eight FP32 Dst slots. Keep the previous
+    // descending frontier live in slot zero on subsequent batches.
+    cb_wait_front(SKV4_CB_LOCAL_SCORE_TILES, chunks);
+    for (uint32_t first = 0; first < chunks;) {
+        const uint32_t start = first ? 1 : 0;
+        const uint32_t count = chunks - first < 8 - start ? chunks - first : 8 - start;
+        const uint32_t last = start + count - 1;
+        topk_xl_copy_tile_init(SKV4_CB_LOCAL_SCORE_TILES);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t block = first + i;
+            topk_xl_copy_tile<512>(SKV4_CB_LOCAL_SCORE_TILES, start + i,
+                                   block, block + 1 == chunks ? tail : 512);
+        }
+        topk_xl_init<512, true>();
+        // Fold right to left. A fresh descending left run always
+        // meets the preceding ascending result immediately to its right.
+        const bool send = leaf && first + count == chunks;
+        #pragma GCC unroll 1
+        for (uint32_t i = last + 1; i != 0; --i) {
+            const uint32_t dst = i - 1;
+            if (dst >= start)
+                topk_xl_local_sort<512>(dst, dst == last && (dst != 0 || send));
+            if (dst != last) {
+                topk_xl_merge<512, true>(dst);
+                topk_xl_rebuild<512, true>(dst, dst != 0 || send);
+            }
+        }
+        first += count;
+    }
+    cb_pop_front(SKV4_CB_LOCAL_SCORE_TILES, chunks);
 #endif
 #if SKV4_PROFILE
     skv_sum_CO_C_LOCAL_TOPK+=skv_tick()-tp_CO_C_LOCAL_TOPK;
@@ -757,16 +802,10 @@ void kernel_main() {
 #if SKV4_CODEGEN_DEBUG_HEADS
         // Keep our own frontier in Dst. Only the child's paired native packet
         // crosses NoC; no parent pack/reimport at intermediate levels.
-#endif
         cb_wait_front(SKV4_CB_MERGE_VALUES, 1);
         topk_xl_copy_tile_init(SKV4_CB_MERGE_VALUES);
-#if SKV4_CODEGEN_DEBUG_HEADS
         topk_xl_copy_tile<512>(SKV4_CB_MERGE_VALUES, 2, 0, 512);
-#else
-        topk_xl_copy_tile<512>(SKV4_CB_MERGE_VALUES, 1, 0, 512);
-#endif
         cb_pop_front(SKV4_CB_MERGE_VALUES, 1);
-#if SKV4_CODEGEN_DEBUG_HEADS
         cb_wait_front(SKV4_CB_MERGE_INDICES, 1);
         topk_xl_copy_tile_init(SKV4_CB_MERGE_INDICES);
         topk_xl_copy_tile<512>(SKV4_CB_MERGE_INDICES, 3, 0, 512);
@@ -776,10 +815,16 @@ void kernel_main() {
         topk_xl_merge<512, false>(0);
         topk_xl_rebuild<512, false>(0, false);
 #else
+        cb_wait_front(SKV4_CB_PEER_FRONTIERS, 1);
+        topk_xl_copy_tile_init(SKV4_CB_PEER_FRONTIERS);
+        topk_xl_copy_tile<512>(SKV4_CB_PEER_FRONTIERS, 1, 0, 512);
+        cb_pop_front(SKV4_CB_PEER_FRONTIERS, 1);
         topk_xl_init<512, true>();
-        topk_xl_rebuild<512, true>(1, true);
+        // A non-root parent sends after this step if it cannot receive
+        // another child at twice the current stride.
+        const bool send = cohort && ((cohort & (2 * stride)) || cohort + 2 * stride >= cohorts);
         topk_xl_merge<512, true>(0);
-        topk_xl_rebuild<512, true>(0, false);
+        topk_xl_rebuild<512, true>(0, send);
 #endif
     }
 #if SKV4_PROFILE
@@ -841,8 +886,8 @@ void kernel_main() {
     DeviceTimestampedData("SKVA_CO_C_LOCAL_TOPK",skv_sum_CO_C_LOCAL_TOPK);
     DeviceTimestampedData("SKVA_CO_C_TREE",skv_sum_CO_C_TREE);
 #endif
-}
 #endif
+}
 """
         )
     )

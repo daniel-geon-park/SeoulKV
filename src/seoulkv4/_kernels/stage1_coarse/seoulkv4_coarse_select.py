@@ -56,8 +56,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         if debug_heads
         else [
             (CB.FRONTIER_VALUES, tt.uint32, 4096, 1),
-            (CB.PEER_FRONTIERS, tt.uint8, 2048, 3),
-            (CB.MERGE_VALUES, tt.uint32, 4096, 1),
+            (CB.PEER_FRONTIERS, tt.uint32, 2048, 3),
         ]
     )
     specs = [
