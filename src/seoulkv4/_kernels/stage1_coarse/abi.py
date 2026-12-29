@@ -22,6 +22,7 @@ class CoarseCB(IntEnum):
     DECODED_KEYS = 1
     UPPER_WORDS = 2
     MASK_WORDS = 3
+    NORMS = 4
     PACKED_UPPER = 5
     METADATA = 6
     LOWER_SCORE_TILES = 16

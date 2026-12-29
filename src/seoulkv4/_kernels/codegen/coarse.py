@@ -126,11 +126,15 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_METADATA, 1);
     const uint32_t table = get_write_ptr(SKV4_CB_METADATA);
+    // Two 12-chunk batches per tile. A 64B norm page fills two face rows.
+    const uint32_t pages = (CHUNKS + 23) / 24;
+    cb_reserve_back(SKV4_CB_NORMS, pages);
+    const uint32_t norms = get_write_ptr(SKV4_CB_NORMS);
     for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
         noc_async_read(scales.get_noc_addr(first_chunk + chunk),
                        table + chunk * 64, 64);
         noc_async_read(residual.get_noc_addr(first_chunk + chunk),
-                       table + CHUNKS * 64 + chunk * 64, 64);
+                       norms + (chunk / 24) * 2048 + (chunk % 24) * 64, 64);
     }
 #if SKV4_CODEGEN_WAIT_QUERY
     // The producer publishes both disjoint Q halves and norm/sum before
@@ -138,7 +142,7 @@ void kernel_main() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_semaphore(SKV4_SEM_QUERY_READY)), 1);
 #endif
-    noc_async_read(qnorm.get_noc_addr(0), table + CHUNKS * 128, 64);
+    noc_async_read(qnorm.get_noc_addr(0), table + CHUNKS * 64, 64);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_end_CO_R_METADATA=skv_tick(); skv_valid_CO_R_METADATA=true;
@@ -151,6 +155,7 @@ void kernel_main() {
         noc_async_read(query.get_noc_addr(tile),
                        get_write_ptr(SKV4_CB_QUERY) + tile * 2048, 2048);
     noc_async_read_barrier();
+    cb_push_back(SKV4_CB_NORMS, pages);
     cb_push_back(SKV4_CB_METADATA, 1);
     cb_push_back(SKV4_CB_QUERY, SKV4_TILES);
 #if SKV4_CODEGEN_SELECT
@@ -425,9 +430,23 @@ inline void expand_native_pair() {
 }
 
 inline void coarse_scale_interval(
-    uint32_t scale_address, uint32_t norm_address, uint32_t qnorm_address) {
+    uint32_t scale_address, uint32_t row, uint32_t qnorm_address) {
     const auto scale_words = reinterpret_cast<const uint32_t*>(scale_address);
-    const auto norms = reinterpret_cast<const uint16_t*>(norm_address);
+    // Dst4 holds a BF16 tile in face order. Each parity vector covers
+    // two chunks, each with two 16-centroid faces. Replicate those four
+    // subvectors across heads in Dst5 before loading the query registers.
+    if ((row & 1u) == 0) {
+        #pragma GCC unroll 2
+        for (uint32_t p = 0; p < 2; ++p) {
+            sfpi::vFloat a = sfpi::dst_reg[128 + row + p];
+            sfpi::vFloat b = a, c = a, d = a;
+            sfpi::subvec_transp(a, b, c, d);
+            sfpi::dst_reg[160 + p] = a;
+            sfpi::dst_reg[162 + p] = b;
+            sfpi::dst_reg[164 + p] = c;
+            sfpi::dst_reg[166 + p] = d;
+        }
+    }
     // One 8-lane subvector per query head. Transpose four uniform
     // registers so each subvector contains its own head's FP32 word.
     const auto qnorms = reinterpret_cast<const uint32_t*>(qnorm_address);
@@ -448,23 +467,9 @@ inline void coarse_scale_interval(
     // SFPU pass clearing data that never crosses the compute/writer ABI.
     #pragma GCC unroll 2
     for (uint32_t face = 0; face < 2; ++face) {
-        // Even/odd columns share the same lane predicate. Select their u16
-        // norms together, without predicated runtime-u32 SFPI immediates.
-        sfpi::vUInt even = uint32_t(norms[face * 16]);
-        sfpi::vUInt odd = uint32_t(norms[face * 16 + 1]);
-        // Constant lane thresholds avoid rebuilding seven dynamic predicates.
-        #pragma GCC unroll 7
-        for (uint32_t column = 1; column < 8; ++column) {
-            v_if ((sfpi::vConstTileId & 15) >= int32_t(2 * column)) {
-                even = uint32_t(norms[face * 16 + 2 * column]);
-                odd = uint32_t(norms[face * 16 + 2 * column + 1]);
-            } v_endif;
-        }
         #pragma GCC unroll 2
         for (uint32_t parity = 0; parity < 2; ++parity) {
-            sfpi::vUInt nw = even;
-            if (parity) nw = odd;
-            sfpi::vFloat norm = sfpi::as<sfpi::vFloat>(sfpi::shft(nw, 16));
+            sfpi::vFloat norm = sfpi::dst_reg[160 + 4 * (row & 1u) + 2 * face + parity];
             sfpi::vFloat margin = qn * norm;
             sfpi::vFloat centered =
                 sfpi::dst_reg[face * 8 + parity] * 2.0f - correction;
@@ -495,6 +500,21 @@ inline void init_interval_pack(uint32_t row_elements) {
     });
 }
 #endif
+
+// Full-sync PACK normally clears all eight FP32 tiles. Between chunks,
+// clear only Dst0..3 and keep Dst4..5 live until the batch ends.
+inline void release_interval(bool last) {
+    if (last) {
+        tile_regs_release();
+    } else {
+        PACK({
+            static_assert(DST_SYNC_MODE == DstSync::SyncFull && DST_ACCUM_MODE);
+            TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK);
+            TTI_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, 0);
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        });
+    }
+}
 
 inline void expand_operand() {
     cb_reserve_back(SKV4_CB_DECODED_KEYS, SKV4_TILES);
@@ -542,6 +562,7 @@ void kernel_main() {
     compute_kernel_hw_startup(SKV4_CB_PACKED_UPPER,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
     uint32_t table_base = 0;
     cb_wait_front(SKV4_CB_METADATA,1);
+    cb_wait_front(SKV4_CB_NORMS, (N / 32 + 23) / 24);
     UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
         get_local_cb_interface(SKV4_CB_METADATA).fifo_rd_ptr << 4));
     MATH(table_base = mailbox_read(ckernel::ThreadId::UnpackThreadId));
@@ -583,6 +604,10 @@ void kernel_main() {
 #endif
             if constexpr(PHASE!=3) {
                 if constexpr(PHASE==2) {
+                    static_assert(SKV4_COARSE_OPERAND_BATCH == 12);
+                    tile_regs_acquire();
+                    copy_tile_to_dst_init_short_with_dt(SKV4_CB_PACKED_UPPER, SKV4_CB_NORMS);
+                    copy_tile(SKV4_CB_NORMS, first / 24, 4);
                     // Matrix maps Q -> SrcB, K -> SrcA, unlike tile-copy.
                     reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
@@ -611,7 +636,7 @@ void kernel_main() {
                         cb_reserve_back(SKV4_CB_LOWER_SCORE_TILES,1);
                         cb_reserve_back(SKV4_CB_UPPER_SCORE_TILES,1);
 #endif
-                        tile_regs_acquire();
+                        if(local != 0) tile_regs_acquire();
                         if(chunk==0) {
                             // TopK-XL's first FPU output needs explicit clearing.
                             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
@@ -633,8 +658,7 @@ void kernel_main() {
                         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                             DST_ACCUM_MODE,coarse_scale_interval,0,VectorMode::None,
                             table_base + chunk * 64,
-                            table_base + N * 2 + chunk * 64,
-                            table_base + N * 4));
+                            chunk % 24, table_base + N * 2));
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_INTERVAL+=skv_tick()-tp_CO_C_INTERVAL;
@@ -645,11 +669,11 @@ void kernel_main() {
 #if SKV4_CODEGEN_SELECT
                         pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk, 0);
                         pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk, 1);
-                        tile_regs_release();
+                        release_interval(local+1==count);
 #else
                         pack_tile(0,SKV4_CB_LOWER_SCORE_TILES);
                         pack_tile(1,SKV4_CB_UPPER_SCORE_TILES);
-                        tile_regs_release(); cb_push_back(SKV4_CB_LOWER_SCORE_TILES,1); cb_push_back(SKV4_CB_UPPER_SCORE_TILES,1);
+                        release_interval(local+1==count); cb_push_back(SKV4_CB_LOWER_SCORE_TILES,1); cb_push_back(SKV4_CB_UPPER_SCORE_TILES,1);
 #endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -671,6 +695,7 @@ void kernel_main() {
 #endif
 #endif
     cb_pop_front(SKV4_CB_QUERY, SKV4_TILES); cb_pop_front(SKV4_CB_METADATA,1);
+    cb_pop_front(SKV4_CB_NORMS, (N / 32 + 23) / 24);
 #if SKV4_CODEGEN_SELECT
     cb_push_back(SKV4_CB_LOWER_INTERVALS, 1);
     cb_push_back(SKV4_CB_UPPER_INTERVALS, 1);
