@@ -386,12 +386,13 @@ void kernel_main() {
     auto cq = reinterpret_cast<uint16_t*>(scratch);
     auto nq = reinterpret_cast<uint32_t*>(scratch + 5 * SKV4_QP_PACKET_BYTES);
     auto raw = reinterpret_cast<const uint16_t*>(get_read_ptr(SKV4_CB_RAW_QUERY));
-    for (uint32_t h = 0; h < 4; ++h) {
-        for (uint32_t c = 0; c < SKV4_DIM / SKV4_QP_WRITERS; ++c) {
-            const uint32_t src = worker * (SKV4_DIM / SKV4_QP_WRITERS) + c;
-            const uint32_t off = SKV4_QP_PRODUCT_OFFSET[c] + h * 16;
-            cq[off] = raw[h * 256 + SKV4_QP_COARSE_SOURCE[src]];
-        }
+    for (uint32_t c = 0; c < SKV4_DIM / SKV4_QP_WRITERS; ++c) {
+        const uint32_t src = worker * (SKV4_DIM / SKV4_QP_WRITERS) + c;
+        const uint32_t column = SKV4_QP_COARSE_SOURCE[src];
+        const uint32_t off = SKV4_QP_PRODUCT_OFFSET[c];
+        #pragma GCC unroll 4
+        for (uint32_t h = 0; h < 4; ++h)
+            cq[off + h * 16] = raw[h * 256 + column];
     }
     QP_END(W_EARLY_LAYOUT)
     QP_BEGIN(W_WAIT_NORM)
