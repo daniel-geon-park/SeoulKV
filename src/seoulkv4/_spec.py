@@ -9,6 +9,11 @@ FINE_BLOCK_ROWS = 8
 MIDDLE_BLOCK_ROWS = 4
 
 
+def dense_pages(count):
+    """Two consecutive dense keys share a page. TT buffers need at least one."""
+    return max(1, (count + 1) // 2)
+
+
 def fine_page_bytes(row_bytes):
     """One aligned block of consecutive centroid residuals per GDDR page."""
     return FINE_BLOCK_ROWS * row_bytes

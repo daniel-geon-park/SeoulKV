@@ -131,8 +131,29 @@ class SeoulKV4:
             ):
                 raise ValueError("expected a finite CPU BF16 [4,D] K/V row")
         tt = self._tt = _runtime._ttnn()
-        records = self._index._materialize(tt, self._device)["kv8"]
-        write_record(tt, self._device, records, k, v, position)
+        buffers = self._index._materialize(tt, self._device)
+        zones = self._index._zones
+        dense_row = zones.sink + position - zones.local_begin
+        write_record(
+            tt,
+            self._device,
+            buffers["kv8"],
+            buffers["dense_k"],
+            k,
+            v,
+            position,
+            dense_row,
+        )
+        # Keep an existing CPU archive mirror coherent without materializing
+        # one for TT-built indexes. Invalidate only cached diagnostic views.
+        if self._index._payload is not None:
+            from seoulkv4._payload import fp8_bytes
+
+            for name, row, data in (("kv8", position, v), ("dense_k", dense_row, k)):
+                self._index._payload[name].view(4, -1, k.shape[-1])[:, row].copy_(
+                    fp8_bytes(data)
+                )
+        self._index._inspection = None
         self._set_visible_length(position + 1)
 
     def _discard_failed_run(self, position):

@@ -9,7 +9,7 @@ layer-cache helper appends generated tokens to a dense tail.
 |---|---|
 | `SeoulKV4` | Manages the device workspace for one cache and runs the attention pipeline. |
 | `SeoulKV4Config` | Configures candidate capacity and optional diagnostics. |
-| `SeoulKV4Index` | Owns all static summaries, posting blocks, key planes and FP8 K/V. |
+| `SeoulKV4Index` | Owns all static summaries, posting blocks, key planes, FP8 V and dense FP8 K. |
 | `DecodeResult` | Exposes the native device outputs and an explicit CPU readback. |
 
 ### Head dimension
@@ -20,9 +20,21 @@ after loading a saved index. Versions 5–7 retain D=256. Starting with versions
 complete and device-built archives also support narrower heads.
 
 The persistent packed planes occupy D/4 bytes per two bits and D/2 bytes
-per four bits per row, before page alignment. Each FP8 [V,K] row uses 2D
-bytes. Some compute stages use padded 256-column workspaces. The logical
-attention scale is 1/√D and the output has exactly D coordinates.
+per four bits per row, before page alignment. All V rows and the dense K rows use
+separate FP8 tables. Each 2D-byte page contains two consecutive rows of
+the same table. V uses absolute positions. K stores the sink followed by
+the local window, including any reserved suffix. Each KV head has at least
+one K page. An unused half-page is zero-filled.
+
+Stage II publishes 128 slots for uint32 IDs followed by 128 unscaled BF16
+logits in a 768-byte packet per query head. Only 100 pairs are live.
+Attention computes dense QK in 128-token chunks while refinement runs,
+then gathers the 100 selected V rows and merges their scores into the same
+streaming softmax. Both parts use a scale of 1/√D. Padding in the final
+dense chunk and the last 28 retrieval lanes is masked independently.
+The output has exactly D coordinates. Retrieval scores use the 8-bit
+summary key, so outputs can differ from older releases even with the
+same selected IDs.
 
 On device, one GDDR page holds eight consecutive Fine centroid residuals
 (2D bytes) or four consecutive Stage 1.6 key residuals (D bytes). Each
@@ -49,8 +61,9 @@ finally:
 ```
 
 The first `run` initializes the engine. Later queries reuse it, including multiple
-queries at the same length. Each append writes four FP8 K/V records, advances the
-visible end by one, and leaves the prompt retrieval interval fixed. Final attention
+queries at the same length. Each append writes one FP8 V row and one dense
+FP8 K row per KV head. The visible end advances by one. The prompt retrieval
+interval stays fixed. Final attention
 includes the first 128 prompt tokens, the selected 100 per head, the last 256
 prompt tokens and all appended tokens. Padding never participates in softmax.
 Append and run are serialized on the same device queue. To detect skipped or
@@ -123,7 +136,7 @@ class SeoulKV4Index:
   tensors on the same single-board MeshDevice. They select the TT-Metal backend;
   omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
   rejected. Both paths construct all key planes, posting blocks, centroid
-  layouts, FP32 scales and FP8 `[V|K]` records. No original K/V is retained.
+  layouts, FP32 scales, FP8 V and dense FP8 K. No original K/V is retained.
   Each spill-2 posting stores only a pair of 32-bit IDs for the token and
   its other cluster. A list holds at most 64 entries including spill.
   The builder reserves the first 64 tokens per physical cluster in token ID
@@ -170,23 +183,25 @@ class SeoulKV4Index:
   count. Each execution checks that the key pool fits Stage 1.5 capacity and
   contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
   does not supply enough candidates; budgets are never silently reduced.
-- `dump(path)` saves a complete NPZ (Torch version 12, native version 13).
+- `dump(path)` saves a complete NPZ (Torch version 14, native version 15).
   Both formats record the head dimension and posting layout
   `spill2-cap64-u32-token4-v2`. The archive includes context, head order, zones,
-  centroid/posting summaries, key planes, scale tiles and quantized FP8 K/V.
+  centroid/posting summaries, key planes, scale tiles, FP8 values and dense FP8 keys.
   Payload arrays carry SHA-256 checksums. Queries, execution workspace and
   device addresses are excluded. Native export explicitly reads device buffers
   back; build and run never do a bulk readback. Original-K fingerprints may be
   absent in TT-built files; payload checksums are still mandatory. FP8 uses the pinned TT-Metal E4M3 codec:
   saturation at 448, input-subnormal flush to signed zero and nearest-even
   rounding. The stored FP8 bytes are not re-quantized from original K/V at run.
-- `load(path)` accepts versions 5–13 and restores a complete artifact without clustering or original K/V.
+- `load(path)` accepts versions 5–15 and restores a complete artifact without clustering or original K/V.
   The current layout interleaves two Coarse pages in each word and orders the Fine
   residual plane to match. The Coarse plane takes D/4 bytes per centroid.
   The loader checks payload checksums and validates both copies of each
   legacy prefix before repacking versions 5–9. Conflicting copies are rejected.
   Versions 5–11 migrate to the current posting limit and descriptor format
-  after validation. Save the result to avoid conversion on later loads.
+  after validation. Versions 5–13 also convert checksummed full `[V,K]`
+  records into paired pages. This preserves all V and dense K bytes,
+  including signed zeros. Save the result to avoid conversion on later loads.
   Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
   convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
   and builds the missing payloads without rerunning clustering.

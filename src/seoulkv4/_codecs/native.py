@@ -21,8 +21,10 @@ from seoulkv4._native import posting_bounds
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
 
-VERSION = 13
-RECORD_CODEC = "fp8-e4m3fn-ftz-saturate-v1"
+from seoulkv4._codecs import records
+
+VERSION = 15
+RECORD_CODEC = records.CODEC
 
 
 def validate(spec, payload, *, legacy=False, wide=False):
@@ -48,6 +50,7 @@ def validate(spec, payload, *, legacy=False, wide=False):
         "residual2",
         "residual4",
         "kv8",
+        "dense_k",
     }
     if set(payload) != required:
         raise ValueError("incomplete native payload")
@@ -67,9 +70,7 @@ def validate(spec, payload, *, legacy=False, wide=False):
     tensor(payload["query_scales"], (4, 32768), torch.uint8)
     tensor(payload["residual2"], (4 * t, dim // 4), torch.uint8)
     tensor(payload["residual4"], (4 * t, dim // 2), torch.uint8)
-    tensor(payload["kv8"], (4, 1, t, 2 * dim), torch.uint8)
-    if not torch.isfinite(payload["kv8"].view(torch.float8_e4m3fn).float()).all():
-        raise ValueError("nonfinite FP8 records")
+    records.validate(payload, first, dim)
     from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
 
     packet = payload["query_scales"]
@@ -170,9 +171,10 @@ def load(path):
     try:
         with np.load(path, allow_pickle=False) as archive:
             meta = json.loads(str(archive["metadata"]))
+            codec = RECORD_CODEC if meta.get("version") == VERSION else records.LEGACY_CODEC
             if (
-                meta.get("version") not in (6, 9, 11, VERSION)
-                or meta.get("record_codec") != RECORD_CODEC
+                meta.get("version") not in (6, 9, 11, 13, VERSION)
+                or meta.get("record_codec") != codec
                 or meta.get("layout") not in (LAYOUT, LEGACY_CENTROID_LAYOUT)
             ):
                 raise ValueError("unsupported native index format")
@@ -190,6 +192,8 @@ def load(path):
                 raw["head_dim"] if meta["version"] != 6 else 256,
             )
             payload = _restore(meta["payload"], archive)
+        if meta["version"] < VERSION:
+            records.migrate(payload, spec.cells[0], spec.head_dim)
         validate(spec, payload, legacy=legacy, wide=wide)
         if legacy or wide:
             spec = replace(

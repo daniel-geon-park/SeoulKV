@@ -71,7 +71,7 @@ def _build_options(context, sink, local, nprobe, lam, seed):
 
 
 class SeoulKV4Index:
-    """Own every static retrieval summary and FP8 K/V record for one cache."""
+    """Own the retrieval summary, all FP8 values and only the dense FP8 keys."""
 
     def __init__(self, cells, metadata, *, payload):
         if len(cells) != 4:
@@ -95,13 +95,9 @@ class SeoulKV4Index:
         if any(c["centroids"].shape[-1] != d for c in self._cells):
             raise ValueError("inconsistent head dimensions")
         context = self._zones.context
-        if payload["kv8"].dtype != torch.uint8 or tuple(payload["kv8"].shape) != (
-            4,
-            1,
-            context,
-            2 * d,
-        ):
-            raise ValueError("invalid FP8 attention record payload")
+        from seoulkv4._codecs import records
+
+        records.validate(payload, self._spec.cells[0], d)
         for name, shape, dtype in (
             ("scales", (4, d), torch.float32),
             ("residual2", (4 * context, d // 4), torch.uint8),
@@ -133,6 +129,7 @@ class SeoulKV4Index:
             "residual4",
             "postings",
             "kv8",
+            "dense_k",
         }
         if not required <= set(buffers) or set(buffers) - required - {"posting_bounds"}:
             raise ValueError("incomplete native static buffers")
@@ -168,7 +165,7 @@ class SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
         with np.load(path, allow_pickle=False) as archive:
             version = json.loads(str(archive["metadata"])).get("version")
-        if version in (6, 9, 11, native.VERSION):
+        if version in (6, 9, 11, 13, native.VERSION):
             spec, payload = native.load(path)
             if nprobe is not None:
                 probes = _probe_counts(nprobe, min(c.ncentroids for c in spec.cells))
@@ -216,7 +213,7 @@ class SeoulKV4Index:
         return cls(cells, metadata, payload=_payload.build(cells, k, v))
 
     def dump(self, path: str | Path) -> None:
-        """Save all summaries and FP8 K/V, without requiring original inputs."""
+        """Save all summaries, FP8 values and dense keys without original inputs."""
         self._require_open()
         if self._format_version == native.VERSION:
             native.dump(path, self._spec, self._host_payload())

@@ -67,9 +67,9 @@ def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_
         ),
         cb(CB.STAGE2_EXCHANGE, tt.uint32, 4096),
         cb(CB.SELECTOR_INPUT, tt.bfloat16, 4096),
-        # Four head packets on each shard owner, then the final 128 ID slots.
+        # Four head packets on each shard owner, then the final IDs and unscaled BF16 scores.
         # The Stage II exchange reuses the first packet after all gathers.
-        cb(CB.WRITER_SCRATCH, tt.uint8, 4 * FRONTIER_PACKET_BYTES + 512),
+        cb(CB.WRITER_SCRATCH, tt.uint8, 4 * FRONTIER_PACKET_BYTES + 768),
     ]
     if head_dim != 256:
         # The append path also reads the two retained planes from GDDR.

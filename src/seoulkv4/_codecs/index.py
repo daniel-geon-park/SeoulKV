@@ -13,7 +13,7 @@ from seoulkv4._spec import HEAD_DIMS
 
 VERSION = 3
 _INDEX_VERSION = 4
-COMPLETE_VERSION = 12
+COMPLETE_VERSION = 14
 GROUP_SCALE_SIZE = 32
 GROUP_SCALE_CODEC = "group-scale-32-v1"
 QUERY_FIELDS = frozenset({"q", "query_hash", "coarse_ids", "head_mask"})
@@ -143,6 +143,7 @@ def _load_archive(path, *, allow_index):
             7,
             8,
             10,
+            12,
             COMPLETE_VERSION,
         ):
             raise ValueError("unsupported Stage-I fixture version")

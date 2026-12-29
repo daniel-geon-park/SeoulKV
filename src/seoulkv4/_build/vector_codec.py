@@ -114,8 +114,21 @@ for (uint32_t start = first; start < last; start += 4) {
         noc_async_write(row_base, prefix.get_noc_addr(row), plane);
         noc_async_write(row_base + 64, residual2.get_noc_addr(row/rows2) + (row%rows2)*plane, plane);
         noc_async_write(row_base + 128, residual4.get_noc_addr(row/rows4) + (row%rows4)*2*plane, 2*plane);
-        noc_async_write(row_base + 256, kv8.get_noc_addr(row), 2*dim);
+        // Adjacent workers may own consecutive rows. Write only this half
+        // of the page, never a read/modify/write spanning both owners.
+        noc_async_write(row_base + 256, kv8.get_noc_addr(row/2) + (row%2)*dim, dim);
         const uint32_t i = start + j;
+        const uint32_t dense = context - r1 + r0;
+        const uint32_t pairs = dense ? (dense + 1)/2 : 1;
+        if (i < r0 || i >= r1) {
+            const uint32_t pos = i < r0 ? i : r0 + i - r1;
+            noc_async_write(row_base + 256 + dim,
+                dense_k.get_noc_addr(head*pairs + pos/2) + (pos%2)*dim, dim);
+        }
+        if (i == context-1 && dense < pairs*2) {
+            noc_async_write(MEM_ZEROS_BASE, dense_k.get_noc_addr(head*pairs + dense/2)
+                + (dense%2)*dim, (2*pairs-dense)*dim);
+        }
         if (i >= r0 && i < r1) {
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);

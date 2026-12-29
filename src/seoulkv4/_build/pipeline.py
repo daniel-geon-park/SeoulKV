@@ -173,6 +173,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         residual2=encoded["residual2"],
         residual4=encoded["residual4"],
         kv8=encoded["kv8"],
+        dense_k=encoded["dense_k"],
     )
     if queue is not None:
         queue.finalize()

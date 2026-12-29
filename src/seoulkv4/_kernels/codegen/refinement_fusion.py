@@ -679,12 +679,16 @@ void kernel_main() {
     cb_push_back(SKV4_CB_SELECTOR_INPUT,1);
     cb_wait_front(SKV4_CB_STAGE2_FRONTIER,total>512?2:1);
     auto indices=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_STAGE2_FRONTIER));
+    // Diagnostic only: carry the original pre-TopK BF16 score independently
+    // in the unused upper half of each local key. Never use it to rank.
+    auto raw=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(score_page);
     if (total <= 512) {
         const uint32_t live_ranks = total < 100 ? total : 100;
         #pragma GCC unroll 4
         for (uint32_t rank = 0; rank < live_ranks; ++rank) {
             const uint32_t entry = indices[(rank >> 5) + ((rank & 31u) << 4)];
             packet[2*rank] = entry >> 16;
+            if constexpr(DEBUG) packet[2*rank] |= uint32_t(raw[entry & 0xffffu]) << 16;
             packet[2*rank+1] = tags[1 + (entry & 0xffffu)] & ID_MASK;
         }
         for (uint32_t rank = live_ranks; rank < 100; ++rank) {
@@ -700,6 +704,7 @@ void kernel_main() {
             const uint32_t pos = second ? 512 + (w1 & 0xffffu) : (w0 & 0xffffu);
             if (second) ++c1; else ++c0;
             packet[2*rank] = (second ? w1 : w0) >> 16;
+            if constexpr(DEBUG) packet[2*rank] |= uint32_t(raw[pos]) << 16;
             packet[2*rank+1] = tags[1+pos] & ID_MASK;
         }
     }
@@ -715,20 +720,29 @@ void kernel_main() {
         auto p=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
         uint32_t cursor[4] = {};
         uint32_t values[4] = {p[0], p[200], p[400], p[600]};
+        if constexpr(DEBUG) for(uint32_t i=0;i<4;++i) values[i]&=0xffffu;
+        uint32_t mismatches=0;
         auto final=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(final_ids);
-        for(uint32_t j=100;j<128;++j) final[j]=0xffffffffu;
+        // One head packet, 128 ID slots followed by 128 BF16 scores.
+        auto logits=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(final_ids+512);
+        for(uint32_t j=100;j<128;++j) { final[j]=0xffffffffu; logits[j]=0xff80u; }
+        if constexpr(DEBUG) final[100]=total;
         for(uint32_t rank=0;rank<100;++rank) {
             const uint32_t a = values[1] > values[0] ? 1 : 0;
             const uint32_t b = values[3] > values[2] ? 3 : 2;
             const uint32_t winner = values[b] > values[a] ? b : a;
             const uint32_t pos = winner * 200 + 2 * cursor[winner]++;
             final[rank] = p[pos+1];
-            if (rank + 1 < 100) values[winner] = p[pos + 2];
+            // Undo the BF16 sortable encoding of exactly the winning lane.
+            const uint32_t key=values[winner];
+            logits[rank]=uint16_t(key ^ ((key & 0x8000u) ? 0x8000u : 0xffffu));
+            if constexpr(DEBUG) mismatches += logits[rank] != (p[pos] >> 16);
+            if (rank + 1 < 100) values[winner] = p[pos + 2] & (DEBUG ? 0xffffu : 0xffffffffu);
         }
+        if constexpr(DEBUG) final[101]=mismatches;
         __sync_synchronize();
-        noc_async_write(final_ids,handoff.get_noc_addr(slot*4+shard),512);
+        noc_async_write(final_ids,handoff.get_noc_addr(slot*4+shard),768);
         if constexpr(DEBUG) {
-            final[100]=total; __sync_synchronize();
             noc_async_write(final_ids,debug.get_noc_addr(slot*4+shard),512);
         }
         noc_async_write_barrier();

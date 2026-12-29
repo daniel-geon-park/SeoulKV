@@ -110,6 +110,7 @@ def initialize(ttnn, device, q, index, args):
     # kernels never read it, so reuse an existing L1 tensor.
     stage16_inputs["scores2"] = lookup
     stage16_inputs["union_inputs"] = {
+        "dense_k": static["dense_k"],
         "prefix2": selector15["prefix2"],
         "query": prepared_query["matrix"],
         "input_counts": selector15["union_counts"],
@@ -200,6 +201,12 @@ def enqueue(state):
 
 
 def metadata(state):
+    zones = state["stage1_state"]["attention_zones"]
+    dense = zones.dense_count
+    d = state["head_dim"]
+    from seoulkv4._spec import dense_pages
+
+    stored = dense_pages(dense + zones.padding) * 2
     scratch_tier = "GDDR" if state.get("visible_end") is not None else "L1"
     query_bytes = 16 * 2 * state["head_dim"]
     device_query = (
@@ -214,13 +221,20 @@ def metadata(state):
             "Live Stage-I coarse -> runtime-dynamic merged Fine (cluster IDs) -> "
             "Stage1.5 CSR ingestion -> " + implementation
         ),
-        "attention_zones": state["stage1_state"]["attention_zones"].metadata(),
+        "attention_zones": zones.metadata(),
+        "attention_score_reuse": 100,
+        "attention_qk_tokens": dense,
+        "attention_handoff_bytes_per_head": 768,
+        "attention_key_storage": "dense FP8 K only, Stage II scores for retrieval",
+        "attention_value_storage": "FP8 V pairs",
+        "attention_stream_chunks": (dense + 127) // 128 + 1,
+        "fp8_kv_bytes": 4 * (zones.context + stored) * d,
+        "fp8_k_bytes_saved": 4 * (zones.context - stored) * d,
         "attention_t2_payload_bytes": (
-            state["stage1_state"]["attention_zones"].count()
+            (2 * dense + 100)
             * state["n_conc"]
             * state["n_kv_heads"]
             * state["group"]
-            * 2
             * state["head_dim"]
         ),
         "device": "Blackhole p150a",
@@ -284,7 +298,11 @@ def metadata(state):
                 "prefix_bytes",
                 "metadata_read_bytes",
                 "metadata_requests",
-                "start_low", "start_high", "end_low", "end_high", "prefix_requests",
+                "start_low",
+                "start_high",
+                "end_low",
+                "end_high",
+                "prefix_requests",
             ],
             "cluster_layout": state["selector15"]["cluster_ingest"]["layouts"],
             "input_prefix_verified": state["selector15"]["cluster_ingest"].get(
@@ -306,7 +324,9 @@ def metadata(state):
         "stage15_output_tensor_count": state["selector15"].get(
             "persistent_tensor_count"
         ),
-        "stage15_middle_tiles_per_reader": state["selector15"]["middle_tiles_per_reader"],
+        "stage15_middle_tiles_per_reader": state["selector15"][
+            "middle_tiles_per_reader"
+        ],
         "stage15_debug_snapshot_tensor_count": state["selector15"].get(
             "snapshot_tensor_count"
         ),
@@ -436,7 +456,7 @@ def metadata(state):
         ),
         "inter_program_handoff_l1_bytes": 0,
         "inter_program_metadata_l1_bytes": 0,
-        "intra_program_topk_handoff": f"allocated512B/head {scratch_tier} IDs; one ready notification/head to clean attention workers",
+        "intra_program_topk_handoff": f"768B/head {scratch_tier} IDs and BF16 scores; one ready notification/head to clean attention workers",
         "stage16_middle_cache_l1_bytes": state.get("selector", {}).get(
             "middle_cache_l1_bytes", 0
         ),
@@ -458,13 +478,11 @@ def metadata(state):
         ),
         "stage2_score_dtype": "BF16",
         "topk": state["topk"],
-        "attention_kv_dtype": "FP8_E4M3",
+        "attention_kv_dtype": "FP8_E4M3 dense K and all V, BF16 retrieval scores",
         "candidate_pool_scope": "Stage-1.5 GQA union, then Stage-1.6/Stage-II GQA union",
         "stage16_handoff": state.get("selector", {}).get("stage16_handoff"),
         "stage2_prefix_handoff_l1_bytes": (
-            state["selector15"]["stage15_prefix_bytes"]
-            if scratch_tier == "L1"
-            else 0
+            state["selector15"]["stage15_prefix_bytes"] if scratch_tier == "L1" else 0
         ),
         "stage16_partition": "source-ordered deduplicated union balanced by live count across four workers",
         "stage16_local_selection": (
@@ -478,7 +496,7 @@ def metadata(state):
             "winner counts select local shard prefixes; Stage II sends local top100 frontiers to head roots"
         ),
         "stage2_intermediate_scores": "L1 only",
-        "topk_handoff": f"persistent {scratch_tier} final-ID mailbox inside fused refinement/attention",
+        "topk_handoff": f"persistent {scratch_tier} final ID and score mailbox inside fused refinement/attention",
     }
 
 

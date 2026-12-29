@@ -1,6 +1,6 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
-from seoulkv4._spec import middle_page_bytes, page_bytes
+from seoulkv4._spec import dense_pages, middle_page_bytes, page_bytes
 from seoulkv4._build import vector_codec
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
@@ -168,7 +168,9 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
     p2, p4 = middle_page_bytes(dim // 4), page_bytes(dim // 2)
     residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
     residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
-    kv8 = allocate(tt, device, 4 * context, 2 * dim, tt.fp8_e4m3)
+    pairs = dense_pages(context - r1 + r0)
+    kv8 = allocate(tt, device, 2 * context, 2 * dim, tt.fp8_e4m3)
+    dense_k = allocate(tt, device, 4 * pairs, 2 * dim, tt.fp8_e4m3)
     normalized = allocate(tt, device, 4 * (r1 - r0), dim, tt.bfloat16)
     tensors = dict(
         keys=k,
@@ -178,6 +180,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         residual2=residual2,
         residual4=residual4,
         kv8=kv8,
+        dense_k=dense_k,
         normalized=normalized,
         status=status,
     )
@@ -195,6 +198,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
             residual2=p2,
             residual4=p4,
             kv8=2 * dim,
+            dense_k=2 * dim,
             normalized=2 * dim,
             status=64,
         ),
@@ -233,6 +237,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         prefix=prefix,
         residual2=residual2,
         residual4=residual4,
-        kv8=tt.reshape(kv8, (4, 1, context, 2 * dim)),
+        kv8=tt.reshape(kv8, (4, 1, context // 2, 2 * dim)),
+        dense_k=tt.reshape(dense_k, (4, 1, pairs, 2 * dim)),
         normalized=normalized,
     )

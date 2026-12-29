@@ -114,6 +114,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         debug=options.get("debug_indices", False),
         zones=attention_zones,
         visible_end=visible_end,
+        dense_k=options["union_inputs"].get("dense_k"),
     )
     programs = (combined,)
     return dict(

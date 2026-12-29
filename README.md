@@ -18,9 +18,9 @@ entire K/V cache in GDDR at every decode step.
 2. **Narrow the key pool.** Expand the selected clusters into candidate keys
    and remove duplicates. Score them at 2, 4, and 8 bits, dropping candidates
    at each step and fetching only the additional bits for survivors.
-3. **Compute attention.** Read the FP8 K/V records for the top 100 retrieval
-   tokens per query head, and attend to them together with the first and
-   most recent tokens (the sink and local windows).
+3. **Compute attention.** Reuse the 100 winning Stage II scores per query
+   head and gather their FP8 values. Compute QK for the dense sink and local
+   windows in parallel. All tokens share one streaming softmax.
 
 ## Quick start
 
@@ -35,7 +35,7 @@ from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 # k and v: CPU Torch or same-device TTNN BF16 [4, T, D]; k is post-RoPE
 # q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, D], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
-del k, v  # The index owns all static summaries and quantized K/V records.
+del k, v  # The index owns the summaries, all FP8 V and dense FP8 K.
 # index.dump("cache_index.npz")
 # index = SeoulKV4Index.load("cache_index.npz")
 with SeoulKV4(device=device, index=index,
@@ -46,8 +46,11 @@ index.close()                                # after all attention instances
 ```
 
 `build()` clusters the retrieval zone of K and packs all static summaries and
-FP8 K/V records. Both K and V are required; neither original tensor is retained.
-It takes no Q. CPU Torch inputs use the Torch backend, require no TT runtime,
+FP8 values. It stores FP8 keys only for the dense windows. With a 128K
+context, 128 sink tokens and 256 local tokens this removes 130,688 duplicate
+FP8 keys per KV head. The builder takes K and V without Q. The caller
+can release the original inputs once the build returns.
+CPU Torch inputs use the Torch backend, require no TT runtime,
 and return a CPU artifact. `build_device="cuda:0"` optionally moves Torch
 clustering to CUDA while keeping the returned artifact on CPU.
 
@@ -93,9 +96,9 @@ worker reads four consecutive tokens per GDDR request and selects the rows
 it needs in local SRAM. At head dimension 256 each request is 256 bytes.
 
 `dump(path)` writes a complete NPZ without the original K/V. Torch-built
-indexes use version 12 and device-built indexes use version 13. Both record
+indexes use version 14 and device-built indexes use version 15. Both record
 the head dimension and posting layout. Device export synchronizes and reads
-back the static buffers. `load()` converts complete versions 5–11 in memory
+back the static buffers. `load()` converts complete versions 5–13 in memory
 without reclustering or modifying the file. Save the converted index once
 to skip conversion on future loads. For Stage-I-only archives use
 `SeoulKV4Index.from_legacy(path, k, v)`.

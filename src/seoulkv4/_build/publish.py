@@ -116,7 +116,7 @@ def snapshot(tt, device, buffers, spec):
         for block, stats in zip(buffers["postings"], spec.postings, strict=True)
     ]
     outputs["posting_bounds"] = [allocate(b) for b in buffers["posting_bounds"]]
-    for name in ("query_scales", "residual2", "residual4", "kv8"):
+    for name in ("query_scales", "residual2", "residual4", "kv8", "dense_k"):
         outputs[name] = allocate(buffers[name])
     copy_pairs(tt, device, pairs)
     return outputs

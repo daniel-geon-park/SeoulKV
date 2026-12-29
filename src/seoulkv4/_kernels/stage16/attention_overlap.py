@@ -44,6 +44,7 @@ def combine(
     debug=False,
     zones=None,
     visible_end=None,
+    dense_k=None,
 ):
     zones = AttentionZones(context, 0, 0) if zones is None else zones
     if zones.context != context:
@@ -103,6 +104,86 @@ def combine(
                 )
             )
     kernels = [*readers, compute, *writers]
+    if dense_k is None:
+        # Standalone diagnostics using the old full-[V,K] split-builder ABI.
+        tail, attention_cbs = _record_descriptors(
+            tt,
+            attention,
+            old_roots,
+            points,
+            ranges,
+            profile,
+            visible_end,
+            context,
+            zones,
+        )
+    else:
+        from seoulkv4._kernels.stage16.hybrid_attention import descriptors
+
+        tail, attention_cbs = descriptors(
+            tt,
+            attention,
+            points,
+            ranges,
+            old_roots,
+            dense_k,
+            zones,
+            visible_end,
+            profile,
+        )
+    kernels.extend(tail)
+    cbs = [*fused["descriptor"].cbs, *attention_cbs]
+    sems = [
+        *fused["descriptor"].semaphores,
+        tt.SemaphoreDescriptor(
+            id=int(AttentionSemaphore.ATTENTION_IDS_READY),
+            core_ranges=ranges,
+            initial_value=0,
+        ),
+    ]
+    descriptor = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+    io, seen = [], set()
+    for tensor in (*fused["io"], *attention["io"], visible_end, dense_k):
+        if tensor is None:
+            continue
+        if id(tensor) not in seen:
+            io.append(tensor)
+            seen.add(id(tensor))
+
+    def run():
+        tt.generic_op(io, descriptor)
+        return attention["outputs"]
+
+    return dict(
+        attention,
+        debug_indices=fused.get("debug_indices"),
+        debug_union_counts=fused.get("debug_union_counts"),
+        fusion_cb_bytes=fused["fusion_cb_bytes"],
+        fusion_cb_specs=fused["fusion_cb_specs"],
+        descriptor=descriptor,
+        io=io,
+        run=run,
+        attention_worker_points=points,
+        refinement_worker_groups=groups,
+        attention_overlap=dict(
+            refinement_workers=sum(map(len, groups)),
+            attention_workers=len(points),
+            attention_cb_bytes_per_core=sum(cb.total_size for cb in attention_cbs),
+            attention_logical=points,
+            # Serving API returns virtual NoC coordinates, not CSV physical IDs.
+            attention_noc_virtual=[[p.x, p.y] for p in physical],
+            final_ids_notifications_per_invocation=len(points),
+            query_prepared_before_ids=True,
+            dense_attention_before_ids=True,
+            zones=zones.metadata(),
+        ),
+    )
+
+
+def _record_descriptors(
+    tt, attention, old_roots, points, ranges, profile, visible_end, context, zones
+):
+    kernels = []
     for index, donor in enumerate(attention["descriptor"].kernels):
         args = tt.RuntimeArgs()
         source = donor.kernel_source
@@ -174,7 +255,6 @@ def combine(
         )
     # Reuse opaque format descriptors: v0.77's data_format getter is broken.
     cbs = [
-        *fused["descriptor"].cbs,
         *[
             tt.CBDescriptor(
                 total_size=cb.total_size,
@@ -184,50 +264,4 @@ def combine(
             for cb in attention["descriptor"].cbs
         ],
     ]
-    sems = [
-        *fused["descriptor"].semaphores,
-        tt.SemaphoreDescriptor(
-            id=int(AttentionSemaphore.ATTENTION_IDS_READY),
-            core_ranges=ranges,
-            initial_value=0,
-        ),
-    ]
-    descriptor = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
-    io, seen = [], set()
-    for tensor in (*fused["io"], *attention["io"], visible_end):
-        if tensor is None:
-            continue
-        if id(tensor) not in seen:
-            io.append(tensor)
-            seen.add(id(tensor))
-
-    def run():
-        tt.generic_op(io, descriptor)
-        return attention["outputs"]
-
-    return dict(
-        attention,
-        debug_indices=fused.get("debug_indices"),
-        debug_union_counts=fused.get("debug_union_counts"),
-        fusion_cb_bytes=fused["fusion_cb_bytes"],
-        fusion_cb_specs=fused["fusion_cb_specs"],
-        descriptor=descriptor,
-        io=io,
-        run=run,
-        attention_worker_points=points,
-        refinement_worker_groups=groups,
-        attention_overlap=dict(
-            refinement_workers=sum(map(len, groups)),
-            attention_workers=len(points),
-            attention_cb_bytes_per_core=sum(
-                cb.total_size for cb in attention["descriptor"].cbs
-            ),
-            attention_logical=points,
-            # Serving API returns virtual NoC coordinates, not CSV physical IDs.
-            attention_noc_virtual=[[p.x, p.y] for p in physical],
-            final_ids_notifications_per_invocation=len(points),
-            query_prepared_before_ids=True,
-            dense_attention_before_ids=True,
-            zones=zones.metadata(),
-        ),
-    )
+    return kernels, cbs

@@ -5,6 +5,7 @@ import torch
 from seoulkv4._spec import fine_page_bytes, middle_page_bytes, page_bytes
 
 from seoulkv4._codecs.keys import _stage15_key_codec, encode_planes
+from seoulkv4._codecs.records import pack_dense
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import pack_cluster_blocks
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
     prepack_fine_lower,
@@ -61,17 +62,19 @@ def build(cells, k, v):
     packs = [pack_cluster_blocks(c, p) for c, p in zip(cells, prefix)]
     # Store canonical E4M3 bytes, without retaining original BF16 K/V. Clamp
     # explicitly to match TT-Metal's saturating finite float8 conversion.
-    records = torch.empty((4, 1, k.shape[1], k.shape[-1] * 2), dtype=torch.uint8)
+    lo, hi = cells[0]["r0"], cells[0]["r1"]
+    dense = pack_dense(fp8_bytes(torch.cat((k[:, :lo], k[:, hi:]), 1)))
+    records = torch.empty_like(v, dtype=torch.uint8, memory_format=torch.contiguous_format)
     for h in range(4):
         for start in range(0, k.shape[1], 4096):
             stop = min(start + 4096, k.shape[1])
-            values = torch.cat((v[h, start:stop], k[h, start:stop]), -1).float()
-            records[h, 0, start:stop] = fp8_bytes(values)
+            records[h, start:stop] = fp8_bytes(v[h, start:stop])
     return dict(
         scales=codec["scales"],
         query_scales=prepack_scale_tiles(codec["scales"]),
         **planes,
-        kv8=records,
+        kv8=records.view(4, 1, k.shape[1] // 2, 2 * k.shape[-1]),
+        dense_k=dense,
         coarse=[coarse_arrays(c) for c in cells],
         fine=[fine_arrays(c) for c in cells],
         postings=packs,
@@ -105,6 +108,7 @@ def upload(tt, device, payload):
             dram=True,
         ),
         "kv8": fp8_from_bytes(tt, device, payload["kv8"]),
+        "dense_k": fp8_from_bytes(tt, device, payload["dense_k"]),
         "coarse": [
             {name: tensor(value, tt.uint8) for name, value in row.items()}
             for row in payload["coarse"]
