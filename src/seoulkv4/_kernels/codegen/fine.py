@@ -2354,13 +2354,19 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     uint32_t local_status = 0;
-    for (uint32_t rank = 0; rank < P; ++rank) {
-        const uint32_t lane = (rank >> 5) + ((rank & 31u) << 4);
-        // Preserve the diagnostic rank order while scattering in one pass.
-        const uint32_t i = native[lane] & 0xffffu;
-        positions[rank] = i;
-        if (i >= LIVE) local_status = 1;
-        else own_bitmap[i / 32] |= 1u << (i % 32);
+    // Walk contiguous groups of native ranks. Scatter positions in the
+    // original order. Bitmap updates commute even when a word repeats.
+    for (uint32_t col = 0; col < 32; ++col) {
+        #pragma GCC unroll 8
+        for (uint32_t row = 0; row < (P + 31) / 32; ++row) {
+            const uint32_t rank = row * 32 + col;
+            if (rank < P) {
+                const uint32_t i = native[col * 16 + row] & 0xffffu;
+                positions[rank] = i;
+                if (i >= LIVE) local_status = 1;
+                else own_bitmap[i / 32] |= 1u << (i % 32);
+            }
+        }
     }
     cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
     __sync_synchronize();
@@ -2457,24 +2463,25 @@ void kernel_main() {
         // A shared position loads its tag once, but retain both outcomes:
         // any eligible selecting head accepts it, while any forbidden
         // selecting head still sets the same error status as before.
+        if (global + 32 > LIVE) {
+            const uint32_t valid = global < LIVE ? (1u << (LIVE - global)) - 1 : 0;
+            if (remaining & ~valid) local_status = 1;
+            remaining &= valid;
+        }
         while (remaining) {
             const uint32_t b = __builtin_ctz(remaining);
-            if (global + b >= LIVE) {
+            const uint32_t local = w * 32 + b;
+            const uint32_t tag = lookup[local];
+            const uint32_t eligible_heads = tag >> 28;
+            const uint32_t selected_heads =
+                ((word0 >> b) & 1u) |
+                (((word1 >> b) & 1u) << 1) |
+                (((word2 >> b) & 1u) << 2) |
+                (((word3 >> b) & 1u) << 3);
+            if (selected_heads & ~eligible_heads & 15u)
                 local_status = 1;
-            } else {
-                const uint32_t local = w * 32 + b;
-                const uint32_t tag = lookup[local];
-                const uint32_t eligible_heads = tag >> 28;
-                const uint32_t selected_heads =
-                    ((word0 >> b) & 1u) |
-                    (((word1 >> b) & 1u) << 1) |
-                    (((word2 >> b) & 1u) << 2) |
-                    (((word3 >> b) & 1u) << 3);
-                if (selected_heads & ~eligible_heads & 15u)
-                    local_status = 1;
-                if (selected_heads & eligible_heads)
-                    lookup[count++] = tag & 0x0fffffffu;
-            }
+            if (selected_heads & eligible_heads)
+                lookup[count++] = tag & 0x0fffffffu;
             remaining &= remaining - 1;
         }
     }
