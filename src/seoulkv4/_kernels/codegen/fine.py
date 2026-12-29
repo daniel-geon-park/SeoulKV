@@ -362,6 +362,18 @@ void kernel_main() {
     skv_sum_FP_R_META_RESERVE+=skv_tick()-tp_FP_R_META_RESERVE;
     uint32_t tp_FP_R_TABLE_FETCH=skv_tick();
 #endif
+#if SKV4_CODEGEN_DYNAMIC
+    // Dense-mask enumeration is ascending. Cache the inclusive span of
+    // 512-centroid scale pages, including any gaps, then use direct indices.
+    const uint32_t first_scale = LIVE ? (selected[0] & 0x0fffffffu) >> 9 : 0;
+    const uint32_t end_scale = LIVE ? ((selected[LIVE - 1] & 0x0fffffffu) >> 9) + 1 : 0;
+    for (uint32_t page = first_scale; page < end_scale; ++page) {
+        const uint32_t slot = page - first_scale;
+        noc_async_read(tables.get_noc_addr(page), meta + CACHE_OFF + slot * 64, 64);
+        if ((slot & 31u) == 31u) noc_async_read_barrier();
+    }
+    noc_async_read_barrier();
+#else
     // Read scale pages from the compact group table into a run-coalesced cache.
     // Each FP32 entry applies to 32 physical centroids, and one 64-B page therefore
     // covers 512 centroids. IDs are ascending in production, so each page is
@@ -392,6 +404,7 @@ void kernel_main() {
         page_index[key] = (page_count - 1) * 16 + ((selected[key] >> 5) & 15u);
     }
     noc_async_read_barrier();
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_R_TABLE_FETCH+=skv_tick()-tp_FP_R_TABLE_FETCH;
 #endif
@@ -675,8 +688,14 @@ void kernel_main() {
     auto table_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     auto cached_pages = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         meta + CACHE_OFF);
+#if SKV4_CODEGEN_DYNAMIC
+    #pragma GCC unroll 4
+    for (uint32_t key = 0; key < LIVE; ++key)
+        table_words[key] = cached_pages[((selected[key] & 0x0fffffffu) >> 5) - first_scale * 16];
+#else
     for (uint32_t key = 0; key < LIVE; ++key)
         table_words[key] = cached_pages[page_index[key]];
+#endif
     for (uint32_t w = LIVE; w < PADDED; ++w) table_words[w] = 0;
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS

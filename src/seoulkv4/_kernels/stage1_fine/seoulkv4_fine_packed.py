@@ -521,6 +521,9 @@ def build(
     # The mask reader and the scale cache never have overlapping lifetimes.
     # Bound the former for a thin live slice spanning distant nonempty blocks.
     scale_bytes = max(max_local * 68, tag_offset(n) * 4 if dynamic_external else 0)
+    if dynamic_external:
+        # Even two sorted IDs can span all 512-centroid scale pages.
+        scale_bytes = max(scale_bytes, max_local * 4 + ((n + 511) // 512) * 64)
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat16, 2048, plan.tiles),
