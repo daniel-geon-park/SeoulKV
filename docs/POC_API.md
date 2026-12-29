@@ -246,6 +246,13 @@ maximum. In the full 108-worker layout, 21 to 45 workers can score one KV
 head. The original owners still select and merge the scores in the same
 order. This runs inside Fine without reading counts back to the host.
 
+Fine reads the FP32 scale pages between each worker's first and last
+surviving centroid. The two data movers gather the upper and lower bits
+concurrently. For each tile, BRISC issues the upper block reads before
+waiting once for the tile. Its 32-slot L1 ring uses 32, 48 or 64 KiB per
+Fine worker at D=128, 192 or 256, respectively. These buffers are temporary.
+The index format and append capacity are unchanged.
+
 For a static index, Stage 1.5 fills up to three complete 32-key tiles of
 the middle two bits for each of the 64 refinement readers. Both data movers
 on each of the 96 Stage 1.5 workers gather one tile at most. The readers

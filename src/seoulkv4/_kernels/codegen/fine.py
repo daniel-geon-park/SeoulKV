@@ -2041,27 +2041,28 @@ void kernel_main() {
         const uint32_t input_chunk = job[1];
         const uint32_t count = job[2];
         const auto tags_in_job = masks + input_chunk * 32;
-        uint32_t next_key = count ? (tags_in_job[0] & 0x0fffffffu) : 0;
-        bool pending = count && (next_key >> 5) != cached_upper_block;
-        if (pending) request_block(next_key >> 5, slot);
+        // Every new block consumes one slot. With a cross-tile hit at
+        // most 31 new blocks follow it, so that slot cannot wrap early.
+        uint32_t source[32];
         for (uint32_t row = 0; row < count; ++row) {
-            const uint32_t key = next_key;
+            const uint32_t key = tags_in_job[row] & 0x0fffffffu;
             const uint32_t block = key >> 5;
-            if (row + 1 < count) next_key = tags_in_job[row + 1] & 0x0fffffffu;
-            if (pending) noc_async_read_barrier();
-            const auto src = reinterpret_cast<const tt_l1_ptr uint32_t*>(upper_cache + slot);
-            cached_upper_block = block;
-            // The next transfer may overlap local reads from the current half.
-            // Never inspect unpublished tags across a job boundary.
-            pending = (next_key >> 5) != block;
-            if (pending) {
-                slot ^= block_bytes;
-                request_block(next_key >> 5, slot);
+            if (block != cached_upper_block) {
+                slot = (slot + 1) & 31u;
+                request_block(block, slot * block_bytes);
+                cached_upper_block = block;
             }
+            const uint32_t k = key & 31u;
+            source[row] = upper_cache + slot * block_bytes + (k / 16) * 256 + (k % 16) * 8;
+        }
+        noc_async_read_barrier();
+        for (uint32_t row = 0; row < count; ++row) {
+            const auto src = reinterpret_cast<const tt_l1_ptr uint32_t*>(source[row]);
             auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(
                 target + (row / 16) * 2048 + (row % 16) * 64 + 1024);
-            const uint32_t k = key & 31u;
-            const uint32_t base = (k / 16) * 64 + (k % 16) * 2;
+            // Same scatter as the NCRISC reader. Here source[row] already
+            // includes the within-block word offset.
+            constexpr uint32_t base = 0;
             #pragma GCC unroll 4
             for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
                 out[group * 4] = src[base + group * 128];

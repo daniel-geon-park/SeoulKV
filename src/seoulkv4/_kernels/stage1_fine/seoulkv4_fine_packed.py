@@ -541,9 +541,16 @@ def build(
         cb_specs.append((CB.LIVE_CONTROL, tt.uint32, 64, 1))
     if direct_rows:
         cb_specs.append((CB.SCORE_ROUTE, tt.uint32, 64, 1))
-    if shared_upper is not None:
-        cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, 1 if plan.dim == 128 else 2))
     dual_reader = shared_upper is not None and select
+    if shared_upper is not None:
+        # BRISC retains up to 32 distinct upper blocks before the tile fence.
+        # The single-reader diagnostic path still uses the smaller cache.
+        upper_pages = (
+            32 * (8 * plan.dim) // 2048
+            if dual_reader
+            else (1 if plan.dim == 128 else 2)
+        )
+        cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, upper_pages))
     if dual_reader:
         cb_specs.extend(
             ((CB.UPPER_JOB, tt.uint32, 64, 1), (CB.UPPER_DONE, tt.uint32, 64, 1))
