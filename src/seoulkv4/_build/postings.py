@@ -104,7 +104,7 @@ auto bound=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hp+2048);
 const uint32_t temp=hp+2048+2112;
 auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(temp);
 uint32_t total=0,error=0,max_count=0,max_block=0,sum_block=0;
-for(uint32_t c=0;c<nc+16;++c)off[c]=0;
+for(uint32_t c=0;c<nc;++c)off[c]=0;
 for(uint32_t c=0;c<512;++c)heap[c]=0;
 for(uint32_t w=0;w<nw;++w) {noc_async_read(errors.get_noc_addr(w),temp,64);noc_async_read_barrier();error|=packet[0];}
 noc_async_read(totals.get_noc_addr(0),base+65536,nc*4);
@@ -166,7 +166,6 @@ if (overflow && !error) {
 }
 for(uint32_t c=0;c<nc;++c) {
     const uint32_t run=count[c];
-    off[c]=total;
     total+=run;
     uint32_t bytes=((run*8+63)/64)*64;
     if(run>max_count)max_count=run;
@@ -179,15 +178,14 @@ for(uint32_t c=0;c<nc;++c) {
             uint32_t v=heap[at];heap[at]=heap[child];heap[child]=v;at=child;}
     }
 }
-off[nc]=total;
 if(total!=2*n)error|=2;
-noc_async_write(base+65536+nc*4,offsets.get_noc_addr(0),(nc+16)*4);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
 uint32_t page = 0, at = 0;
 for(uint32_t c=0;c<nc;++c) {
     uint32_t num=count[c],bytes=((num*8+63)/64)*64;
     if(at+bytes>page_bytes){++page;at=0;}
     const uint32_t line = page * (page_bytes / 64) + at / 64;
+    off[c] = line * 64;
     packet[c % 16] = (line << 8) | num;
     at += bytes;
     if (c % 16 == 15) {
@@ -195,6 +193,7 @@ for(uint32_t c=0;c<nc;++c) {
         noc_async_write_barrier();
     }
 }
+noc_async_write(base+65536+nc*4,offsets.get_noc_addr(0),nc*4);
 for(uint32_t end=512;end>1;--end) {
     uint32_t v=heap[0];heap[0]=heap[end-1];heap[end-1]=v;
     uint32_t p=0;
@@ -233,23 +232,40 @@ GUARD = r"""
 SCATTER = (
     GUARD
     + r"""
-const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),r0=get_compile_time_arg_val(BUILD_CT_R0);
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto cursor=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+nc*4);
-auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+nc*4+64);
-for(uint32_t d=0;d<16;++d)packet[d]=0;
-const uint32_t offsets_addr = base + nc*4 + 128;
-const auto cluster_start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(offsets_addr);
-noc_async_read(offsets.get_noc_addr(0), offsets_addr, nc*4);
-noc_async_read(cursors.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)),base,nc*4);
-noc_async_read_barrier();
-for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(remapped.get_noc_addr(r),base+nc*4,64);noc_async_read_barrier();
-    for(uint32_t s=0;s<2;++s) {
-        packet[0]=r+r0;packet[1]=label[1-s];
-        noc_async_write(base+nc*4+64,entries.get_noc_addr(cluster_start[label[s]] + cursor[label[s]]++),64);noc_async_write_barrier();
+constexpr uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
+constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
+constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
+constexpr uint32_t batch = 32;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t labels = base + nc * 8, packets = labels + batch * 64;
+auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+const auto start = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base + nc * 4);
+const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(labels);
+noc_async_read(offsets.get_noc_addr(0), base + nc * 4, nc * 4);
+noc_async_read(cursors.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)), base, nc * 4);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
+    const uint32_t count = last - r < batch ? last - r : batch;
+    for (uint32_t i = 0; i < count; ++i)
+        noc_async_read(remapped.get_noc_addr(r+i), labels + i*64, 64);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < count; ++i) {
+        // Worker prefixes give disjoint slots even within a shared line.
+        // Match both addresses modulo 64 and retain each packet until ACK.
+        const uint32_t a = ids[i*16], b = ids[i*16+1];
+        for (uint32_t side = 0; side < 2; ++side) {
+            const uint32_t cid = side ? b : a;
+            const uint32_t slot = cursor[cid];
+            cursor[cid] = slot + 1;
+            const uint32_t addr = start[cid] + slot * 8;
+            const uint32_t src = packets + (2*i+side)*64 + addr%64;
+            auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+            packet[0] = r0 + r + i;
+            packet[1] = side ? a : b;
+            noc_async_write<8>(src, pages.get_noc_addr(addr/page_bytes) + addr%page_bytes, 8);
+        }
     }
+    noc_async_write_barrier();
 }
 """
 )
@@ -271,28 +287,6 @@ COPY = (
     + r"""
 const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t head=get_compile_time_arg_val(BUILD_CT_HEAD),base=get_write_ptr(BUILD_SCRATCH);
-auto desc=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto off=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
-auto entry=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+128);
-auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+192);
-uint32_t last_desc = 0xffffffffu;
-for(uint32_t c=get_arg_val<uint32_t>(BUILD_RT_FIRST);c<get_arg_val<uint32_t>(BUILD_RT_LAST);++c) {
-    if (c / 16 != last_desc) {
-        noc_async_read(descriptors.get_noc_addr(c / 16), base, 64);
-        noc_async_read(offsets.get_noc_addr(0) + (c / 16)*64, base + 64, 64);
-        noc_async_read_barrier();
-        last_desc = c / 16;
-    }
-    constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
-    const uint32_t word = desc[c % 16], address = (word >> 8) * 64;
-    const uint32_t page = address / page_bytes, at = address % page_bytes;
-    const uint32_t n = word & 255, start = off[c % 16];
-    for(uint32_t j=0;j<n;j+=8) {
-        for(uint32_t d=0;d<16;++d)packet[d]=0;
-        for(uint32_t k=0;k<8 && j+k<n;++k){noc_async_read(entries.get_noc_addr(start+j+k),base+128,64);noc_async_read_barrier();packet[k*2]=entry[0];packet[k*2+1]=entry[1];}
-        noc_async_write(base+192,pages.get_noc_addr(page)+at+j*8,64);noc_async_write_barrier();
-    }
-}
 
 // One physical prefix per retrieval token. Reads are 64-byte aligned
 // even for D=128/192. Compact short rows in place before a whole-block write.
@@ -302,8 +296,8 @@ constexpr uint32_t begin = get_compile_time_arg_val(BUILD_CT_R0);
 constexpr uint32_t end = begin + get_compile_time_arg_val(BUILD_CT_N);
 constexpr uint32_t origin = begin - begin % rows;
 constexpr uint32_t batch = 8;
-const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_BLOCK_END);
-for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_BLOCK_BEGIN); b < last; b += batch) {
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < last; b += batch) {
     const uint32_t count = last - b < batch ? last - b : batch;
     for (uint32_t i = 0; i < count * rows; ++i) {
         const uint32_t token = origin + b * rows + i;
@@ -405,7 +399,7 @@ def build(
         jobs=jobs(device, slabs, workers=grid.x * grid.y),
         scratch=(nw + 1) * 512,
     )
-    offsets = allocate(tt, device, 1, nc + 16, tt.uint32)
+    offsets = allocate(tt, device, 1, nc, tt.uint32)
     descriptors = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     bounds = allocate(tt, device, 33, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
@@ -428,7 +422,7 @@ def build(
             remapped=64,
             cursors=nc * 4,
             errors=64,
-            offsets=(nc + 16) * 4,
+            offsets=nc * 4,
             descriptors=64,
             bounds=64,
             status=64,
@@ -441,37 +435,14 @@ def build(
     if queue is None:
         stat = read_control(tt, status, 16)
         stats = manifest(nc, stat, dim, r0=r0)
-        page_bytes, npages, total = stat[3:6]
+        page_bytes, npages = stat[3:5]
         guard, guard_pages, limits = {}, {}, {}
     else:
         page_bytes, npages, total = PAGE_BYTES, PAGE_LIMIT, 2 * n
         stats = queue.postings(status, nc, total, dim, r0=r0)
         guard, guard_pages = dict(status=status), dict(status=64)
         limits = dict(fixed_bytes=page_bytes, limit=npages)
-    entries = allocate(tt, device, total, 16, tt.uint32)
-    launch(
-        tt,
-        device,
-        SCATTER,
-        dict(
-            remapped=remapped,
-            cursors=cursors,
-            offsets=offsets,
-            entries=entries,
-            **guard,
-        ),
-        pages=dict(
-            remapped=64,
-            cursors=nc * 4,
-            offsets=(nc + 16) * 4,
-            entries=64,
-            **guard_pages,
-        ),
-        queue=queue,
-        scalars=dict(nc=nc, r0=r0, **limits),
-        jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        scratch=786432,
-    )
+    # Zero alignment gaps before the disjoint 8-byte posting writes.
     pages = allocate(tt, device, npages, page_bytes, tt.uint8)
     launch(
         tt,
@@ -483,6 +454,29 @@ def build(
         scalars=dict(page_bytes=page_bytes),
         jobs=jobs(device, npages, workers=grid.x * grid.y if queue else None),
     )
+    launch(
+        tt,
+        device,
+        SCATTER,
+        dict(
+            remapped=remapped,
+            cursors=cursors,
+            offsets=offsets,
+            pages=pages,
+            **guard,
+        ),
+        pages=dict(
+            remapped=64,
+            cursors=nc * 4,
+            offsets=nc * 4,
+            pages=page_bytes,
+            **guard_pages,
+        ),
+        queue=queue,
+        scalars=dict(nc=nc, r0=r0, page_bytes=page_bytes, **limits),
+        jobs=[dict(j, worker=w) for w, j in enumerate(work)],
+        scratch=786432,
+    )
     blocks = (r0 % PREFIX_BLOCK_ROWS + n + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
     row_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
     token_rows = allocate(tt, device, blocks, row_bytes, tt.uint8)
@@ -490,24 +484,8 @@ def build(
         tt,
         device,
         COPY,
-        dict(
-            descriptors=descriptors,
-            offsets=offsets,
-            entries=entries,
-            prefix=prefix,
-            token_rows=token_rows,
-            pages=pages,
-            **guard,
-        ),
-        pages=dict(
-            descriptors=64,
-            offsets=(nc + 16) * 4,
-            entries=64,
-            prefix=64,
-            token_rows=row_bytes,
-            pages=page_bytes,
-            **guard_pages,
-        ),
+        dict(prefix=prefix, token_rows=token_rows, **guard),
+        pages=dict(prefix=64, token_rows=row_bytes, **guard_pages),
         queue=queue,
         scalars=dict(
             context=context,
@@ -516,17 +494,9 @@ def build(
             r0=r0,
             n=n,
             block_rows=PREFIX_BLOCK_ROWS,
-            page_bytes=PAGE_BYTES,
             **limits,
         ),
-        jobs=[
-            dict(
-                j,
-                block_begin=blocks * j["first"] // nc,
-                block_end=blocks * j["last"] // nc,
-            )
-            for j in jobs(device, nc)
-        ],
+        jobs=jobs(device, blocks, workers=grid.x * grid.y),
     )
     return (
         dict(descriptors=descriptors, pages=pages, token_rows=token_rows),
