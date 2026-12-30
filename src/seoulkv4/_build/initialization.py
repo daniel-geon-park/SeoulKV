@@ -191,12 +191,11 @@ for (uint32_t start = 0; start < last_bucket; start += 16) {
     }
     if (!max_n) continue;
     bool separate = uint64_t(stop-start) * max_n * max_l > (16u << 20) || max_l > max_n;
-    if (start < first_bucket) {
-        // Fallback buckets have their own seed and consume no primary draws.
-        if (!separate) primary->discard((stop-start)*max_n);
-        continue;
-    }
-    for (uint32_t i = start; i < stop; ++i) {
+    // Each worker recovers the exact primary position, including draws for
+    // padded rows in its first partial batch. Fallback consumes none.
+    const uint32_t first_live = std::min(stop, std::max(start, first_bucket));
+    if (!separate) primary->discard((first_live-start)*max_n);
+    for (uint32_t i = first_live; i < std::min(stop, last_bucket); ++i) {
         uint32_t n = size(i,0), k = size(i,1);
         if (separate) {
             if (n) shuffle(n, k, seed + 0x48494552u + i);
@@ -236,7 +235,9 @@ def seed_workers(device, plan):
     )
 
 
-def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
+def seed_program(
+    tt, device, *, keys, leaves, seed, plan=None, worker_offset=0, layer_workers=None
+):
     ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
     # Only long shuffles with more than 128 draws use the GDDR table.
     perm_rows = (keys + 15) // 16 if keys > 32768 and leaves > 128 else 1
@@ -253,14 +254,15 @@ def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
         tensors["schedule"] = plan.tensor
         pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
         buckets = plan.bucket_count or len(plan.ends)
-        workers = seed_workers(device, plan)
-        batches = (buckets + 15) // 16
+        workers = layer_workers or seed_workers(device, plan)
+        unit = 1 if layer_workers else 16
+        batches = (buckets + unit - 1) // unit
         jobs = [
             dict(
                 job,
                 buckets=buckets,
-                first=16 * (i * batches // workers),
-                last=min(buckets, 16 * ((i + 1) * batches // workers)),
+                first=unit * (i * batches // workers),
+                last=min(buckets, unit * ((i + 1) * batches // workers)),
             )
             for i in range(workers)
         ]
@@ -292,9 +294,18 @@ def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None):
     """One disjoint worker range and private RNG scratch per head."""
     widths = [seed_workers(device, plan) for plan in plans]
     grid = device.compute_with_storage_grid_size()
+    # Split the bounded simultaneous layer into bucket ranges. All partial
+    # seed pages have a unique owner per word. Preserve single-worker
+    # ownership of the paged scratch for oversized fallback buckets.
+    layer_workers = None
+    if 24 * len(plans) <= grid.x * grid.y and all(w == 8 for w in widths):
+        layer_workers = 24
+        widths = [layer_workers] * len(plans)
     if sum(widths) > grid.x * grid.y:
         return [
-            make_ids(tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan, queue=queue)
+            make_ids(
+                tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan, queue=queue
+            )
             for plan in plans
         ]
 
@@ -302,7 +313,14 @@ def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None):
     offset = 0
     for plan, width in zip(plans, widths, strict=True):
         output, (io, program) = seed_program(
-            tt, device, keys=keys, leaves=leaves, seed=seed, plan=plan, worker_offset=offset
+            tt,
+            device,
+            keys=keys,
+            leaves=leaves,
+            seed=seed,
+            plan=plan,
+            worker_offset=offset,
+            layer_workers=layer_workers,
         )
         ids.append(output)
         inputs.extend(io)

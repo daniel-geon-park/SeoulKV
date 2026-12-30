@@ -207,8 +207,8 @@ def plan_buckets(
     )
     if queue is not None:
         queue.status("placement", tensors["status"])
-        # The bounded schedule always uses eight seed workers. Actual sizes
-        # and RNG offsets are read by the seed kernel from the live schedule.
+        # Seed workers recover live bucket sizes and RNG offsets from
+        # this schedule, including ranges that start inside a batch.
         return BucketPlan(
             schedule, (), 0, tensors["placement"], buckets, leaf_schedule.MAX_ROWS
         )
