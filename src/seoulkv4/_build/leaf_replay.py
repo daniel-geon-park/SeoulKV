@@ -9,7 +9,6 @@ from . import (
     leaf_reduce,
     leaf_routes,
     leaf_scoring,
-    partition,
     tiling,
 )
 from .leaf_work import FIELDS, WORDS, Op, Packet
@@ -123,6 +122,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             top_one=top_one,
             packet=Packet(local, Op.ONE if top_one else Op.TWO),
             sink=None if top_one else r0,
+            publish=() if top_one else (x["centers"], x["result"]),
         )
 
     one, two = score(True), score(False)
@@ -144,20 +144,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
         compute=leaf_reduce.compute(True),
         compute_cbs=leaf_reduce.buffers(tt, True, head_dim),
     )
-    emit = flow(
-        Op.EMIT,
-        partition.EMIT_FIXED,
-        dict(
-            labels=x["labels"],
-            tokens=x["tokens"],
-            local_centroids=x["centers"],
-            centroids=x["result"],
-            memberships=x["memberships"],
-        ),
-        (64, 64, row_bytes, row_bytes, 64),
-        partition.emit_scratch(head_dim),
-    )
-    return (gather, tile) + iterations * (one, update) + (two, emit)
+    return (gather, tile) + iterations * (one, update) + (two,)
 
 
 def can_trace(tt, device):

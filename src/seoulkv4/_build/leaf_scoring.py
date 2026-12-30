@@ -70,6 +70,30 @@ void kernel_main() {
             cb_push_back(SKV4_CB_CENTERS, depth);
         }
     }
+#ifdef EMIT_SCRATCH
+    // After the last key read, publish the assigned rows while the
+    // matrix engine finishes spill. A worker with no keys may own rows.
+    constexpr auto sa = TensorAccessorArgs<ca.next_compile_time_args_offset()>();
+    constexpr auto da = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
+    constexpr uint32_t batch = 32, bytes = 2*SKV4_DIM;
+    static_assert(batch*bytes <= EMIT_CAPACITY);
+    // The previous top-one assignment has finished. Its private history
+    // is dead until the next fresh assignment, which ignores those IDs.
+    const uint32_t base = get_arg_val<uint32_t>(LEAF_PACKET_JOB) + EMIT_SCRATCH;
+    const auto src = TensorAccessor(sa, LEAF_ARG(EMIT_CENT_BASE), bytes);
+    const auto dst = TensorAccessor(da, LEAF_ARG(EMIT_CENTROIDS), bytes);
+    const uint32_t row = LEAF_ARG(EMIT_CENTER_ROW), leaf = LEAF_ARG(EMIT_LEAF);
+    const uint32_t last = LEAF_ARG(EMIT_CLAST);
+    for (uint32_t c = LEAF_ARG(EMIT_CFIRST); c < last; c += batch) {
+        const uint32_t size = last - c < batch ? last - c : batch;
+        for (uint32_t i = 0; i < size; ++i)
+            noc_async_read(src.get_noc_addr(row+c+i), base+bytes*i, bytes);
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < size; ++i)
+            noc_async_write<bytes>(base+bytes*i, dst.get_noc_addr(leaf+c+i), bytes);
+        noc_async_write_barrier();
+    }
+#endif
 }
 """
 
@@ -472,7 +496,8 @@ class ScoreGroup:
 
 
 def score_program(
-    tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False, sink=None
+    tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False,
+    sink=None, publish=(),
 ):
     if packed_ids and (
         not top_one
@@ -555,6 +580,9 @@ def score_program(
 
     if (sink is not None) != (packet is not None and not top_one):
         raise ValueError("Only fixed Leaf spill requires the sink offset")
+    if len(publish) != (2 if sink is not None else 0):
+        raise ValueError("Fixed Leaf spill needs both center tables")
+    reader = packet.emit_header + READER if publish else READER
     history_offset = packet.history_offset if packet else 0
     writer = (
         f"#define LEAF_SINK {int(sink)}u\n" + SPILL_WRITER
@@ -563,7 +591,7 @@ def score_program(
     )
     kernels = [
         kernel(
-            READER, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles)
+            reader, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles, *publish)
         ),
         kernel(
             COMPUTE,
@@ -591,7 +619,7 @@ def score_program(
             (CB.ROUTES, tt.uint32, 64, max_groups),
         ),
     )
-    inputs = [first.key_tiles, first.center_tiles, first.labels]
+    inputs = [first.key_tiles, first.center_tiles, first.labels, *publish]
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     return inputs, program
 

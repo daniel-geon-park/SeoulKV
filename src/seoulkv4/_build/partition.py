@@ -102,25 +102,19 @@ def emit_scratch(dim):
     return EMIT_BATCH * max(128, 2 * dim)
 
 
-EMIT_HEADER = f"constexpr uint32_t batch = {EMIT_BATCH};\n" + r"""
+EMIT_ROWS = f"constexpr uint32_t batch = {EMIT_BATCH};\n" + r"""
 #ifdef BUILD_RT_KEY_ROW
-[[maybe_unused]] const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
 const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
 #else
 constexpr uint32_t key_row = 0, center_row = 0;
 #endif
-const uint32_t leaf = LEAF_ARG(BUILD_RT_LEAF);
-constexpr uint32_t bytes = 2*SKV4_DIM;
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-"""
-
-EMIT_MEMBERS = r"""
-const uint32_t offset = LEAF_ARG(BUILD_RT_OFFSET);
-constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
-const uint32_t ids = base + batch*64;
+const uint32_t offset = LEAF_ARG(BUILD_RT_OFFSET), leaf = LEAF_ARG(BUILD_RT_LEAF);
+constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0), bytes = 2*SKV4_DIM;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH), ids = base + batch*64;
 auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 const auto token = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids);
-const uint32_t last = LEAF_ARG(BUILD_RT_LAST);
+const uint32_t last = LEAF_ARG(BUILD_RT_LAST), clast = LEAF_ARG(BUILD_RT_CLAST);
 for (uint32_t r = LEAF_ARG(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t size = last - r < batch ? last - r : batch;
     for (uint32_t i = 0; i < size; ++i) {
@@ -136,10 +130,7 @@ for (uint32_t r = LEAF_ARG(BUILD_RT_FIRST); r < last; r += batch) {
     }
     noc_async_write_barrier();
 }
-"""
-
-EMIT_CENTERS = r"""
-const uint32_t clast = LEAF_ARG(BUILD_RT_CLAST);
+// All membership writes have drained. Reuse the same area for center rows.
 for (uint32_t c = LEAF_ARG(BUILD_RT_CFIRST); c < clast; c += batch) {
     const uint32_t size = clast - c < batch ? clast - c : batch;
     for (uint32_t i = 0; i < size; ++i)
@@ -152,15 +143,6 @@ for (uint32_t c = LEAF_ARG(BUILD_RT_CFIRST); c < clast; c += batch) {
 """
 
 
-# Eager emission reuses the membership scratch after draining its writes.
-EMIT_ROWS = EMIT_HEADER + EMIT_MEMBERS + EMIT_CENTERS
-# Fixed top-two already published the memberships.
-EMIT_FIXED = (
-    "const auto source_centroids = TensorAccessor(local_centroids_args, "
-    "LEAF_ARG(BUILD_RT_CENT_BASE), 2*SKV4_DIM);\n"
-    + EMIT_HEADER
-    + EMIT_CENTERS
-)
 EMIT = (
     "const auto& source_labels=labels; const auto& source_centroids=local_centroids;\n"
     + EMIT_ROWS

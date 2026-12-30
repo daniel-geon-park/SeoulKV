@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 
+from seoulkv4._kernels.common.argument_abi import layout
 from . import dm, leaf_schedule as s
 from .leaf_scoring import ARGS as SCORE, SPILL, FRESH_HISTORY
 
@@ -245,6 +246,19 @@ class Packet:
         if int(self.local.shape[-1]) < LOCAL_WORDS:
             raise ValueError("Leaf score packet has no room for winner history")
         return (PACKET - self.op * WORDS) * 4
+
+    @property
+    def emit_header(self):
+        if self.op != Op.TWO or int(self.local.shape[-1]) < LOCAL_WORDS:
+            raise ValueError("Leaf center publication needs the full top-two shard")
+        # The EMIT job is independent of this worker's score range.
+        return (
+            layout(*FIELDS[Op.EMIT]).cpp_defines(
+                "EMIT", base=(Op.EMIT - self.op) * WORDS
+            )
+            + f"#define EMIT_SCRATCH {(PACKET - self.op * WORDS) * 4}\n"
+            + f"#define EMIT_CAPACITY {(LOCAL_WORDS - PACKET) * 4}\n"
+        )
 
     def address(self, writer=0):
         # TILE has one range shared by reader, TRISCs and writer. UPDATE
