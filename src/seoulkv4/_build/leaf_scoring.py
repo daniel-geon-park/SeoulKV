@@ -149,8 +149,9 @@ inline __attribute__((always_inline)) void merge_row(uint32_t i) {
     sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = reduce_lanes<false>(ai, bi);
 }
 
-inline __attribute__((always_inline)) void finish_row(uint32_t i) {
-    sfpi::vUInt lane = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u;
+inline __attribute__((always_inline)) void finish_row(uint32_t i, uint32_t first) {
+    // Restore absolute IDs before the unsigned minimum reduction.
+    sfpi::vUInt lane = (sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u) + sfpi::vUInt(first);
     #pragma GCC unroll 2
     for (uint32_t p = 0; p < 2; ++p) {
         sfpi::vUInt ai = sfpi::dst_reg[72+i+p].mode<sfpi::DataLayout::U32>();
@@ -176,7 +177,7 @@ inline __attribute__((always_inline)) void finish_row(uint32_t i) {
         sfpi::vUInt second = sfpi::dst_reg[104+i+p].mode<sfpi::DataLayout::U32>();
         v_if (ai == winner) {
             a = sfpi::dst_reg[96+i+p].mode<sfpi::DataLayout::U32>();
-            ai = second + (sfpi::as<sfpi::vUInt>(sfpi::vConstTileId) & 15u) + p;
+            ai = second + lane + p;
         } v_endif;
         sfpi::dst_reg[64+i+p].mode<sfpi::DataLayout::U32>() = a;
         sfpi::dst_reg[32+i+p].mode<sfpi::DataLayout::U32>() = ai;
@@ -204,7 +205,7 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
     if (first == 0) {
         #pragma GCC unroll 32
         for (uint32_t v = 0; v < 32; ++v) {
-            const sfpi::vUInt init = (v & 8) ? 0u : 0xff800000u;
+            const sfpi::vUInt init = (v & 8) ? 64u : 0xff800000u;
             sfpi::dst_reg[64+v].mode<sfpi::DataLayout::U32>() = init;
 #if !LEAF_TOP_ONE
             sfpi::dst_reg[96+v].mode<sfpi::DataLayout::U32>() = init;
@@ -217,10 +218,14 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
         for (uint32_t v = 0; v < 8; ++v) {
             const uint32_t i = half * 16 + v;
             sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
+            // IDs are relative to this pair of tiles, modulo 2^32. Advancing
+            // subtracts 64 from each incumbent. New IDs are SFPU immediates.
             sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+            ai = ai - 64u;
 #if !LEAF_TOP_ONE
             sfpi::vUInt b = sfpi::dst_reg[96+i].mode<sfpi::DataLayout::U32>();
             sfpi::vUInt bi = sfpi::dst_reg[104+i].mode<sfpi::DataLayout::U32>();
+            bi = bi - 64u;
 #endif
             #pragma GCC unroll 4
             for (uint32_t j = 0; j < 4; ++j) {
@@ -235,11 +240,11 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
                     b = a;
                     bi = ai;
 #endif
-                    ai = sfpi::vUInt(first) + 16*j;
+                    ai = 16u*j;
 #if !LEAF_TOP_ONE
                 } v_elseif (runner != b) {
                     b = runner;
-                    bi = sfpi::vUInt(first) + 16*j;
+                    bi = 16u*j;
 #endif
                 } v_endif;
                 a = best;
@@ -258,7 +263,7 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
         for (uint32_t half = 0; half < 2; ++half) {
             #pragma GCC unroll 4
             for (uint32_t v = 0; v < 8; v += 2)
-                finish_row(half*16 + v);
+                finish_row(half*16 + v, first);
         }
     }
 }
