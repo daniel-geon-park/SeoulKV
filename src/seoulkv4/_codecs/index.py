@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 
-from seoulkv4._spec import HEAD_DIMS
+from seoulkv4._spec import HEAD_DIMS, validate_lam
 
 VERSION = 3
 _INDEX_VERSION = 4
@@ -100,7 +100,10 @@ def expand_lists(cell, selected):
 def validate_static_cell(c):
     """Check the index without requiring any fixture-only query fields."""
     nc, d = c["centroids"].shape
-    assert d in HEAD_DIMS and 0 < c["p"] <= min(nc, 1536)
+    assert d in HEAD_DIMS
+    if type(c.get("p")) is not int or not 0 < c["p"] <= min(nc, 1536):
+        raise ValueError("invalid Stage-I probe count")
+    validate_lam(c.get("lam"))
     assert torch.isfinite(c["centroids"]).all()
     assert c["upper"].shape == c["lower"].shape == (nc, d // 4)
     assert c["coarse2"].shape == c["coarse_odd"].shape == (nc, d)

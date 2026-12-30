@@ -16,7 +16,7 @@ from seoulkv4._codecs.complete import (
     _restore,
     interleave_legacy_centroids,
 )
-from seoulkv4._spec import CellSpec, IndexSpec
+from seoulkv4._spec import CellSpec, IndexSpec, validate_lam, validate_probe_count
 from seoulkv4._native import posting_bounds
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
@@ -102,17 +102,10 @@ def validate(spec, payload, *, legacy=False, wide=False):
             or info.r1 - info.r0 < 2048
         ):
             raise ValueError("invalid native zones")
-        if (
-            type(nc) is not int
-            or not 32 <= nc <= 65536
-            or nc % 32
-            or type(info.p) is not int
-            or not 16 <= info.p <= min(512, nc)
-            or info.p % 16
-            or not np.isfinite(info.lam)
-            or info.lam < 0
-        ):
-            raise ValueError("invalid native centroid/selector parameters")
+        if type(nc) is not int or not 32 <= nc <= 65536 or nc % 32:
+            raise ValueError("invalid native centroid count")
+        validate_probe_count(info.p, nc)
+        validate_lam(info.lam)
         padded = (nc + 63) // 64 * 64
         if set(co) != {"upper", "scales", "residual"} or set(fi) != {"lower", "tables"}:
             raise ValueError("invalid native centroid buffers")

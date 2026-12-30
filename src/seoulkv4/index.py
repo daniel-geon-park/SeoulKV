@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import math
 import json
 from dataclasses import replace
 from collections.abc import Sequence
-from numbers import Real
 from pathlib import Path
 
 import torch
@@ -14,7 +12,7 @@ import numpy as np
 
 from seoulkv4 import _payload
 from seoulkv4._postings import bound_cell
-from seoulkv4._spec import HEAD_DIMS, IndexSpec
+from seoulkv4._spec import HEAD_DIMS, IndexSpec, validate_lam, validate_probe_count
 from seoulkv4._codecs import complete, native
 from seoulkv4._codecs.index import (
     QUERY_FIELDS,
@@ -34,12 +32,10 @@ def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
         probes = tuple(nprobe)
     else:
         raise ValueError("nprobe must be an integer or four per-head integers")
-    if len(probes) != 4 or any(
-        type(p) is not int or not 16 <= p <= min(512, nc) or p % 16 for p in probes
-    ):
-        raise ValueError(
-            f"each nprobe must be a multiple of 16 in [16, {min(512, nc)}]"
-        )
+    if len(probes) != 4:
+        raise ValueError("nprobe must contain four per-head integers")
+    for p in probes:
+        validate_probe_count(p, nc)
     return probes
 
 
@@ -59,12 +55,7 @@ def _build_options(context, sink, local, nprobe, lam, seed):
     if nc > 65536:
         raise ValueError("centroid count exceeds the Fine selector's 16-bit positions")
     probes = _probe_counts(nprobe, nc)
-    if (
-        isinstance(lam, bool)
-        or not isinstance(lam, Real)
-        or not (math.isfinite(lam) and lam >= 0)
-    ):
-        raise ValueError("lam must be finite and nonnegative")
+    validate_lam(lam)
     if type(seed) is not int or not 0 <= seed <= 2**63 - 1:
         raise ValueError("seed must be a nonnegative signed 64-bit integer")
     return zones, nc, probes
@@ -89,6 +80,10 @@ class SeoulKV4Index:
             for cell in cells
         )
         self._nprobe_source = metadata.get("nprobe_source")
+        # Legacy fixtures can have a larger research budget. Check the
+        # effective value after any explicit load override, before casting.
+        for cell in self._cells:
+            validate_probe_count(cell["p"], len(cell["centroids"]))
         self._payload = payload
         self._spec = IndexSpec.from_host(self._cells, payload)
         d = self._spec.head_dim

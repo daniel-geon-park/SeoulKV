@@ -2,11 +2,25 @@
 
 from dataclasses import dataclass
 from math import lcm
+from numbers import Real
 
 
 HEAD_DIMS = (128, 192, 256)
 FINE_BLOCK_ROWS = 8
 MIDDLE_BLOCK_ROWS = 4
+_FP32_MAX = float.fromhex("0x1.fffffep+127")
+
+
+def validate_probe_count(p, nc):
+    limit = min(512, nc)
+    if type(p) is not int or not 16 <= p <= limit or p % 16:
+        raise ValueError(f"each nprobe must be a multiple of 16 in [16, {limit}]")
+
+
+def validate_lam(lam):
+    # QueryPrepare packs this parameter into one FP32 runtime argument.
+    if isinstance(lam, bool) or not isinstance(lam, Real) or not 0 <= lam <= _FP32_MAX:
+        raise ValueError("lam must be finite, nonnegative and fit in FP32")
 
 
 def dense_pages(count):
