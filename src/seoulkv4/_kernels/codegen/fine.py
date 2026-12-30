@@ -297,7 +297,10 @@ void kernel_main() {
     const uint32_t COHORT_END_CHUNK = TOTAL_CHUNKS * ((COHORT + 1) * 4) / WORKERS;
 #endif
     const uint32_t COHORT_BASE = COHORT_FIRST_CHUNK * 32;
-    const uint32_t COHORT_WIDTH = (COHORT_END_CHUNK - COHORT_FIRST_CHUNK) * 32;
+    // Every cohort participates in the K512 tree. When it owns no rows,
+    // supply one negative-infinity row without changing the live partition.
+    const bool empty_cohort = COHORT_END_CHUNK == COHORT_FIRST_CHUNK;
+    const uint32_t COHORT_WIDTH = empty_cohort ? 32 : (COHORT_END_CHUNK - COHORT_FIRST_CHUNK) * 32;
 #endif
 #endif
 #endif
@@ -1171,6 +1174,15 @@ void kernel_main() {
 #else
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), 4);
+#endif
+#if SKV4_CODEGEN_DYNAMIC
+    if (empty_cohort) {
+        // Fine always sorts a first page. The partial unpack pads the rest.
+        auto pad = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_write_ptr(SKV4_CB_LOCAL_SCORE_TILES));
+        for (uint32_t i = 0; i < 16; ++i) pad[i] = 0xff80ff80u;
+        __sync_synchronize();
+    }
 #endif
     cb_push_back(SKV4_CB_LOCAL_SCORE_TILES, chunks);
     for (uint32_t level = 0, stride = 1; stride < cohorts; ++level, stride *= 2) {
