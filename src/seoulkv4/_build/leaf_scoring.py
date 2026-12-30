@@ -118,26 +118,24 @@ inline sfpi::vUInt maximum(sfpi::vUInt a, sfpi::vUInt b) {
 
 // Dst vectors contain the even or odd columns of four rows. Suppress
 // the last incomplete face and any missing faces before comparing lanes.
-inline void mask_tail(uint32_t live) {
+inline __attribute__((always_inline)) void mask_tail(uint32_t live) {
     const sfpi::vUInt invalid = 0xff800000u;
-    for (uint32_t band = live / 16; band < 4; ++band) {
+    // Each column band shares a predicate across both row halves.
+    // Keep Dst offsets constant even for a partially populated face.
+    #pragma GCC unroll 4
+    for (uint32_t band = 0; band < 4; ++band) {
         const uint32_t col = band * 16;
-        for (uint32_t half = 0; half < 2; ++half) {
-            const uint32_t base = (band / 2) * 32 + (band % 2) * 8 + half * 16;
-            if (col >= live) {
-                #pragma GCC unroll 8
-                for (uint32_t v = 0; v < 8; ++v)
-                    sfpi::dst_reg[base + v].mode<sfpi::DataLayout::U32>() = invalid;
-            } else {
-                #pragma GCC unroll 2
-                for (uint32_t parity = 0; parity < 2; ++parity) {
-                    v_if ((sfpi::vConstTileId & 15) + int32_t(col + parity) >= int32_t(live)) {
-                        #pragma GCC unroll 4
-                        for (uint32_t v = 0; v < 8; v += 2)
-                            sfpi::dst_reg[base + v + parity].mode<sfpi::DataLayout::U32>() = invalid;
-                    } v_endif;
+        if (live >= col + 16) continue;
+        const uint32_t base = (band / 2) * 32 + (band % 2) * 8;
+        #pragma GCC unroll 2
+        for (uint32_t parity = 0; parity < 2; ++parity) {
+            v_if ((sfpi::vConstTileId & 15) + int32_t(col + parity) >= int32_t(live)) {
+                #pragma GCC unroll 4
+                for (uint32_t v = 0; v < 8; v += 2) {
+                    sfpi::dst_reg[base + v + parity].mode<sfpi::DataLayout::U32>() = invalid;
+                    sfpi::dst_reg[base + 16 + v + parity].mode<sfpi::DataLayout::U32>() = invalid;
                 }
-            }
+            } v_endif;
         }
     }
 }
@@ -224,37 +222,41 @@ inline __attribute__((always_inline)) void finish_row(uint32_t i, uint32_t first
 #endif
 }
 
-// Hold winners across all centroid pairs. Clear only the matrix tiles
-// between pairs. Each lane sees IDs in ascending order so equality keeps
-// the earlier candidate until the horizontal merge.
-inline void accumulate_winners(uint32_t first, uint32_t remaining) {
-    if (first == 0) {
-        #pragma GCC unroll 32
-        for (uint32_t v = 0; v < 32; ++v) {
-            const sfpi::vUInt init = (v & 8) ? 64u : 0xff800000u;
-            sfpi::dst_reg[64+v].mode<sfpi::DataLayout::U32>() = init;
-#if !LEAF_TOP_ONE
-            sfpi::dst_reg[96+v].mode<sfpi::DataLayout::U32>() = init;
-#endif
-        }
-    }
+// Initialize from the first face instead of comparing that face with
+// a separate tile of negative infinities. A lane with no live candidate
+// still sees the mask, and increasing IDs break ties as before.
+template <bool initial>
+inline void accumulate_pair() {
     #pragma GCC unroll 2
     for (uint32_t half = 0; half < 2; ++half) {
         #pragma GCC unroll 8
         for (uint32_t v = 0; v < 8; ++v) {
             const uint32_t i = half * 16 + v;
-            sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
-            // IDs are relative to this pair of tiles, modulo 2^32. Advancing
-            // subtracts 64 from each incumbent. New IDs are SFPU immediates.
-            sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
-            ai = ai - 64u;
+            sfpi::vUInt a, ai;
 #if !LEAF_TOP_ONE
-            sfpi::vUInt b = sfpi::dst_reg[96+i].mode<sfpi::DataLayout::U32>();
-            sfpi::vUInt bi = sfpi::dst_reg[104+i].mode<sfpi::DataLayout::U32>();
-            bi = bi - 64u;
+            sfpi::vUInt b, bi;
 #endif
+            if constexpr (initial) {
+                a = sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
+                sfpi::dst_reg[i] = 0.f;
+                ai = 0u;
+#if !LEAF_TOP_ONE
+                b = 0xff800000u;
+                bi = 0u;
+#endif
+            } else {
+                // IDs are relative to the current pair, modulo 2^32.
+                a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
+                ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+                ai = ai - 64u;
+#if !LEAF_TOP_ONE
+                b = sfpi::dst_reg[96+i].mode<sfpi::DataLayout::U32>();
+                bi = sfpi::dst_reg[104+i].mode<sfpi::DataLayout::U32>();
+                bi = bi - 64u;
+#endif
+            }
             #pragma GCC unroll 4
-            for (uint32_t j = 0; j < 4; ++j) {
+            for (uint32_t j = initial ? 1 : 0; j < 4; ++j) {
                 const uint32_t addr = i + 32*(j/2) + 8*(j%2);
                 sfpi::vUInt x = sfpi::dst_reg[addr].mode<sfpi::DataLayout::U32>();
                 const sfpi::vUInt best = maximum(x, a);
@@ -284,6 +286,12 @@ inline void accumulate_winners(uint32_t first, uint32_t remaining) {
 #endif
         }
     }
+}
+
+inline void accumulate_winners(uint32_t first, uint32_t remaining) {
+    if (remaining < 64) mask_tail(remaining);
+    if (first == 0) accumulate_pair<true>();
+    else accumulate_pair<false>();
     if (remaining <= 64) {
         #pragma GCC unroll 2
         for (uint32_t half = 0; half < 2; ++half) {
@@ -318,9 +326,6 @@ void kernel_main() {
                 for (uint32_t k = 0; k < SKV4_TILES; ++k)
                     matmul_tiles(keys, centers, k, offset+k, t);
                 if (!retain) cb_pop_front(centers, SKV4_TILES);
-            }
-            if (remaining < group) {
-                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,mask_tail,0,VectorMode::None,remaining));
             }
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
                 accumulate_winners,0,VectorMode::None,c*32,remaining));
@@ -445,7 +450,7 @@ void kernel_main() {
 
 
 # The stable partition is a permutation. Each live token has a unique
-# output page, so the final score writer can scatter the two IDs itself.
+# output slot, so the final score writer can scatter the two IDs itself.
 SPILL_WRITER = r"""
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
