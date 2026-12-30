@@ -39,26 +39,57 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
         if (c < width) ++cnt[c];
     }
 }
+// Local inclusive counts let independent 16-bucket slabs recover the
+// number of rows in all preceding buckets with one adjacent line.
+for (uint32_t c = 1; c < width; ++c) cnt[c] += cnt[c-1];
 noc_async_write(base, partials.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)), width*4);
 noc_async_write_barrier();
 """
 
 PREFIX = r"""
-const uint32_t width=get_compile_time_arg_val(BUILD_CT_WIDTH),workers=get_compile_time_arg_val(BUILD_CT_WORKERS);
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto rows=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto sums=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+workers*width*4);
-for(uint32_t w=0;w<workers;++w) noc_async_read(partials.get_noc_addr(w),base+w*width*4,width*4);
-noc_async_read_barrier();
-uint32_t prefix=0;
-for(uint32_t c=0;c<width;++c) {
-    uint32_t total=0;
-    for(uint32_t w=0;w<workers;++w) {uint32_t v=rows[w*width+c];rows[w*width+c]=prefix+total;total+=v;}
-    sums[c]=total;prefix+=total;
+constexpr uint32_t workers = get_compile_time_arg_val(BUILD_CT_WORKERS);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t totals = base + workers*128;
+auto rows = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 64);
+auto sums = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(totals);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST); slab < last; ++slab) {
+    const uint32_t offset = slab*64;
+    for (uint32_t w = 0; w < workers; ++w) {
+        const uint64_t src = partials.get_noc_addr(w) + offset;
+        if (slab) noc_async_read<128>(src-64, base+w*128, 128);
+        else noc_async_read<64>(src, base+w*128+64, 64);
+    }
+    noc_async_read_barrier();
+    uint32_t prefix = 0;
+    for (uint32_t w = 0; w < workers; ++w) {
+        auto line = rows + w*32;
+        uint32_t preceding = slab ? line[-1] : 0;
+        prefix += preceding;
+        #pragma GCC unroll 16
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t next = line[c];
+            line[c] = next - preceding;
+            preceding = next;
+        }
+    }
+    for (uint32_t c = 0; c < 16; ++c) {
+        uint32_t total = 0;
+        for (uint32_t w = 0; w < workers; ++w) {
+            const uint32_t value = rows[w*32+c];
+            rows[w*32+c] = prefix + total;
+            total += value;
+        }
+        sums[c] = total;
+        prefix += total;
+    }
+    for (uint32_t w = 0; w < workers; ++w)
+        noc_async_write<64>(base+w*128+64, cursors.get_noc_addr(w)+offset, 64);
+    noc_async_write<64>(totals, counts.get_noc_addr(0)+offset, 64);
+    noc_async_write_barrier();
 }
-for(uint32_t w=0;w<workers;++w) noc_async_write(base+w*width*4,cursors.get_noc_addr(w),width*4);
-noc_async_write(base+workers*width*4,counts.get_noc_addr(0),width*4);noc_async_write_barrier();
 """
+
 
 SCATTER = LABELS + r"""
 constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
@@ -190,9 +221,9 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         dict(partials=partials, cursors=cursors, counts=counts),
         queue=queue,
         pages=dict(partials=width * 4, cursors=width * 4, counts=width * 4),
-        scalars=dict(width=width, workers=workers),
-        jobs=[dict(first=0, last=1)],
-        scratch=max(65536, (workers + 1) * width * 4),
+        scalars=dict(workers=workers),
+        jobs=jobs(device, width // 16, workers=workers),
+        scratch=workers * 128 + 64,
     )
     dim = int(x.shape[-1])
     output = allocate(tt, device, n, dim, tt.bfloat16)
