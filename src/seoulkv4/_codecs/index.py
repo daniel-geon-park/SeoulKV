@@ -76,6 +76,18 @@ def ensure_coarse_metadata(cell):
     return dict(cell, **_coarse_metadata(source, cell["upper"], cell["scale"]))
 
 
+def _check_table(value, length, name, dtype):
+    """Check the logical table before assignment can broadcast or narrow it."""
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.shape != (length,)
+        or not value.is_floating_point()
+        or (value < 0).any()
+        or not torch.isfinite(value.to(dtype)).all()
+    ):
+        raise ValueError(f"invalid Stage-I {name}")
+
+
 def require_group_scale_cell(cell, group=GROUP_SCALE_SIZE):
     """Validate the persisted group-scale summary without transforming it."""
     codec = f"group-scale-{group}-v1"
@@ -88,10 +100,13 @@ def require_group_scale_cell(cell, group=GROUP_SCALE_SIZE):
     if nc % group:
         raise ValueError("grouped Stage-I fixture has a partial centroid group")
     group_scale = cell.get("group_fine_scale")
-    if not isinstance(group_scale, torch.Tensor) or group_scale.shape != (nc // group,):
-        raise ValueError("grouped Stage-I fixture has an invalid compact scale table")
+    _check_table(group_scale, nc // group, "compact Fine scale table", torch.float32)
     repeated = cell.get("fine_scale")
-    if not isinstance(repeated, torch.Tensor) or repeated.shape != (nc,):
+    if (
+        not isinstance(repeated, torch.Tensor)
+        or not repeated.is_floating_point()
+        or repeated.shape != (nc,)
+    ):
         raise ValueError("grouped Stage-I fixture is missing its CPU scale view")
     if not torch.equal(
         repeated.reshape(-1, group), group_scale[:, None].expand(-1, group)
@@ -126,13 +141,17 @@ def validate_static_cell(c):
         ("lower", (nc, d // 4)),
         ("coarse2", (nc, d)),
         ("coarse_odd", (nc, d)),
-        ("coarse_residual_norm", (nc,)),
     ):
         value = c.get(name)
         if not isinstance(value, torch.Tensor) or value.shape != shape:
             raise ValueError(f"invalid Stage-I tensor: {name}")
-    if not torch.isfinite(c["coarse_residual_norm"]).all():
-        raise ValueError("nonfinite Stage-I residual norm")
+        if name in ("upper", "lower"):
+            if value.dtype != torch.uint8:
+                raise ValueError(f"expected packed Stage-I bytes for {name}")
+        elif not value.is_floating_point() or not torch.isfinite(value).all():
+            raise ValueError(f"invalid Stage-I centroid operands: {name}")
+    _check_table(c.get("scale"), nc, "Coarse scale table", torch.float32)
+    _check_table(c.get("coarse_residual_norm"), nc, "residual norm", torch.bfloat16)
     if any(type(c.get(name)) is not int for name in ("context", "r0", "r1", "spill")):
         raise ValueError("expected integer Stage-I bounds and spill")
     lo, hi, spill = c["r0"], c["r1"], c["spill"]
