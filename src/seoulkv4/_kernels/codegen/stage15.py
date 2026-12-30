@@ -1420,6 +1420,9 @@ inline void expand_prefix() {
 __attribute__((noinline)) void s15_compute_0() {
     constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N), PHASE=get_compile_time_arg_val(SKV4_ARG_S15_CT_PHASE);
     compute_kernel_hw_startup(SKV4_CB_PACKED_PREFIX,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
+    // Short codebooks leave some of these workers idle during Fine. Configure
+    // FP32 DEST before the first write, including on non-merge workers.
+    MATH((llk_math_reconfig_remap(true)));
     cb_wait_front(SKV4_CB_QUERY,SKV4_TILES);
     cb_wait_front(SKV4_CB_COMPUTE_CONTROL,1);
     const uint32_t LIVE_CHUNKS=read_tile_value(SKV4_CB_COMPUTE_CONTROL,0,1);
@@ -1733,7 +1736,7 @@ __attribute__((noinline)) void s15_compute_2() {
     const bool compact_pair=ckernel::read_tile_value(SKV4_CB_QUERY_READY,0,10)<=6*1024;
     const uint32_t incoming=compact_pair?2:(shard==0?3:1);
     reconfig_data_format(SKV4_CB_PEER_VALUES,SKV4_CB_PEER_VALUES);
-    pack_untilize_dest_init<TILES,TILES>(SKV4_CB_MERGED_VALUES);
+    pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_VALUES);
     CircularBuffer own_score(SKV4_CB_FRONTIER_VALUES),own_id(SKV4_CB_FRONTIER_INDICES),local_ready(SKV4_CB_COMPACT_TOPK_INPUT);
     CircularBuffer score_cb(SKV4_CB_PEER_VALUES),id_cb(SKV4_CB_PEER_INDICES),out_score(SKV4_CB_MERGED_VALUES),out_id(SKV4_CB_MERGED_INDICES);
 #if SKV4_PROFILE
@@ -1794,7 +1797,7 @@ __attribute__((noinline)) void s15_compute_2() {
         pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_VALUES,1,0,SURV_VALUES);
         out_score.push_back(1);
     }
-    pack_untilize_dest_init<TILES,TILES>(SKV4_CB_MERGED_INDICES);
+    pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_INDICES);
     out_id.reserve_back(1);
     pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_INDICES,1,0,SURV_IDS);
     out_id.push_back(1);
