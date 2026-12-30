@@ -115,7 +115,8 @@ void kernel_main() {
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_RT_SCALES), 64);
     const auto residual = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_RT_RESIDUAL), 64);
     const auto qnorm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_RT_QNORM), 64);
-    const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_RT_QUERY), 2048);
+    constexpr uint32_t query_page = SKV4_CODEGEN_WAIT_QUERY ? 256 : 2048;
+    const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_RT_QUERY), query_page);
     const uint32_t first_chunk = get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST_CHUNK);
 #if !SKV4_CODEGEN_SELECT
     auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
@@ -210,13 +211,16 @@ void kernel_main() {
 #endif
 #endif
     cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
-    // The shared query keeps its full tile ABI. Gather four BF16 rows
-    // from each top face into two adjacent 4x16 faces in this private CB.
+    // Live Q writers pack both 4x16 faces in one 256 B L1 page.
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         const uint64_t src = query.get_noc_addr(tile);
         const uint32_t dst = get_write_ptr(SKV4_CB_QUERY) + tile * 256;
-        noc_async_read(src, dst, 128);
-        noc_async_read(src + 512, dst + 128, 128);
+        if constexpr (SKV4_CODEGEN_WAIT_QUERY) {
+            noc_async_read(src, dst, 256);
+        } else {
+            noc_async_read(src, dst, 128);
+            noc_async_read(src + 512, dst + 128, 128);
+        }
     }
     noc_async_read_barrier();
 #if SKV4_CODEGEN_SELECT

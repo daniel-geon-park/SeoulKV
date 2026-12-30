@@ -138,6 +138,8 @@ def build_cell(
             tt, device, value.contiguous().view(torch.uint8).reshape(1, 64), tt.uint8
         )
     query = external_query
+    if wait_query and (query is None or tuple(query.shape) != (plan.tiles, 128)):
+        raise ValueError("live Coarse requires one packed 4x32 Q row per tile")
     if query is None:
         from seoulkv4._kernels.stage1_coarse.coarse_native_codec import stripe_order
 

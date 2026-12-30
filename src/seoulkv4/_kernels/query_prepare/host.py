@@ -96,6 +96,10 @@ def build(
     if scales is not None and (not torch.isfinite(scales).all() or (scales <= 0).any()):
         raise ValueError("positive finite key scales required")
 
+    consumers = [[] for _ in range(4)] if consumer_groups is None else consumer_groups
+    if len(consumers) != 4 or any(len(g) > abi.MAX_COARSE_CONSUMERS for g in consumers):
+        raise ValueError("one bounded Coarse consumer group per Q group required")
+
     def allocate(shape, *, tiled=False, dram=False, dtype=None):
         return tt.allocate_tensor_on_device(
             tt.Shape(shape),
@@ -120,7 +124,14 @@ def build(
         )
     )
     plan = TilePlan(head_dim)
-    coarse = [allocate((1, 1, 32, plan.dim), tiled=True) for _ in range(4)]
+    # Live consumers use two adjacent 4x16 faces, in the exact order of
+    # their 256 B matmul operand. Standalone diagnostics use full tiles.
+    coarse = [
+        allocate((plan.tiles, 128))
+        if group
+        else allocate((1, 1, 32, plan.dim), tiled=True)
+        for group in consumers
+    ]
     fine = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]
     norm = [allocate((1, 64), dtype=tt.uint8) for _ in range(4)]
     stage15 = allocate((1, 4, 32, 256), tiled=True)
@@ -137,9 +148,6 @@ def build(
         raise ValueError(f"QueryPrepare requires {writer_count} writer cores")
     if any(not (0 <= x < grid.x and 0 <= y < grid.y) for x, y in points):
         raise ValueError("QueryPrepare core outside worker grid")
-    consumers = [[] for _ in range(4)] if consumer_groups is None else consumer_groups
-    if len(consumers) != 4 or any(len(g) > abi.MAX_COARSE_CONSUMERS for g in consumers):
-        raise ValueError("one bounded Coarse consumer group per Q group required")
     consumer_points = [point for group in consumers for point in group]
     if len(set(consumer_points)) != len(consumer_points) or set(points) & set(
         consumer_points
@@ -388,6 +396,14 @@ def bind(tt, state, q):
     state["binding_source"] = "device"
 
 
+def _coarse_tile(rows):
+    if rows.ndim == 4:
+        return rows
+    # Reverse 4x16 face packing at this diagnostic boundary only.
+    top = rows.view(-1, 2, 4, 16).permute(2, 0, 1, 3).reshape(1, 1, 4, -1)
+    return torch.nn.functional.pad(top, (0, 0, 0, 28))
+
+
 def readback(tt, state):
     metadata = torch.stack(
         [
@@ -396,7 +412,7 @@ def readback(tt, state):
         ]
     )
     return dict(
-        coarse=[tt.to_torch(x) for x in state["coarse"]],
+        coarse=[_coarse_tile(tt.to_torch(x)) for x in state["coarse"]],
         fine=[tt.to_torch(x) for x in state["fine"]],
         norm=metadata[:, :4],
         query_sum=metadata[:, SUM_WORD_OFFSET : SUM_WORD_OFFSET + 4],

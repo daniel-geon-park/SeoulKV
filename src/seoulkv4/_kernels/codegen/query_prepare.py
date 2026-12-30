@@ -361,7 +361,9 @@ void kernel_main() {
     constexpr auto pa = TensorAccessorArgs<na.next_compile_time_args_offset()>();
     constexpr auto ma = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
     constexpr auto ra = TensorAccessorArgs<ma.next_compile_time_args_offset()>();
-    const auto coarse = TensorAccessor(ca, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COARSE), 2048);
+    const uint32_t consumers = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_CONSUMER_COUNT);
+    const uint32_t page_bytes = consumers ? 256 : 2048;
+    const auto coarse = TensorAccessor(ca, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COARSE), page_bytes);
     const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_FINE), 2048);
     const auto norm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_NORM), 64);
     const auto stage15 = TensorAccessor(pa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_STAGE15), 2048);
@@ -404,7 +406,7 @@ void kernel_main() {
     for (uint32_t c = 0; c < SKV4_DIM / SKV4_QP_WRITERS; ++c) {
         const uint32_t src = worker * (SKV4_DIM / SKV4_QP_WRITERS) + c;
         const uint32_t column = SKV4_QP_COARSE_SOURCE[src];
-        const uint32_t off = SKV4_QP_PRODUCT_OFFSET[c];
+        const uint32_t off = consumers ? ((c / 16) * 64 + c % 16) : SKV4_QP_PRODUCT_OFFSET[c];
         #pragma GCC unroll 4
         for (uint32_t h = 0; h < 4; ++h)
             cq[off + h * 16] = raw[h * 256 + column];
@@ -424,13 +426,12 @@ void kernel_main() {
     __sync_synchronize();
     for (uint32_t tile = 0; tile < SKV4_TILES / SKV4_QP_WRITERS; ++tile) {
         const uint32_t dest = worker * (SKV4_TILES / SKV4_QP_WRITERS) + tile;
-        noc_async_write(scratch + tile * 2048, coarse.get_noc_addr(dest), 2048);
+        noc_async_write(scratch + tile * page_bytes, coarse.get_noc_addr(dest), page_bytes);
     }
     if (worker == 0) noc_async_write(scratch + 5 * SKV4_QP_PACKET_BYTES, norm.get_noc_addr(0), 64);
     noc_async_write_barrier();
     QP_END(W_EARLY_PUBLISH)
     QP_BEGIN(W_EARLY_JOIN)
-    const uint32_t consumers = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_CONSUMER_COUNT);
     if (consumers != 0) {
         if (worker == 0) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
