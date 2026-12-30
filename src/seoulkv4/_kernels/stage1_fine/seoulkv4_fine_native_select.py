@@ -35,7 +35,7 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
     """Reference the source-owned Fine union used by the device writer.
 
     ``positions`` are coarse-row positions, not cluster IDs.  Each owner gets
-    a contiguous, 512-position-aligned range so concatenating owner outputs
+    a contiguous, 128-position-aligned range so concatenating owner outputs
     preserves the ascending ``coarse_ids`` order without another sort.
     """
     coarse_ids = torch.as_tensor(coarse_ids).long().flatten()
@@ -43,10 +43,10 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
     positions = torch.as_tensor(positions).long()
     if positions.ndim != 2 or positions.shape[0] != 4:
         raise ValueError("positions must have shape [4, P]")
-    if owners not in (4, 8):
-        raise ValueError("Fine uses four or eight bitmap owners")
+    if owners not in (4, 8, 16):
+        raise ValueError("Fine uses four, eight or sixteen bitmap owners")
     live = coarse_ids.numel()
-    pages = (live + 511) // 512
+    blocks = (live + 127) // 128
     selected_positions = []
     status = 0
     mapped = torch.full_like(positions, 0xFFFFFFFF)
@@ -63,8 +63,8 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
             mapped[h, original] = coarse_ids[accepted]
     union = set().union(*per_head)
     for owner in range(owners):
-        first = pages * owner // owners * 512
-        end = min(live, pages * (owner + 1) // owners * 512)
+        first = blocks * owner // owners * 128
+        end = min(live, blocks * (owner + 1) // owners * 128)
         selected_positions.extend(sorted(i for i in union if first <= i < end))
     selected = coarse_ids[torch.tensor(selected_positions, dtype=torch.long)]
     return selected, mapped, status

@@ -2292,7 +2292,8 @@ void kernel_main() {
     // semaphore region to the next program.
     noc_async_atomic_barrier();
 #if SKV4_CODEGEN_DIRECT_ROWS
-    const uint32_t owners = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS) >= 8 ? 8 : 4;
+    const uint32_t selectors = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
+    const uint32_t owners = selectors >= 16 ? 16 : (selectors >= 8 ? 8 : 4);
     auto union_xy = [&](uint32_t i) {
         const uint32_t pair = get_arg_val<uint32_t>(union_xy_base + i / 2);
         return (pair >> (16 * (i & 1))) & 65535;
@@ -2329,7 +2330,7 @@ void kernel_main() {
 #else
     if (owner >= owners) return;
 #endif
-    // The first four workers build the per-head bitmaps. The next four
+    // The first four workers build the per-head bitmaps. The other owners
     // join after sending their own K512 frontiers to the roots.
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_BITMAP_B", 0);
@@ -2339,7 +2340,6 @@ void kernel_main() {
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
     constexpr uint32_t MAX_BITMAP_PAGES = (MAX_TOTAL + 511) / 512;
-    const uint32_t BITMAP_PAGES = (TOTAL + 511) / 512;
     constexpr uint32_t BITMAP_BYTES = MAX_BITMAP_PAGES * 64;
     constexpr uint32_t MAX_OWNER_PAGES = (MAX_BITMAP_PAGES + 3) / 4;
 #else
@@ -2352,6 +2352,10 @@ void kernel_main() {
     constexpr uint32_t BITMAP_BYTES = BITMAP_PAGES * 64;
     constexpr uint32_t MAX_OWNER_PAGES = (BITMAP_PAGES + 3) / 4;
 #endif
+    // A 16-byte L1 transaction covers 128 consecutive positions. Retain
+    // the existing 64-byte aligned CB allocation for the four-owner case.
+    const uint32_t blocks = (TOTAL + 127) / 128;
+    const uint32_t used_bytes = blocks * 16;
     constexpr uint32_t MAX_SLICE_BYTES = MAX_OWNER_PAGES * 64;
     constexpr uint32_t MAX_OWNER_KEYS = MAX_OWNER_PAGES * 512;
     constexpr uint32_t REMOTE_OFF = BITMAP_BYTES;
@@ -2366,8 +2370,8 @@ void kernel_main() {
         auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
         auto own_bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch);
-        for (uint32_t offset = 0; offset < BITMAP_BYTES; offset += MEM_ZEROS_SIZE) {
-            const uint32_t left = BITMAP_BYTES - offset;
+        for (uint32_t offset = 0; offset < used_bytes; offset += MEM_ZEROS_SIZE) {
+            const uint32_t left = used_bytes - offset;
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), union_scratch + offset,
                            left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
         }
@@ -2388,8 +2392,8 @@ void kernel_main() {
         }
         cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
         __sync_synchronize();
+        // The diagnostic result stays in scratch through the final barrier.
         noc_async_write(scratch, heads.get_noc_addr(head), P * 4);
-        noc_async_write_barrier();
     }
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_BITMAP_E", 0);
@@ -2414,24 +2418,24 @@ void kernel_main() {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_UNION_BITMAPS_READY)), 1);
     }
-    const uint32_t shift = owners == 8 ? 3 : 2;
-    const uint32_t page_first = BITMAP_PAGES * owner >> shift;
-    const uint32_t page_end = BITMAP_PAGES * (owner + 1) >> shift;
+    const uint32_t shift = owners == 16 ? 4 : (owners == 8 ? 3 : 2);
+    const uint32_t page_first = blocks * owner >> shift;
+    const uint32_t page_end = blocks * (owner + 1) >> shift;
     const uint32_t owner_pages = page_end - page_first;
-    const uint32_t first_pos = page_first * 512;
+    const uint32_t first_pos = page_first * 128;
     const uint32_t owner_keys =
-        TOTAL - first_pos < owner_pages * 512 ? TOTAL - first_pos : owner_pages * 512;
+        TOTAL - first_pos < owner_pages * 128 ? TOTAL - first_pos : owner_pages * 128;
     if (owner_pages) {
         for (uint32_t h = 0; h < 4; ++h) {
             if (h == owner) continue;
             const uint32_t xy = union_xy(h);
-            noc_async_read(get_noc_addr(xy & 255, xy >> 8, union_scratch + page_first * 64),
+            noc_async_read(get_noc_addr(xy & 255, xy >> 8, union_scratch + page_first * 16),
                 union_scratch + REMOTE_OFF + h * MAX_SLICE_BYTES,
-                owner_pages * 64);
+                owner_pages * 16);
         }
     }
     // Load only this owner's contiguous tag slice, rather than all tags on one
-    // root.  Slice starts are 2KiB aligned and retain narrow-transfer alignment.
+    // root.  Slice starts are 512-byte aligned and retain narrow-transfer alignment.
     for (uint32_t copied = 0; copied < owner_keys * 4;) {
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
@@ -2462,19 +2466,19 @@ void kernel_main() {
 #endif
     /*@FN_DU_COUNT_B*/
     const auto bitmap0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        owner == 0 ? union_scratch + page_first * 64
+        owner == 0 ? union_scratch + page_first * 16
                   : union_scratch + REMOTE_OFF);
     const auto bitmap1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        owner == 1 ? union_scratch + page_first * 64
+        owner == 1 ? union_scratch + page_first * 16
                   : union_scratch + REMOTE_OFF + MAX_SLICE_BYTES);
     const auto bitmap2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        owner == 2 ? union_scratch + page_first * 64
+        owner == 2 ? union_scratch + page_first * 16
                   : union_scratch + REMOTE_OFF + 2 * MAX_SLICE_BYTES);
     const auto bitmap3 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        owner == 3 ? union_scratch + page_first * 64
+        owner == 3 ? union_scratch + page_first * 16
                   : union_scratch + REMOTE_OFF + 3 * MAX_SLICE_BYTES);
     uint32_t count = 0;
-    for (uint32_t w = 0; w < owner_pages * 16; ++w) {
+    for (uint32_t w = 0; w < owner_pages * 4; ++w) {
         const uint32_t word0 = bitmap0[w];
         const uint32_t word1 = bitmap1[w];
         const uint32_t word2 = bitmap2[w];
@@ -2510,14 +2514,14 @@ void kernel_main() {
         union_scratch + CONTROL_OFF + owner * 16);
     control[0] = count;
     control[1] = local_status;
+    __sync_synchronize();
     if (owner) {
         noc_async_write(reinterpret_cast<uint32_t>(control),
             get_noc_addr(root_x, root_y, union_scratch + CONTROL_OFF + owner * 16), 16);
         noc_async_write_barrier();
     }
     noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(SKV4_SEM_UNION_COUNTS_READY)), 1);
-    auto offsets = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        union_scratch + OFFSETS_OFF);
+    uint32_t prefix = 0;
     if (owner == 0) {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_UNION_COUNTS_READY)), owners);
@@ -2526,29 +2530,28 @@ void kernel_main() {
         for (uint32_t h = 0; h < owners; ++h) {
             auto c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                 union_scratch + CONTROL_OFF + h * 16);
-            offsets[h] = total;
+            // Each non-root receives exactly one value and resets it on
+            // exit. Prefix zero also needs a positive ready notification.
+            if (h) {
+                const uint32_t xy = union_xy(h);
+                noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8,
+                    get_semaphore(SKV4_SEM_UNION_OFFSETS_READY)), total + 1);
+            }
             total += c[0];
             status |= c[1];
-        }
-        for (uint32_t h = 1; h < owners; ++h) {
-            const uint32_t xy = union_xy(h);
-            noc_async_write(reinterpret_cast<uint32_t>(offsets),
-                get_noc_addr(xy & 255, xy >> 8, union_scratch + OFFSETS_OFF), 64);
-        }
-        noc_async_write_barrier();
-        for (uint32_t h = 1; h < owners; ++h) {
-            const uint32_t xy = union_xy(h);
-            noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(SKV4_SEM_UNION_OFFSETS_READY)), 1);
         }
         auto header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             union_scratch + HEADER_OFF);
         for (uint32_t j = 0; j < 16; ++j) header[j] = 0xffffffff;
         header[0] = total;
         header[1] = status;
+        __sync_synchronize();
         noc_async_write(reinterpret_cast<uint32_t>(header), output.get_noc_addr(0), 64);
     } else {
-        noc_semaphore_wait_min(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_UNION_OFFSETS_READY)), 1);
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_semaphore(SKV4_SEM_UNION_OFFSETS_READY));
+        noc_semaphore_wait_min(ready, 1);
+        prefix = *ready - 1;
     }
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_COUNT_E", 0);
@@ -2560,7 +2563,6 @@ void kernel_main() {
     DeviceTimestampedData("SKV_FN_DU_ENUM_B", 0);
 #endif
     /*@FN_DU_ENUM_B*/
-    const uint32_t prefix = offsets[owner];
     auto list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         union_scratch + LIST_OFF) + (prefix & 15u);
     const uint32_t emitted = count;
