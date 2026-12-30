@@ -25,6 +25,26 @@ def scaled_norm(q, lam):
     return out
 
 
+def query_sum(q):
+    """Preserve ordinary FP32 reduction and recover overflow cancellation."""
+    import math
+
+    import torch
+
+    q = q.float()
+    sums = q.sum(dim=-1)
+    bad = ~torch.isfinite(sums)
+    if bad.any():
+        # Input validation requires finite BF16 coordinates. Use an accurate
+        # wider reduction even if large opposite terms hide a tiny residual.
+        sums[bad] = torch.tensor(
+            [math.fsum(row) for row in q[bad].tolist()],
+            dtype=torch.float64,
+            device=q.device,
+        ).float()
+    return sums
+
+
 def allocate_status(tt, device, slots):
     import torch
 

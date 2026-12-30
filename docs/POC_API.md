@@ -331,8 +331,11 @@ the Stage 1.5 and refinement operands. This preserves representable operands.
 The Coarse margin uses the scaled norm `lam * ||Q||`. For heads whose
 squares overflow FP32 or may lose significant terms to underflow, the
 writer recomputes the norm from the original BF16 row at a safe exponent.
-A zero `lam` gives a zero margin. Finite input alone does not guarantee that
-the final norm, an operand or an attention score fits its destination format.
+A zero `lam` gives a zero margin. If a partial sum of Q overflows,
+QueryPrepare recovers the sum from the BF16 exponents and significands,
+so opposite terms cancel before conversion to FP32. Finite input alone
+does not guarantee that the final norm, sum, operand or attention score
+fits its destination format.
 
 **First call.** The constructor borrows the complete index and device, without
 accepting K/V. The first `run(q)` materializes the index if needed, then uses

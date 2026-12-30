@@ -389,6 +389,32 @@ uint32_t rescaled_norm(const uint16_t* row, uint32_t lambda_bits) {
     out.f = e >= 127 ? norm * (unit.f * lam.f) : (norm * unit.f) * lam.f;
     return out.u;
 }
+// Opposite finite BF16 terms can overflow separate partial sums. Accumulate
+// in units of 2^-133 with 16-bit exponent buckets before converting to FP32.
+// A bucket including its carry fits int32: D <= 256 and 256*(255<<15)
+// leaves more than 2^16 of headroom.
+__attribute__((noinline,noclone))
+uint32_t recovered_sum(const uint16_t* row) {
+    static_assert(SKV4_DIM <= 256);
+    int32_t part[17] = {};
+    for (uint32_t c = 0; c < SKV4_DIM; ++c) {
+        const uint32_t x = row[c], e = (x >> 7) & 255;
+        const uint32_t shift = e ? e - 1 : 0;
+        const int32_t v = int32_t(((x & 127) | (e ? 128 : 0)) << (shift & 15));
+        part[shift >> 4] += (x & 0x8000u) ? -v : v;
+    }
+    // Balance the digits first so cancellation takes place in integers.
+    for (uint32_t i = 0; i < 16; ++i) {
+        const int32_t carry = (part[i] + 32768) >> 16;
+        part[i] -= carry * 65536;
+        part[i + 1] += carry;
+    }
+    float sum = 0.f;
+    for (int i = 16; i >= 0; --i)
+        sum = sum * 65536.f + float(part[i]) * 0x1p-133f;
+    union { float f; uint32_t u; } result{sum};
+    return result.u;
+}
 inline bool overflow_product(uint32_t product) {
     return (product >> 16) == 0x7f00u && uint16_t(product) != 0;
 }
@@ -504,7 +530,9 @@ void kernel_main() {
             // zero. Above ||Q|| = 2^-51 their relative effect is < 2^-16.
             nq[h] = !lam ? 0 : (n >= 0x7f800000u || !n || n + (51u << 23) < lam)
                 ? rescaled_norm(raw + h * 256, lam) : n;
-            nq[SKV4_QUERY_SUM_WORD_OFFSET + h] = norms[1024 + tile_offset(h, 0)];
+            const uint32_t sum = norms[1024 + tile_offset(h, 0)];
+            nq[SKV4_QUERY_SUM_WORD_OFFSET + h] = (sum & 0x7fffffffu) >= 0x7f800000u
+                ? recovered_sum(raw + h * 256) : sum;
         }
     }
     QP_END(W_WAIT_NORM)

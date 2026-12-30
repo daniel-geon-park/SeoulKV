@@ -14,6 +14,7 @@ from seoulkv4._kernels.common.cb_layout import direct_fp32_config
 from seoulkv4._kernels.common.query_metadata import (
     SUM_WORD_OFFSET,
     allocate_status,
+    query_sum,
     scaled_norm,
 )
 from seoulkv4._kernels.common.core_ranges import core_ranges
@@ -71,7 +72,7 @@ def reference(q, scales, lambdas):
         coarse=coarse,
         fine=fine,
         norm=norms,
-        query_sum=qg.float().sum(dim=-1),
+        query_sum=query_sum(qg),
         stage15=prepare_matrix_query(q15, dim),
         matrix=matrix_query(qs, dim),
         compact=q.reshape(1, 1, 16, dim).bfloat16(),
