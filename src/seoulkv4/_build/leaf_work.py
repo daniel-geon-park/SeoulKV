@@ -227,7 +227,10 @@ class Packet:
 
     @property
     def paired(self):
-        return self.op == Op.READER
+        return self.op in (Op.TILE, Op.READER)
 
     def address(self, writer=0):
-        return self.local.buffer_address() + (self.op + writer) * WORDS * 4
+        # TILE has one range shared by reader, TRISCs and writer. UPDATE
+        # alone has an independent job in the following packet slot.
+        op = Op.WRITER if self.op == Op.READER and writer else self.op
+        return self.local.buffer_address() + op * WORDS * 4

@@ -505,6 +505,7 @@ def tile_operands(tt, device, buckets, *, defer_sync=False):
             pages=dict(rows=2 * dim, tiles=2048),
             scalars={},
             jobs=jobs,
+            writer_jobs=jobs,
             scratch=64,
             compute=tiling.COMPUTE,
             compute_cbs=tiling.buffers(tt, dim),

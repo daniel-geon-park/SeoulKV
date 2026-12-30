@@ -158,6 +158,7 @@ class LayerSequence:
         args = dict(
             src=rows.buffer_address(), dst=output.buffer_address(), rows_count=n
         )
+        work = jobs(device, blocks, workers=110, extra=lambda _: args)
         self.submit(
             dm.dataflow_program(
                 tt,
@@ -167,7 +168,8 @@ class LayerSequence:
                 head_dim=dim,
                 pages=dict(rows=2 * dim, tiles=2048),
                 scalars={},
-                jobs=jobs(device, blocks, workers=110, extra=lambda _: args),
+                jobs=work,
+                writer_jobs=work,
                 scratch=64,
                 compute=tiling.COMPUTE,
                 compute_cbs=tiling.buffers(tt, dim),

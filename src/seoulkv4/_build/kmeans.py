@@ -275,6 +275,9 @@ def spherical(
     tile_args = dict(
         src=c.buffer_address(), dst=center_tiles.buffer_address(), rows_count=padded
     )
+    tile_work = jobs(
+        device, padded // 32, workers=grid.x * grid.y, extra=lambda _: tile_args
+    )
     retile = dataflow_program(
         tt,
         device,
@@ -283,9 +286,8 @@ def spherical(
         head_dim=head_dim,
         pages=dict(rows=2 * head_dim, tiles=2048),
         scalars={},
-        jobs=jobs(
-            device, padded // 32, workers=grid.x * grid.y, extra=lambda _: tile_args
-        ),
+        jobs=tile_work,
+        writer_jobs=tile_work,
         scratch=64,
         compute=tiling.COMPUTE,
         compute_cbs=tiling.buffers(tt, head_dim),
