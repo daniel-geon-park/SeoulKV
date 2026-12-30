@@ -15,7 +15,7 @@ def buffers(tt):
     # One tile carries four 256-coordinate partials. Raw bits preserve FP32.
     return (
         (FoldCB.PARTIALS, tt.uint32, 4096, 8),
-        (FoldCB.TOTAL, tt.float32, 4096, 1),
+        (FoldCB.TOTAL, tt.bfloat16, 2048, 1),
         (FoldCB.RECIPROCAL, tt.uint32, 4096, 1),
     )
 
@@ -29,7 +29,6 @@ const uint32_t workers = get_compile_time_arg_val(BUILD_CT_WORKERS);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t output_row = base + 4 * 64;
 auto cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(output_row);
 constexpr uint32_t in = SKV4_CB_PARTIALS;
 constexpr uint32_t out = SKV4_CB_TOTAL;
 for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
@@ -52,23 +51,19 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     FloatWord reciprocal;
     reciprocal.f = n ? 1.f / float(n) : 0.f;
     cb_reserve_back(SKV4_CB_RECIPROCAL, 1);
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_RECIPROCAL)) = reciprocal.u;
+    auto tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_RECIPROCAL));
+    tag[0] = reciprocal.u;
     cb_push_back(SKV4_CB_RECIPROCAL, 1);
     cb_wait_front(out, 1);
     if (!n) {
         noc_async_read(previous.get_noc_addr(cfirst+c), output_row, 2*SKV4_DIM);
         noc_async_read_barrier();
-    } else {
-        auto mean = reinterpret_cast<const volatile tt_l1_ptr float*>(get_read_ptr(out));
-        const float norm = mean[256];
-        FloatWord epsilon;
-        epsilon.u = get_compile_time_arg_val(BUILD_CT_EPSILON_BITS);
-        float inv = invnorm(norm, epsilon.f);
-        for (uint32_t d = 0; d < SKV4_DIM; ++d) row[d] = to_bf16(mean[d]*inv);
     }
-    cb_pop_front(out, 1);
-    noc_async_write(output_row, output.get_noc_addr(cfirst+c), 2*SKV4_DIM);
+    // Preserve the old row byte-for-byte for an empty centroid.
+    const uint32_t src = n ? get_read_ptr(out) : output_row;
+    noc_async_write(src, output.get_noc_addr(cfirst+c), 2*SKV4_DIM);
     noc_async_write_barrier();
+    cb_pop_front(out, 1);
 }
 """
 
@@ -98,8 +93,8 @@ inline void fold_partials(uint32_t first, uint32_t live) {
 }
 
 // The first face of tile 1 contains one complete FP32 sum. Reuse tile 0
-// for the squares and send the mean and its squared norm in the same PACK.
-inline void mean_and_norm(uint32_t reciprocal) {
+// for the squares. Keep the mean and its ordered norm in Dst.
+[[gnu::noinline, gnu::noclone]] void mean_and_norm(uint32_t reciprocal) {
     const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(reciprocal));
     #pragma GCC unroll 8
     for (uint32_t j = 0; j < SKV4_TILES; ++j) {
@@ -112,7 +107,10 @@ inline void mean_and_norm(uint32_t reciprocal) {
     // before the first transpose, even though only L0..L3 hold the row.
     #pragma GCC unroll 8
     for (uint32_t j = 0; j < SKV4_TILES; ++j) {
-        sfpi::vFloat a = sfpi::dst_reg[40+j], b = 0.f, c = 0.f, d = 0.f;
+        // Feed all four inputs the same squares. Each subvector will
+        // have the same ordered norm, so rescaling needs no transpose.
+        sfpi::vFloat a = sfpi::dst_reg[40+j], b = sfpi::dst_reg[40+j];
+        sfpi::vFloat c = sfpi::dst_reg[40+j], d = sfpi::dst_reg[40+j];
         sfpi::subvec_transp(a, b, c, d);
         const uint32_t base = (j/2)*8 + (j&1);
         sfpi::dst_reg[base] = a;
@@ -133,6 +131,31 @@ inline void mean_and_norm(uint32_t reciprocal) {
         }
     }
     sfpi::dst_reg[40] = norm;
+}
+
+[[gnu::noinline, gnu::noclone]] void normalize_center() {
+    const sfpi::vFloat norm = sfpi::dst_reg[40];
+    const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(norm);
+    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0x5f3759dfu) - sfpi::shft(bits, -1));
+    for (uint32_t i = 0; i < 4; ++i) y = y * (1.5f - 0.5f * norm * y * y);
+    v_if (norm < FOLD_EPSILON * FOLD_EPSILON) { y = 1.f / FOLD_EPSILON; }
+    v_elseif (bits >= 0x7f800000u) { y = 0.f; } v_endif;
+
+    // Only lane zero of each subvector visited coordinates in order.
+    v_if ((sfpi::vConstTileId & 15) != 0) { y = 0.f; } v_endif;
+    sfpi::vFloat next = y;
+    #pragma GCC unroll 7
+    for (uint32_t i = 0; i < 7; ++i) {
+        next = sfpi::subvec_shflror1(next);
+        y = y + next;
+    }
+    #pragma GCC unroll 8
+    for (uint32_t j = 0; j < SKV4_TILES; ++j) {
+        sfpi::vFloat mean = sfpi::dst_reg[32+j];
+        sfpi::vUInt u = sfpi::as<sfpi::vUInt>(mean * y);
+        u = u + 0x7fffu + (sfpi::shft(u, -16) & 1u);
+        sfpi::dst_reg[32+j].mode<sfpi::DataLayout::U32>() = u & 0xffff0000u;
+    }
 }
 }
 #endif
@@ -158,6 +181,8 @@ void kernel_main() {
         cb_pop_front(SKV4_CB_RECIPROCAL, 1);
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
             mean_and_norm, 0, VectorMode::None, scale));
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+            normalize_center, 0, VectorMode::None));
         tile_regs_commit();
         cb_reserve_back(out, 1);
         tile_regs_wait();
@@ -167,3 +192,8 @@ void kernel_main() {
     }
 }
 """
+
+def compute(epsilon):
+    # This constant was also compile-time in the previous RISC kernel.
+    # Keep it static through SFPI's conditional reciprocal selection.
+    return f"#define FOLD_EPSILON {float(epsilon).hex()}f\n" + COMPUTE

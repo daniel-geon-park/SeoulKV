@@ -1,6 +1,5 @@
 """Device spherical Lloyd: tensor-FPU scores and owner-reduced centroid updates."""
 
-import struct
 
 from . import coarse_fold, coarse_reduce, coarse_scatter, leaf_scoring
 from .initialization import make_ids
@@ -218,13 +217,12 @@ def _update_programs(
                 count=count,
                 cfirst=start,
                 workers=workers,
-                epsilon_bits=struct.unpack("<I", struct.pack("<f", epsilon))[0],
             ),
             jobs=jobs(
                 device, count, workers=grid.x * grid.y, extra=lambda _: dict(parts=workers)
             ),
             scratch=4 * 64 + 512,
-            compute=coarse_fold.COMPUTE,
+            compute=coarse_fold.compute(epsilon),
             compute_cbs=coarse_fold.buffers(tt),
             compute_uses_jobs=True,
         )
