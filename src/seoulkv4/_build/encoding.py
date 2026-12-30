@@ -9,21 +9,39 @@ from seoulkv4._build.kmeans import jobs as parallel_jobs
 from seoulkv4._kernels.query_prepare import abi as query_abi
 
 UNTILE = r"""
-constexpr uint32_t dim=get_compile_time_arg_val(BUILD_CT_DIM);
-const uint32_t context=get_compile_time_arg_val(BUILD_CT_CONTEXT),blocks=(context+31)/32;
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto tiles=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-auto rows=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+16384);
-for(uint32_t b=get_arg_val<uint32_t>(BUILD_RT_FIRST);b<get_arg_val<uint32_t>(BUILD_RT_LAST);++b) {
-    for(uint32_t t=0;t<dim/32;++t)noc_async_read(source.get_noc_addr(b*(dim/32)+t),base+t*2048,2048);
+constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
+constexpr uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
+constexpr uint32_t height = get_compile_time_arg_val(BUILD_CT_TILE_H);
+constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_TILE_W);
+constexpr uint32_t fh = get_compile_time_arg_val(BUILD_CT_FACE_H);
+constexpr uint32_t fw = get_compile_time_arg_val(BUILD_CT_FACE_W);
+constexpr uint32_t pitch = get_compile_time_arg_val(BUILD_CT_TILES_PER_ROW);
+constexpr uint32_t stride = get_compile_time_arg_val(BUILD_CT_TILES_PER_HEAD);
+constexpr bool swap_faces = get_compile_time_arg_val(BUILD_CT_SWAP_FACES);
+constexpr bool transpose = get_compile_time_arg_val(BUILD_CT_TRANSPOSE);
+constexpr uint32_t blocks = (context + height - 1) / height;
+constexpr uint32_t bytes = 2 * height * width;
+// Even a 1x16 BF16 DRAM tile starts on its own aligned line.
+constexpr uint32_t slot = bytes < 64 ? 64 : bytes;
+static_assert((dim % width) == 0 && dim / width * slot <= 16384 && height <= 32);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto tiles = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+auto rows = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 16384);
+for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_t>(BUILD_RT_LAST); ++b) {
+    const uint32_t head = b / blocks, block = b % blocks;
+    const uint32_t first_tile = head * stride + block * pitch;
+    for (uint32_t t = 0; t < dim / width; ++t)
+        noc_async_read(source.get_noc_addr(first_tile + t), base + t * slot, bytes);
     noc_async_read_barrier();
-    const uint32_t head=b/blocks,first=(b%blocks)*32;
-    for(uint32_t r=0;r<32 && first+r<context;++r) {
-        for(uint32_t d=0;d<dim;++d) {
-            const uint32_t face=(r/16)*2+(d%32)/16;
-            rows[r*256+d]=tiles[(d/32)*1024+face*256+(r%16)*16+d%16];
+    const uint32_t first = block * height;
+    for (uint32_t r = 0; r < height && first + r < context; ++r) {
+        for (uint32_t d = 0; d < dim; ++d) {
+            const uint32_t y = r / fh, x = (d % width) / fw;
+            const uint32_t face = swap_faces ? x * (height / fh) + y : y * (width / fw) + x;
+            const uint32_t pos = transpose ? (d % fw) * fh + r % fh : (r % fh) * fw + d % fw;
+            rows[r * 256 + d] = tiles[(d / width) * (slot / 2) + face * fh * fw + pos];
         }
-        noc_async_write(base+16384+r*512,output.get_noc_addr(head*context+first+r),dim*2);
+        noc_async_write(base + 16384 + r * 512, output.get_noc_addr(head * context + first + r), dim * 2);
     }
     noc_async_write_barrier();
 }
@@ -35,15 +53,31 @@ def row_storage(tt, device, source):
     context, dim = tuple(source.shape)[-2:]
     if source.layout == tt.ROW_MAJOR_LAYOUT:
         return tt.reshape(source, (4 * context, dim))
+    tile = source.tile
+    height, width = tile.tile_shape
+    face_h, face_w = tile.face_shape
+    padded_rows, padded_cols = tuple(source.padded_shape)[-2:]
+    pitch = padded_cols // width
     out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
     launch(
         tt,
         device,
         UNTILE,
         dict(source=source, output=out),
-        pages=dict(source=2048, output=dim * 2),
-        scalars=dict(context=context, dim=dim),
-        jobs=parallel_jobs(device, 4 * ((context + 31) // 32)),
+        pages=dict(source=2 * height * width, output=dim * 2),
+        scalars=dict(
+            context=context,
+            dim=dim,
+            tile_h=height,
+            tile_w=width,
+            face_h=face_h,
+            face_w=face_w,
+            tiles_per_row=pitch,
+            tiles_per_head=pitch * (padded_rows // height),
+            swap_faces=int(tile.transpose_of_faces),
+            transpose=int(tile.transpose_within_face),
+        ),
+        jobs=parallel_jobs(device, 4 * ((context + height - 1) // height)),
     )
     return out
 
