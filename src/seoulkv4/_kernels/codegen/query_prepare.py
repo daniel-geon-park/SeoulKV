@@ -354,6 +354,41 @@ inline uint16_t times_pow2(uint16_t bits) {
     while (m >= 256) { m >>= 1; ++e; }
     return uint16_t(sign | (e << 7) | (m & 127u));
 }
+// The SFPU can overflow or flush the sum of squares before sqrt even
+// when the requested scaled norm is finite. Only rescan those heads.
+__attribute__((noinline,noclone))
+uint32_t rescaled_norm(const uint16_t* row, uint32_t lambda_bits) {
+    uint32_t peak = 0;
+    for (uint32_t c = 0; c < SKV4_DIM; ++c) {
+        const uint32_t mag = row[c] & 0x7fffu;
+        if (mag > peak) peak = mag;
+    }
+    if (!peak) return 0;
+    // Keep both the power of two and its reciprocal normal. The largest
+    // scaled component lies in [1/128, 4) including BF16 subnormals.
+    uint32_t e = peak >> 7;
+    if (!e) e = 1;
+    if (e == 254) e = 253;
+    union Word { uint32_t u; float f; };
+    const Word unit{e << 23}, scale{(254 - e) << 23}, lam{lambda_bits};
+    float sum = 0.f;
+    for (uint32_t c = 0; c < SKV4_DIM; ++c) {
+        const Word v{uint32_t(row[c]) << 16};
+        const float x = v.f * scale.f;
+        sum += x * x;
+    }
+    Word out;
+    out.f = sum;
+    out.u = 0x5f3759dfu - (out.u >> 1);
+    float y = out.f;
+    for (uint32_t i = 0; i < 4; ++i)
+        y = y * (1.5f - 0.5f * sum * y * y);
+    const float norm = sum * y;
+    // For large rows fold the exponent into lambda before restoring
+    // the norm, which by itself can exceed FP32_MAX.
+    out.f = e >= 127 ? norm * (unit.f * lam.f) : (norm * unit.f) * lam.f;
+    return out.u;
+}
 inline bool overflow_product(uint32_t product) {
     return (product >> 16) == 0x7f00u && uint16_t(product) != 0;
 }
@@ -462,8 +497,13 @@ void kernel_main() {
     if (worker == 0) {
         cb_wait_front(SKV4_CB_NORM_TILE, 2);
         auto norms = reinterpret_cast<const uint32_t*>(get_read_ptr(SKV4_CB_NORM_TILE));
+        const uint32_t lam = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_LAMBDA_BITS) & 0x7fffffffu;
         for (uint32_t h = 0; h < 4; ++h) {
-            nq[h] = norms[tile_offset(h, 0)];
+            const uint32_t n = norms[tile_offset(h, 0)];
+            // Up to 256 squared terms below 2^-126 may have flushed to
+            // zero. Above ||Q|| = 2^-51 their relative effect is < 2^-16.
+            nq[h] = !lam ? 0 : (n >= 0x7f800000u || !n || n + (51u << 23) < lam)
+                ? rescaled_norm(raw + h * 256, lam) : n;
             nq[SKV4_QUERY_SUM_WORD_OFFSET + h] = norms[1024 + tile_offset(h, 0)];
         }
     }

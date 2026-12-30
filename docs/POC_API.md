@@ -328,8 +328,11 @@ the same engine can process a new query.
 
 QueryPrepare rescales overflowing Q × key-scale products before rounding
 the Stage 1.5 and refinement operands. This preserves representable operands.
-Finite input alone does not guarantee that a squared norm, an operand or an
-attention score fits its destination format.
+The Coarse margin uses the scaled norm `lam * ||Q||`. For heads whose
+squares overflow FP32 or may lose significant terms to underflow, the
+writer recomputes the norm from the original BF16 row at a safe exponent.
+A zero `lam` gives a zero margin. Finite input alone does not guarantee that
+the final norm, an operand or an attention score fits its destination format.
 
 **First call.** The constructor borrows the complete index and device, without
 accepting K/V. The first `run(q)` materializes the index if needed, then uses

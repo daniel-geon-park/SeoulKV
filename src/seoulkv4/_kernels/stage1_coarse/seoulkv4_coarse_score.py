@@ -11,7 +11,7 @@ from typing import NamedTuple
 import torch
 
 from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
-from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
+from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET, scaled_norm
 from seoulkv4._kernels.stage1_coarse.abi import OPERAND_BATCH
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 from seoulkv4._kernels.stage1_coarse.configuration import (
@@ -141,7 +141,7 @@ def build_cell(
     qnorm = external_norm
     if qnorm is None:
         value = torch.zeros(16, dtype=torch.float32)
-        value[:4] = cell["q"].float().norm(dim=-1) * float(cell["lam"])
+        value[:4] = scaled_norm(cell["q"], cell["lam"])
         value[SUM_WORD_OFFSET : SUM_WORD_OFFSET + 4] = (
             cell["q"].bfloat16().float().sum(dim=-1)
         )

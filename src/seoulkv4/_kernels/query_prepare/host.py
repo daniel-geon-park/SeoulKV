@@ -11,7 +11,11 @@ from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
 from seoulkv4._kernels.common.cb_layout import direct_fp32_config
-from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET, allocate_status
+from seoulkv4._kernels.common.query_metadata import (
+    SUM_WORD_OFFSET,
+    allocate_status,
+    scaled_norm,
+)
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
     fine_coordinate_order,
@@ -62,7 +66,7 @@ def reference(q, scales, lambdas):
     # The raw product can overflow even when all final operands fit.
     q15 = (qg.float() * (scales[:, None] / 64)).bfloat16()
     qs = (qg.float() * (scales[:, None] / 256)).bfloat16()
-    norms = qg.float().norm(dim=-1) * torch.as_tensor(lambdas)[:, None]
+    norms = scaled_norm(qg, torch.as_tensor(lambdas)[:, None])
     return dict(
         coarse=coarse,
         fine=fine,
@@ -214,7 +218,9 @@ def build(
             for point in groups[group][1:]
             for coord in (physical[point].x, physical[point].y)
         ]
+        lambda_bits = struct.unpack("<I", struct.pack("<f", float(lambdas[group])))[0]
         owner_fields = dict(
+            lambda_bits=lambda_bits,
             owner_x=physical[(x, y)].x,
             owner_y=physical[(x, y)].y,
             consumer_count=len(consumers[group]),
@@ -241,11 +247,7 @@ def build(
                 abi.COMPUTE_CT,
                 {},
                 {},
-                dict(
-                    lambda_bits=struct.unpack(
-                        "<I", struct.pack("<f", float(lambdas[group]))
-                    )[0]
-                ),
+                dict(lambda_bits=lambda_bits),
                 # The 1e-9 scale floor is not a BF16 value. Preserve its
                 # mantissa through multiplication before rounding the product.
                 direct_fp32_config(tt, tt.MathFidelity.HiFi4, cb.SCALE_TILES),

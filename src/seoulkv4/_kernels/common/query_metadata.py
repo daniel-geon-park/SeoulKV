@@ -6,6 +6,25 @@ SUM_WORD_OFFSET = HEADS
 NONFINITE_QUERY = 1 << 8  # Low bits belong to Stage 1.5 ingestion.
 
 
+def scaled_norm(q, lam):
+    """Host reference for QueryPrepare and standalone Coarse metadata."""
+    import torch
+
+    q = q.float()
+    factor = torch.as_tensor(lam, dtype=q.dtype, device=q.device)
+    norm = q.norm(dim=-1)
+    out = norm * factor
+    # Preserve ordinary FP32 results. Only exceptional squared sums need
+    # a wider exponent range, including a norm above FP32_MAX times zero.
+    exceptional = ~torch.isfinite(norm) | (norm < 2.0**-51)
+    if exceptional.any():
+        out[exceptional] = (
+            q[exceptional].double().norm(dim=-1)
+            * factor.expand_as(norm)[exceptional].double()
+        ).float()
+    return out
+
+
 def allocate_status(tt, device, slots):
     import torch
 

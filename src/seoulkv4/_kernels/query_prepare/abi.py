@@ -53,6 +53,7 @@ WRITER_RT = layout(
     "owner_y",
     "consumer_count",
     Field("consumers", 2 * MAX_COARSE_CONSUMERS),
+    "lambda_bits",
 )
 WRITER_CT = CompileABI(
     layout("consumer_ready_semaphore"),
