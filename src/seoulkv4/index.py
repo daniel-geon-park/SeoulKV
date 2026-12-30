@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +17,7 @@ from seoulkv4._codecs.index import (
     QUERY_FIELDS,
     fingerprint,
     load_index,
+    read_metadata,
     require_group_scale_cell,
 )
 from seoulkv4._index_build import build_stage1_cell, centroid_count
@@ -159,7 +159,7 @@ class SeoulKV4Index:
     ) -> SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
         with np.load(path, allow_pickle=False) as archive:
-            version = json.loads(str(archive["metadata"])).get("version")
+            version = read_metadata(archive)["version"]
         if version in (6, 9, 11, 13, native.VERSION):
             spec, payload = native.load(path)
             if nprobe is not None:

@@ -17,6 +17,7 @@ from seoulkv4._codecs.complete import (
     interleave_legacy_centroids,
 )
 from seoulkv4._spec import CellSpec, IndexSpec, validate_lam, validate_probe_count
+from seoulkv4._codecs.index import read_metadata
 from seoulkv4._native import posting_bounds
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
@@ -39,6 +40,12 @@ def validate(spec, payload, *, legacy=False, wide=False):
     ):
         raise ValueError("invalid build seed")
     first = spec.cells[0]
+    if any(
+        type(n) is not int
+        for cell in spec.cells
+        for n in (cell.context, cell.r0, cell.r1)
+    ):
+        raise ValueError("expected integer native context and bounds")
     if not 6400 <= first.context <= 524288 or first.context % 4:
         raise ValueError("invalid native context")
     required = {
@@ -121,7 +128,11 @@ def validate(spec, payload, *, legacy=False, wide=False):
         ):
             if not torch.isfinite(x).all() or (x < 0).any():
                 raise ValueError("invalid centroid scales/norms")
-        if pack["stats"] != stats:
+        if (
+            not isinstance(stats, dict)
+            or any(type(v) is not int for v in stats.values())
+            or pack["stats"] != stats
+        ):
             raise ValueError("invalid posting manifest")
         restored = restore_postings(pack, info, dim // 4, legacy=legacy, wide=wide)
         tensor(bounds, (33, 16), torch.int32)
@@ -163,7 +174,7 @@ def dump(path, spec, payload):
 def load(path):
     try:
         with np.load(path, allow_pickle=False) as archive:
-            meta = json.loads(str(archive["metadata"]))
+            meta = read_metadata(archive)
             codec = RECORD_CODEC if meta.get("version") == VERSION else records.LEGACY_CODEC
             if (
                 meta.get("version") not in (6, 9, 11, 13, VERSION)

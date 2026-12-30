@@ -19,6 +19,15 @@ GROUP_SCALE_CODEC = "group-scale-32-v1"
 QUERY_FIELDS = frozenset({"q", "query_hash", "coarse_ids", "head_mask"})
 
 
+def read_metadata(archive):
+    if "metadata" not in archive:
+        raise ValueError("missing index metadata")
+    meta = json.loads(str(archive["metadata"]))
+    if not isinstance(meta, dict) or type(meta.get("version")) is not int:
+        raise ValueError("invalid index metadata or version")
+    return meta
+
+
 def fingerprint(t):
     return hashlib.sha256(
         t.resolve_neg().contiguous().view(torch.uint8).cpu().numpy().tobytes()
@@ -99,43 +108,82 @@ def expand_lists(cell, selected):
 
 def validate_static_cell(c):
     """Check the index without requiring any fixture-only query fields."""
-    nc, d = c["centroids"].shape
-    assert d in HEAD_DIMS
+    centroids = c.get("centroids")
+    if (
+        not isinstance(centroids, torch.Tensor)
+        or centroids.ndim != 2
+        or centroids.shape[1] not in HEAD_DIMS
+        or not centroids.is_floating_point()
+        or not torch.isfinite(centroids).all()
+    ):
+        raise ValueError("invalid Stage-I centroids")
+    nc, d = centroids.shape
     if type(c.get("p")) is not int or not 0 < c["p"] <= min(nc, 1536):
         raise ValueError("invalid Stage-I probe count")
     validate_lam(c.get("lam"))
-    assert torch.isfinite(c["centroids"]).all()
-    assert c["upper"].shape == c["lower"].shape == (nc, d // 4)
-    assert c["coarse2"].shape == c["coarse_odd"].shape == (nc, d)
-    assert c["coarse_residual_norm"].shape == (nc,)
-    assert torch.isfinite(c["coarse_residual_norm"]).all()
+    for name, shape in (
+        ("upper", (nc, d // 4)),
+        ("lower", (nc, d // 4)),
+        ("coarse2", (nc, d)),
+        ("coarse_odd", (nc, d)),
+        ("coarse_residual_norm", (nc,)),
+    ):
+        value = c.get(name)
+        if not isinstance(value, torch.Tensor) or value.shape != shape:
+            raise ValueError(f"invalid Stage-I tensor: {name}")
+    if not torch.isfinite(c["coarse_residual_norm"]).all():
+        raise ValueError("nonfinite Stage-I residual norm")
+    if any(type(c.get(name)) is not int for name in ("context", "r0", "r1", "spill")):
+        raise ValueError("expected integer Stage-I bounds and spill")
+    lo, hi, spill = c["r0"], c["r1"], c["spill"]
+    if not 0 <= lo < hi <= c["context"] or not 1 <= spill <= nc:
+        raise ValueError("invalid Stage-I bounds or spill")
+    for name, size in (("offsets", nc + 1), ("values", (hi - lo) * spill)):
+        value = c.get(name)
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.dtype not in (torch.int32, torch.int64)
+            or value.shape != (size,)
+        ):
+            raise ValueError(f"invalid Stage-I posting tensor: {name}")
     off, vals = c["offsets"].long(), c["values"].long()
-    assert len(off) == nc + 1 and off[0] == 0 and off[-1] == len(vals)
-    assert (off[1:] >= off[:-1]).all()
-    assert ((vals >= 0) & (vals < c["context"])).all()
+    if off[0] != 0 or off[-1] != len(vals) or (off[1:] < off[:-1]).any():
+        raise ValueError("invalid Stage-I posting offsets")
+    if ((vals < lo) | (vals >= hi)).any():
+        raise ValueError("Stage-I posting outside the retrieval zone")
     # Each retrieval token occurs in exactly spill distinct lists.
-    counts = torch.bincount(vals, minlength=c["context"])
-    assert (counts[c["r0"] : c["r1"]] == c["spill"]).all()
-    assert counts[: c["r0"]].sum() == counts[c["r1"] :].sum() == 0
+    counts = torch.bincount(vals - lo, minlength=hi - lo)
+    if (counts != spill).any():
+        raise ValueError("Stage-I posting multiplicity disagrees with spill")
     rows = torch.repeat_interleave(torch.arange(nc), off.diff())
-    entries = (rows * c["context"] + vals).sort().values
-    assert (entries[1:] != entries[:-1]).all()
+    entries = (rows * (hi - lo) + (vals - lo)).sort().values
+    if (entries[1:] == entries[:-1]).any():
+        raise ValueError("duplicate token in a Stage-I posting list")
 
 
 def validate_cell(c):
     c = ensure_coarse_metadata(c)
     validate_static_cell(c)
     nc, d = c["centroids"].shape
-    assert c["q"].shape == (4, d) and torch.isfinite(c["q"]).all()
+    if c["q"].shape != (4, d) or not torch.isfinite(c["q"]).all():
+        raise ValueError("invalid Stage-I fixture query")
     ids, mask = c["coarse_ids"].long(), c["head_mask"].long()
-    assert len(ids) and (ids >= 0).all() and (ids < nc).all()
-    assert (ids[1:] > ids[:-1]).all() and ((mask > 0) & (mask < 16)).all()
-    assert all(int(((mask >> h) & 1).sum()) >= c["p"] for h in range(4))
+    if (
+        ids.ndim != 1
+        or not len(ids)
+        or mask.shape != ids.shape
+        or (ids < 0).any()
+        or (ids >= nc).any()
+        or (ids[1:] <= ids[:-1]).any()
+        or ((mask <= 0) | (mask >= 16)).any()
+        or any(int(((mask >> h) & 1).sum()) < c["p"] for h in range(4))
+    ):
+        raise ValueError("invalid Stage-I fixture frontier")
 
 
 def _load_archive(path, *, allow_index):
     with np.load(path, allow_pickle=False) as z:
-        meta = json.loads(str(z["metadata"]))
+        meta = read_metadata(z)
         version = meta["version"]
         if version not in (
             1,

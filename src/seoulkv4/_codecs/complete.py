@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from seoulkv4._codecs.index import COMPLETE_VERSION as VERSION
-from seoulkv4._codecs.index import _archive_arrays, load_index
+from seoulkv4._codecs.index import _archive_arrays, load_index, read_metadata
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._codecs import records
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
@@ -133,7 +133,7 @@ def _validate_operands(cells, payload, dim):
 
 def load(path):
     with np.load(path, allow_pickle=False) as archive:
-        meta = json.loads(str(archive["metadata"]))
+        meta = read_metadata(archive)
         if meta.get("version") in (1, 2, 3, 4):
             raise LegacyIndexError(
                 "Stage-I-only archive: use SeoulKV4Index.from_legacy(path, k, v)"
