@@ -43,8 +43,8 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
     positions = torch.as_tensor(positions).long()
     if positions.ndim != 2 or positions.shape[0] != 4:
         raise ValueError("positions must have shape [4, P]")
-    if owners != 4:
-        raise ValueError("the production Fine union has four head owners")
+    if owners not in (4, 8):
+        raise ValueError("Fine uses four or eight bitmap owners")
     live = coarse_ids.numel()
     pages = (live + 511) // 512
     selected_positions = []
@@ -61,10 +61,10 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
         if allowed.any():
             original = valid.nonzero().flatten()[allowed]
             mapped[h, original] = coarse_ids[accepted]
+    union = set().union(*per_head)
     for owner in range(owners):
         first = pages * owner // owners * 512
         end = min(live, pages * (owner + 1) // owners * 512)
-        union = set().union(*(row for row in per_head))
         selected_positions.extend(sorted(i for i in union if first <= i < end))
     selected = coarse_ids[torch.tensor(selected_positions, dtype=torch.long)]
     return selected, mapped, status

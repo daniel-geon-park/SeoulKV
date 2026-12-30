@@ -90,7 +90,7 @@ ENUMERATE = r"""
         for (; issued < LIVE; ++issued) selected[issued] = next_tag();
         for (; issued < LOCAL_PADDED; ++issued) selected[issued] = 0;
 
-        // The four union owners remap winning ranks at the end of Fine.
+        // The union owners remap winning ranks at the end of Fine.
         // Publish once, in page-sized bursts, before releasing the scorer.
         __sync_synchronize();
         for (uint32_t copied = 0; copied < LOCAL_PADDED * 4;) {
