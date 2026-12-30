@@ -156,15 +156,20 @@ noc_async_read_barrier();
 for (uint32_t w = 0; w < nw; ++w) error |= packet[16*w];
 // Reserve original memberships before moving excess ones. Keep the parallel
 // histogram and worker cursors untouched for the usual, already bounded case.
-bool overflow = false;
-for (uint32_t c = 0; c < nc; ++c) {
-    if (count[c] > cap) {
-        overflow = true;
-        count[c] = cap;
+static_assert(cap == 64 && nc % 16 == 0);
+// For bounded token counts, run + 63 reaches bit 7 or higher iff
+// the run exceeds 64. Skip the clipping stores on the common path.
+uint32_t excess = 0;
+#pragma GCC unroll 8
+for (uint32_t c = 0; c < nc; ++c) excess |= count[c] + 63u;
+const bool overflow = (excess >> 7) != 0;
+if (overflow) {
+    for (uint32_t c = 0; c < nc; ++c) {
+        if (count[c] > cap) count[c] = cap;
+        off[c] = 0;
     }
 }
 if (overflow && !error) {
-    for (uint32_t c = 0; c < nc; ++c) off[c] = 0;
     // Reuse the zeroed offsets as per-list emission counters. Preserve the
     // histogram's contiguous token ranges and SCATTER's worker order.
     auto emitted = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(offsets_addr);
@@ -213,21 +218,25 @@ if (overflow && !error) {
 }
 // Reuse the count plane for final packed descriptors. Each 64-byte
 // write owns its source line until the single final barrier.
-uint32_t page = 0, at = 0, total = 0, maximum = 0, used = 0;
-for (uint32_t c = 0; c < nc; ++c) {
-    const uint32_t run = count[c];
-    const uint32_t bytes = (run * 8 + 63) & ~63u;
-    if (at + bytes > page_bytes) { ++page; at = 0; }
-    const uint32_t addr = page * page_bytes + at;
-    count[c] = ((addr / 64) << 8) | run;
-    off[c] = addr;
-    at += bytes;
-    total += run;
-    used += bytes;
-    ++freq[run];
-    if (run > maximum) maximum = run;
-    if (c % 16 == 15)
-        noc_async_write<64>(counts_addr + (c-15)*4, descriptors.get_noc_addr(c/16), 64);
+constexpr uint32_t lines = page_bytes / 64;
+static_assert(page_bytes % 64 == 0 && (lines & (lines-1)) == 0);
+uint32_t next = 0, total = 0, maximum = 0, used = 0;
+for (uint32_t i = 0; i < nc; i += 16) {
+    #pragma GCC unroll 4
+    for (uint32_t c = i; c < i+16; ++c) {
+        const uint32_t run = count[c];
+        const uint32_t length = (run+7) >> 3;
+        if ((next & (lines-1)) + length > lines)
+            next = (next + lines-1) & ~(lines-1);
+        count[c] = (next << 8) | run;
+        off[c] = next << 6;
+        next += length;
+        total += run;
+        used += length;
+        ++freq[run];
+        if (run > maximum) maximum = run;
+    }
+    noc_async_write<64>(counts_addr + i*4, descriptors.get_noc_addr(i/16), 64);
 }
 if (total != 2*n) error |= 2;
 constexpr uint32_t stripe = get_compile_time_arg_val(BUILD_CT_STRIPE);
@@ -255,9 +264,10 @@ packet[0] = error;
 packet[1] = maximum;
 packet[2] = (maximum * 8 + 63) & ~63u;
 packet[3] = page_bytes;
-packet[4] = page + 1;
+// Empty lists at an exact page boundary never allocate another page.
+packet[4] = next ? (next + lines-1) / lines : 1;
 packet[5] = total;
-packet[6] = used;
+packet[6] = used << 6;
 for (uint32_t i = 7; i < 16; ++i) packet[i] = 0;
 noc_async_write<64>(base, status.get_noc_addr(0), 64);
 noc_async_write_barrier();
