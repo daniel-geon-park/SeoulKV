@@ -175,8 +175,10 @@ class SeoulKV4:
         _runtime.bind_query(self._require_initialized(), q, self._args)
 
     def _run_bound(self):
-        _runtime.enqueue(self._require_initialized())
+        state = self._require_initialized()
+        # A partial submission may overwrite borrowed outputs even if it raises.
         self._generation += 1
+        _runtime.enqueue(state)
         return DecodeResult(self, self._generation)
 
     def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
