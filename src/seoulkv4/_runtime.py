@@ -519,10 +519,19 @@ def check_status(state):
     """Read compact sticky status only at an explicit host synchronization."""
     if "selector15" not in state:
         return
-    packet = (
-        state["ttnn"]
-        .to_torch(state["selector15"]["cluster_ingest"]["counts"])
-        .reshape(4, 16)
-    )
+    tt = state["ttnn"]
+    counts = state["selector15"]["cluster_ingest"]["counts"]
+    packet = tt.to_torch(counts).reshape(4, 16)
     if (packet[:, 1] != 0).any():
-        raise RuntimeError(f"SeoulKV4 ingestion error: {packet[:, :2].tolist()}")
+        # An error belongs to all work since the previous synchronization.
+        # Acknowledge it only once the host has observed the entire packet.
+        # Keep captured tensor addresses stable and leave successful runs alone.
+        report = packet[:, :2].tolist()
+        clear = tt.from_torch(
+            torch.zeros((4, 16), dtype=torch.int32),
+            dtype=tt.uint32,
+            layout=tt.ROW_MAJOR_LAYOUT,
+        )
+        tt.copy_host_to_device_tensor(clear, counts)
+        tt.synchronize_device(state["device"])
+        raise RuntimeError(f"SeoulKV4 ingestion error: {report}")

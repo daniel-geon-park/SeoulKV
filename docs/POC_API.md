@@ -322,6 +322,12 @@ There is no Q readback or host upload for device inputs.
 Device layout and copy operations run in addition to the four retrieval
 programs. Call `synchronize()` to wait for the work to finish.
 
+An ingestion error stays pending across enqueued queries until the next
+synchronization, including a read through `to_torch()`. That call reports
+the error and invalidates the borrowed result. After handling the exception
+you can run a fresh query using the same workspace. A reported error does
+not repeat on `close()`. Unobserved errors still propagate from `close()`.
+
 **Inspection.** `metadata()` returns host-side information such as the index
 configuration and program list without a device readback. With `debug=True`,
 `debug_snapshot()` synchronizes and reads the latest selected token IDs as

@@ -65,6 +65,7 @@ class SeoulKV4:
         self._state = None
         self._tt = None
         self._generation = 0
+        self._has_result = False
         self._closed = False
 
     @staticmethod
@@ -183,7 +184,9 @@ class SeoulKV4:
         state = self._require_initialized()
         # A partial submission may overwrite borrowed outputs even if it raises.
         self._generation += 1
+        self._has_result = False
         _runtime.enqueue(state)
+        self._has_result = True
         return DecodeResult(self, self._generation)
 
     def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
@@ -216,7 +219,14 @@ class SeoulKV4:
         if self._tt is not None:
             self._tt.synchronize_device(self._device)
             if self._state is not None:
-                _runtime.check_status(self._state)
+                try:
+                    _runtime.check_status(self._state)
+                except RuntimeError:
+                    # Clearing a reported error must not make a failed result
+                    # readable on a second attempt.
+                    self._generation += 1
+                    self._has_result = False
+                    raise
 
     def metadata(self) -> dict:
         """Host-only configuration and program metadata; never reads device tensors."""
@@ -234,6 +244,8 @@ class SeoulKV4:
         if not self._config.debug:
             raise RuntimeError("debug_snapshot requires SeoulKV4Config(debug=True)")
         self.synchronize()
+        if not self._has_result:
+            raise RuntimeError("no valid decode result available")
         ids = self._tt.to_torch(state["selector"]["debug_indices"])
         return {"selected_ids": ids.reshape(4, 4, -1)[..., :100].long()}
 
