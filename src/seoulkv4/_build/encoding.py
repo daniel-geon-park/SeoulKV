@@ -49,35 +49,47 @@ def row_storage(tt, device, source):
 
 
 SCALE = r"""
-constexpr uint32_t dim=get_compile_time_arg_val(BUILD_CT_DIM);
-const uint32_t head=get_arg_val<uint32_t>(BUILD_RT_HEAD), base=get_write_ptr(BUILD_SCRATCH);
-auto input=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
-auto output=reinterpret_cast<volatile tt_l1_ptr float*>(base+1024);
-auto packet=reinterpret_cast<volatile tt_l1_ptr float*>(base+2048);
-for(uint32_t d=0;d<256;++d) output[d]=0;
-const uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
-for(uint32_t shard=0;shard<shards;++shard) {
-    noc_async_read(partials.get_noc_addr(head*shards+shard),base,dim*2);noc_async_read_barrier();
-    for(uint32_t d=0;d<dim;++d) {
-        const float v=from_bf16(input[d]);
-        if(v>output[d]) output[d]=v;
-    }
-}
-for(uint32_t d=0;d<256;++d) if(output[d]<1e-9f) output[d]=1e-9f;
-noc_async_write(base+1024,scales.get_noc_addr(head),1024);
+constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
+constexpr uint32_t shards = get_compile_time_arg_val(BUILD_CT_SHARDS);
 constexpr uint32_t faces = get_compile_time_arg_val(BUILD_CT_SCALE_FACES);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_SCALE_PAGE_BYTES);
-static_assert(page_bytes == 4 * 16 * sizeof(float));
-for (uint32_t face = 0; face < faces; ++face) {
-    // Separate staging slices keep all page writes live until the barrier.
-    for (uint32_t row = 0; row < 4; ++row)
-        for (uint32_t col = 0; col < 16; ++col)
-            packet[face * 64 + row * 16 + col] = output[face * 16 + col];
-    noc_async_write(base + 2048 + face * page_bytes,
-                    query_scales.get_noc_addr(head * faces + face), page_bytes);
+static_assert(faces == 16 && page_bytes == 4 * 16 * sizeof(float));
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t dst = base + shards*64;
+auto packet = reinterpret_cast<volatile tt_l1_ptr float*>(dst);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t i = get_arg_val<uint32_t>(BUILD_RT_FIRST); i < last; ++i) {
+    const uint32_t head = i/faces, face = i%faces;
+    const uint32_t col = face*16;
+    // Each job owns exactly one line of FP32 scales and one four-row
+    // query page. Match both endpoints modulo 64 for the BF16 reads.
+    const uint32_t start = base + (col*2)%64;
+    auto values = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(start);
+    if (col < dim) {
+        for (uint32_t s = 0; s < shards; ++s)
+            noc_async_read<32>(partials.get_noc_addr(head*shards+s)+col*2, start+s*64, 32);
+        noc_async_read_barrier();
+    }
+    for (uint32_t j = 0; j < 16; ++j) {
+        uint32_t peak = 0;
+        if (col < dim) {
+            // The sign is already clear. As with an FP32 comparison,
+            // a NaN must never replace the incumbent maximum.
+            for (uint32_t s = 0; s < shards; ++s) {
+                const uint32_t x = values[s*32+j];
+                if (x > peak && x <= 0x7f80u) peak = x;
+            }
+        }
+        const float value = from_bf16(peak);
+        const float scale = value < 1e-9f ? 1e-9f : value;
+        for (uint32_t row = 0; row < 4; ++row) packet[row*16+j] = scale;
+    }
+    noc_async_write<64>(dst, scales.get_noc_addr(head)+face*64, 64);
+    noc_async_write<page_bytes>(dst, query_scales.get_noc_addr(i), page_bytes);
+    noc_async_write_barrier();
 }
-noc_async_write_barrier();
 """
+
 
 ENCODE = vector_codec.ENCODE
 
@@ -136,8 +148,10 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
             scale_faces=query_abi.SCALE_FACES_PER_GROUP,
             scale_page_bytes=query_abi.SCALE_PAGE_BYTES,
         ),
-        scratch=2048 + query_abi.SCALE_FACES_PER_GROUP * query_abi.SCALE_PAGE_BYTES,
-        jobs=[dict(head=h) for h in range(4)],
+        scratch=64 * shards + query_abi.SCALE_PAGE_BYTES,
+        jobs=parallel_jobs(
+            device, 4 * query_abi.SCALE_FACES_PER_GROUP, workers=grid.x * grid.y
+        ),
     )
     # Write the final token-major pages directly, including the two
     # partial edges of a retrieval interval not aligned to a page.
