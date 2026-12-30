@@ -323,8 +323,9 @@ initialization data. Keep it outside trace capture and latency measurements.
 `query_prepare_coarse → fine → stage15 → refinement_attention`. It reuses the
 device workspace and returns without reading back the result or synchronizing
 the device. CPU Q uses one host upload. Device Q is copied into four stable
-pages of `8 * D` bytes each. For transposed or nonstandard tiles, a device
-kernel reads the original tile and shard layout directly into these pages.
+pages of `8 * D` bytes each. For tiled Q, a device kernel reads the original
+tile and shard layout directly into these pages, preserving signed zeros
+and BF16 subnormals during the copy.
 There is no Q readback or host upload for device inputs.
 `metadata()["query_binding"]` reports the current binding source and host payload.
 Device layout and copy operations run in addition to the four retrieval
