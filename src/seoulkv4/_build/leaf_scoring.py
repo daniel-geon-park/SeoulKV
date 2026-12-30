@@ -458,7 +458,10 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS), ids = base + rows*page;
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     const auto token = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids);
-    for (uint32_t i = 0; i < rows*16; ++i) labels[i] = 0;
+    constexpr uint32_t records = LEAF_PACKED_SPILL ? 8 : 1;
+    constexpr uint32_t bytes = page/records;
+    if constexpr (records == 1)
+        for (uint32_t i = 0; i < rows*16; ++i) labels[i] = 0;
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
         for (uint32_t r = 0; r < count; ++r)
@@ -468,10 +471,14 @@ void kernel_main() {
         const auto tile = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
         for (uint32_t r = 0; r < count; ++r) {
             const uint32_t row = (r/16)*512 + (r%16)*16;
-            labels[16*r] = leaf + (tile[row] & 0xffffu);
-            labels[16*r+1] = leaf + (live > 1 ? tile[row+1] & 0xffffu : 0);
             const uint32_t dst = token[16*r] - LEAF_SINK;
-            noc_async_write<page>(base+r*page, memberships.get_noc_addr(dst), page);
+            // Keep the source and destination offsets equal modulo 64.
+            // Other score workers can own adjacent tokens of this page.
+            const uint32_t offset = (dst%records)*bytes;
+            const uint32_t pos = 16*r + offset/4;
+            labels[pos] = leaf + (tile[row] & 0xffffu);
+            labels[pos+1] = leaf + (live > 1 ? tile[row+1] & 0xffffu : 0);
+            noc_async_write<bytes>(base+r*page+offset, memberships.get_noc_addr(dst/records)+offset, bytes);
         }
         cb_pop_front(SKV4_CB_SCORE, 1);
         noc_async_write_barrier();
@@ -497,7 +504,7 @@ class ScoreGroup:
 
 def score_program(
     tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False,
-    sink=None, publish=(),
+    sink=None, publish=(), packed_spill=False,
 ):
     if packed_ids and (
         not top_one
@@ -585,7 +592,8 @@ def score_program(
     reader = packet.emit_header + READER if publish else READER
     history_offset = packet.history_offset if packet else 0
     writer = (
-        f"#define LEAF_SINK {int(sink)}u\n" + SPILL_WRITER
+        f"#define LEAF_SINK {int(sink)}u\n"
+        f"#define LEAF_PACKED_SPILL {int(packed_spill)}\n" + SPILL_WRITER
         if sink is not None
         else f"#define LEAF_LOCAL_HISTORY {history_offset}\n" + WRITER
     )

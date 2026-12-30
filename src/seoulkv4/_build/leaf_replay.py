@@ -68,7 +68,7 @@ _CONVERGENCE = r"""
 """
 
 
-def body(tt, device, local, x, r0, iterations, *, head_dim=256):
+def body(tt, device, local, x, r0, iterations, *, head_dim=256, packed_spill=False):
     row_bytes = 2 * head_dim
 
     def flow(op, source, tensors, pages, scratch, **options):
@@ -122,6 +122,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             top_one=top_one,
             packet=Packet(local, Op.ONE if top_one else Op.TWO),
             sink=None if top_one else r0,
+            packed_spill=packed_spill and not top_one,
             publish=() if top_one else (x["centers"], x["result"]),
         )
 
@@ -201,7 +202,8 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
         n = int(part.keys.shape[-2])
         out = dict(
             centroids=dm.allocate(tt, device, nc, parts[0].head_dim, tt.bfloat16),
-            memberships=dm.allocate(tt, device, n, 16, tt.uint32),
+            memberships=dm.allocate(tt, device, (n + 7) // 8, 16, tt.uint32),
+            packed_rows=n,
         )
         heads.append(out)
         operands = dict(
@@ -221,7 +223,9 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
                 **({"queue": queue} if queue else {}),
             )
         )
-    programs = body(tt, device, local, operands, r0, 10, head_dim=parts[0].head_dim)
+    programs = body(
+        tt, device, local, operands, r0, 10, head_dim=parts[0].head_dim, packed_spill=True
+    )
     if queue is not None:
         cursor = local_packets(tt, device, words=16)
         # These sharded L1 addresses appear only as runtime words.

@@ -18,6 +18,8 @@ HISTO = r"""
 const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 constexpr uint32_t batch = get_compile_time_arg_val(BUILD_CT_BATCH);
 static_assert(batch % 8 == 0);
+constexpr uint32_t records = get_compile_time_arg_val(BUILD_CT_RECORDS);
+constexpr uint32_t stride = 16/records;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t lut = base + batch*64, counters = lut + batch*128;
 auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
@@ -34,11 +36,11 @@ for (uint32_t d = 0; d < nc*4; d += MEM_ZEROS_SIZE) {
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t n = last-r < batch ? last-r : batch;
-    for (uint32_t i = 0; i < n; ++i)
-        noc_async_read(memberships.get_noc_addr(r+i), base + 64*i, 64);
+    for (uint32_t i = 0; i < n; i += records)
+        noc_async_read<64>(memberships.get_noc_addr((r+i)/records), base + 4*stride*i, 64);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t a = ids[16*i], b = ids[16*i+1];
+        const uint32_t a = ids[stride*i], b = ids[stride*i+1];
         if (a >= nc || b >= nc || a == b) {
             error = 1;
             continue;
@@ -49,8 +51,8 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     noc_async_read_barrier();
     if (error) break;
     for (uint32_t i = 0; i < n; ++i) {
-        uint32_t a = inv[32*i + ids[16*i]%16];
-        uint32_t b = inv[32*i + 16 + ids[16*i+1]%16];
+        uint32_t a = inv[32*i + ids[stride*i]%16];
+        uint32_t b = inv[32*i + 16 + ids[stride*i+1]%16];
         // Compact only the consumed row. Each output page holds eight
         // token pairs and belongs to exactly one histogram worker.
         ids[2*i] = a;
@@ -385,9 +387,12 @@ def _token_jobs(device, n):
     return work
 
 
-def histogram_program(tt, device, memberships, inverse, nc):
+def histogram_program(tt, device, memberships, inverse, nc, *, packed_rows=None):
     """Prepare BRISC histogram work that can run alongside NCRISC centroid packing."""
-    n = int(memberships.shape[-2])
+    records = 1 if packed_rows is None else 8
+    n = int(memberships.shape[-2]) if packed_rows is None else packed_rows
+    if n <= 0 or (n + records - 1) // records != int(memberships.shape[-2]):
+        raise ValueError("Incorrect membership table extent")
     work = _token_jobs(device, n)
     nw = len(work)
     partials = allocate(tt, device, nw, nc, tt.uint32)
@@ -405,7 +410,7 @@ def histogram_program(tt, device, memberships, inverse, nc):
             errors=errors,
         ),
         pages=dict(memberships=64, inverse=64, partials=nc * 4, remapped=64, errors=64),
-        scalars=dict(nc=nc, batch=HISTOGRAM_BATCH),
+        scalars=dict(nc=nc, batch=HISTOGRAM_BATCH, records=records),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         # Three 64-byte pages per token and one uint32 counter per centroid.
         # The other RISC also needs its own scratch in the combined program.
