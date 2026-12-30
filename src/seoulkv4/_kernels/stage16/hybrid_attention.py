@@ -4,7 +4,7 @@ from seoulkv4._spec import kernel_layout
 from seoulkv4._kernels.codegen import attention
 from seoulkv4._kernels.common.argument_abi import CompileABI, layout
 from seoulkv4._kernels.common.refinement_abi import RefinementCB as CB
-from seoulkv4._kernels.common.cb_layout import cpp_defines
+from seoulkv4._kernels.common.cb_layout import cpp_defines, direct_fp32_config
 
 RC = CompileABI(layout("context", "handoff_bytes"), ("query", "ids", "dense", "values"))
 RR = layout("query", "ids", "dense", "values", "slot", "head")
@@ -578,17 +578,7 @@ def descriptors(
     ):
         config = donor.config
         if donor is compute and wide_accumulation(zones):
-            config = tt.ComputeConfigDescriptor(
-                math_fidelity=tt.MathFidelity.HiFi2,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                dst_full_sync_en=True,
-            )
-            # A normal Float32 unpack through SrcA loses mantissa bits.
-            # Preserve all bits on the way back to Dst from this ring alone.
-            modes = config.unpack_to_dest_mode
-            modes.extend([tt.UnpackToDestMode.Default] * 64)
-            modes[CB.EXCHANGE_TILES] = tt.UnpackToDestMode.UnpackToDestFp32
+            config = direct_fp32_config(tt, tt.MathFidelity.HiFi2, CB.EXCHANGE_TILES)
         kernels.append(
             tt.KernelDescriptor(
                 kernel_source=src,

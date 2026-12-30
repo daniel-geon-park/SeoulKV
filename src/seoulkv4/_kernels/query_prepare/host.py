@@ -10,6 +10,7 @@ from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
+from seoulkv4._kernels.common.cb_layout import direct_fp32_config
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET, allocate_status
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
@@ -245,12 +246,9 @@ def build(
                         "<I", struct.pack("<f", float(lambdas[group]))
                     )[0]
                 ),
-                tt.ComputeConfigDescriptor(
-                    math_fidelity=tt.MathFidelity.HiFi4,
-                    math_approx_mode=False,
-                    fp32_dest_acc_en=True,
-                    dst_full_sync_en=True,
-                ),
+                # The 1e-9 scale floor is not a BF16 value. Preserve its
+                # mantissa through multiplication before rounding the product.
+                direct_fp32_config(tt, tt.MathFidelity.HiFi4, cb.SCALE_TILES),
             ),
             (
                 "writer",
