@@ -266,9 +266,10 @@ thirds of the selected upper prefix rows at D=128 and all rows at D=192
 and D=256. This schedule is automatic. With append enabled, Stage 1.6
 fills the entire middle cache in GDDR.
 
-`debug=True` enables extra buffers for diagnostics. The 128K debug profile
-was validated with 1,433,728 bytes of worker L1 per core. The caller sets the
-L1 partition and trace region when opening the device.
+`debug=True` enables extra buffers for diagnostics. Both the ordinary and
+debug 128K profiles were validated with 1,355,904 bytes of worker L1 per
+core. This leaves a 172 KiB kernel configuration buffer for the full chain.
+Set the L1 partition and trace region when opening the device.
 
 ## `SeoulKV4`
 

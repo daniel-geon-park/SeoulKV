@@ -143,8 +143,8 @@ and 1,355,904 bytes of worker L1. Use a 16 MiB trace region if capturing a
 trace. The library uses the caller's device configuration.
 
 For selected-ID diagnostics, use `SeoulKV4Config(debug=True)` and call
-`attention.debug_snapshot()` after `run()`. This mode retains extra buffers;
-the 128K debug profile was verified with 1,433,728 bytes of worker L1.
+`attention.debug_snapshot()` after `run()`. Keep the same L1 partition for
+128K diagnostics. Increasing worker L1 reduces the space for kernel configuration.
 
 From a SeoulKV4 checkout, install into your Python environment:
 
