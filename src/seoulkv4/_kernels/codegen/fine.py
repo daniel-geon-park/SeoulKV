@@ -2151,21 +2151,30 @@ void kernel_main() {
             source[row] = upper_cache + slot * block_bytes + (k / 16) * 256 + (k % 16) * 8;
         }
         noc_async_read_barrier();
-        for (uint32_t row = 0; row < count; ++row) {
-            const auto src = reinterpret_cast<const tt_l1_ptr uint32_t*>(source[row]);
-            auto out = reinterpret_cast<tt_l1_ptr uint32_t*>(
-                target + (row / 16) * 2048 + (row % 16) * 64 + 1024);
-            // Same scatter as the NCRISC reader. Here source[row] already
-            // includes the within-block word offset.
-            constexpr uint32_t base = 0;
-            #pragma GCC unroll 4
-            for (uint32_t group = 0; group < SKV4_DIM / 64; ++group) {
-                out[group * 4] = src[base + group * 128];
-                out[group * 4 + 1] = src[base + group * 128 + 1];
-                out[group * 4 + 2] = src[base + group * 128 + 32];
-                out[group * 4 + 3] = src[base + group * 128 + 33];
+        // Isolate the scatter from the union owner's live registers.
+        auto scatter = [&]() __attribute__((noinline)) {
+            for (uint32_t row = 0; row < count; ++row) {
+                const auto src = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(source[row]);
+                auto out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    target + (row / 16) * 2048 + (row % 16) * 64 + 1024);
+                // Gather the independent upper-plane words before using them.
+                // Each four-word group comes from two pairs 32 words apart.
+                constexpr uint32_t WORDS = SKV4_DIM / 16, BATCH = 8;
+                #pragma GCC unroll 4
+                for (uint32_t first = 0; first < WORDS; first += BATCH) {
+                    uint32_t words[BATCH];
+                    const uint32_t take = WORDS - first < BATCH ? WORDS - first : BATCH;
+                    #pragma GCC unroll 8
+                    for (uint32_t i = 0; i < take; ++i) {
+                        const uint32_t j = first + i;
+                        words[i] = src[(j / 4) * 128 + (j / 2 % 2) * 32 + j % 2];
+                    }
+                    #pragma GCC unroll 8
+                    for (uint32_t i = 0; i < take; ++i) out[first+i] = words[i];
+                }
             }
-        }
+        };
+        scatter();
         __sync_synchronize();
         cb_pop_front(SKV4_CB_UPPER_JOB, 1);
         cb_reserve_back(SKV4_CB_UPPER_DONE, 1);
