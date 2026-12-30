@@ -3,22 +3,39 @@
 from seoulkv4._build.dm import allocate, launch
 from seoulkv4._build.kmeans import jobs
 
-HISTOGRAM = r"""
+# Packed Coarse assignments use a byte per key and a 64-byte page per
+# 32 keys. Align the worker cuts in partition() to these page boundaries.
+LABELS = r"""
+constexpr bool packed = get_compile_time_arg_val(BUILD_CT_PACKED);
+auto read_labels = [&](uint32_t r, uint32_t size, uint32_t buf) {
+    if constexpr (packed) {
+        noc_async_read(labels.get_noc_addr(r/32), buf, 64);
+    } else {
+        for (uint32_t i = 0; i < size; ++i)
+            noc_async_read(labels.get_noc_addr(r+i), buf+i*64, 64);
+    }
+};
+auto label = [](uint32_t buf, uint32_t i) -> uint32_t {
+    if constexpr (packed)
+        return reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(buf)[i];
+    return reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(buf)[i*16];
+};
+"""
+
+HISTOGRAM = LABELS + r"""
 constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
 constexpr uint32_t batch = 32;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
 const uint32_t buffer = base + width*4;
-const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(buffer);
 for (uint32_t c = 0; c < width; ++c) cnt[c] = 0;
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t size = last - r < batch ? last - r : batch;
-    for (uint32_t i = 0; i < size; ++i)
-        noc_async_read(labels.get_noc_addr(r+i), buffer+i*64, 64);
+    read_labels(r, size, buffer);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t c = ids[i*16];
+        const uint32_t c = label(buffer, i);
         if (c < width) ++cnt[c];
     }
 }
@@ -43,7 +60,7 @@ for(uint32_t w=0;w<workers;++w) noc_async_write(base+w*width*4,cursors.get_noc_a
 noc_async_write(base+workers*width*4,counts.get_noc_addr(0),width*4);noc_async_write_barrier();
 """
 
-SCATTER = r"""
+SCATTER = LABELS + r"""
 constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
 constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 constexpr uint32_t batch = 32, bytes = 2 * SKV4_DIM;
@@ -52,22 +69,20 @@ const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t buffer = base + width*4, packet = buffer + batch*64;
 const uint32_t input = packet + batch*64;
 auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(buffer);
 auto token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packet);
 noc_async_read(cursors.get_noc_addr(worker), base, width*4);
 for (uint32_t d = 0; d < 16*batch; ++d) token[d] = 0;
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t size = last - r < batch ? last - r : batch;
-    for (uint32_t i = 0; i < size; ++i) {
-        noc_async_read(labels.get_noc_addr(r+i), buffer+i*64, 64);
+    read_labels(r, size, buffer);
+    for (uint32_t i = 0; i < size; ++i)
         noc_async_read(keys.get_noc_addr(r+i), input+i*bytes, bytes);
-    }
     noc_async_read_barrier();
     // Compute ranks in token order. Keys and token packets keep distinct
     // slots until every write in this batch has completed.
     for (uint32_t i = 0; i < size; ++i) {
-        const uint32_t c = ids[i*16];
+        const uint32_t c = label(buffer, i);
         if (c >= width) continue;
         const uint32_t dest = cursor[c];
         cursor[c] = dest + 1;
@@ -143,7 +158,17 @@ const auto source_centroids = TensorAccessor(local_centroids_args, LEAF_ARG(BUIL
 
 def partition(tt, device, x, labels, *, k0, r0, queue=None):
     width = (k0 + 15) // 16 * 16
-    work = jobs(device, int(x.shape[-2]))
+    n = int(x.shape[-2])
+    work = jobs(device, n)
+    packed = int(labels.shape[-2]) != n
+    if packed:
+        blocks = (n + 31) // 32
+        if int(labels.shape[-2]) != blocks or k0 > 128:
+            raise ValueError("unexpected packed Coarse label shape")
+        work = [
+            dict(first=32 * job["first"], last=min(n, 32 * job["last"]))
+            for job in jobs(device, blocks, workers=len(work))
+        ]
     workers = len(work)
     partials = allocate(tt, device, workers, width, tt.uint32)
     cursors = allocate(tt, device, workers, width, tt.uint32)
@@ -155,7 +180,7 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         dict(labels=labels, partials=partials),
         queue=queue,
         pages=dict(labels=64, partials=width * 4),
-        scalars=dict(width=width),
+        scalars=dict(width=width, packed=int(packed)),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
     )
     launch(
@@ -169,7 +194,6 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         jobs=[dict(first=0, last=1)],
         scratch=max(65536, (workers + 1) * width * 4),
     )
-    n = int(x.shape[-2])
     dim = int(x.shape[-1])
     output = allocate(tt, device, n, dim, tt.bfloat16)
     tokens = allocate(tt, device, n, 16, tt.uint32)
@@ -181,7 +205,7 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         queue=queue,
         head_dim=dim,
         pages=dict(keys=2 * dim, labels=64, cursors=width * 4, output=2 * dim, tokens=64),
-        scalars=dict(width=width, r0=r0),
+        scalars=dict(width=width, r0=r0, packed=int(packed)),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
     )
     return output, tokens, counts

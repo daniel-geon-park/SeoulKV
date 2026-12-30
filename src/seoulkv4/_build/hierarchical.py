@@ -49,6 +49,7 @@ def prepare_cell(
             seed=seed,
             initial_ids=coarse_ids,
             partition_only=True,
+            compact_output=True,
             head_dim=head_dim,
             queue=queue,
         )

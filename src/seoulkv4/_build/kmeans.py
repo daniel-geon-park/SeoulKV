@@ -236,6 +236,7 @@ def spherical(
     id_offset=0,
     epsilon=1e-9,
     partition_only=False,
+    compact_output=False,
     head_dim=256,
     queue=None,
 ):
@@ -246,9 +247,12 @@ def spherical(
     key_tiles = (
         queue.tiles(x) if queue else tt.to_layout(x, tt.TILE_LAYOUT, pad_value=0)
     )
-    labels = allocate(tt, device, n, 16, tt.uint32)
     grid = device.compute_with_storage_grid_size()
     blocks = (n + 31) // 32
+    # At most 64 label pages per worker, including a partial first page.
+    packed_ids = partition_only and nc <= 128 and blocks <= grid.x * grid.y * 63
+    retain_ids = packed_ids and compact_output and iterations > 0
+    labels = allocate(tt, device, blocks if retain_ids else n, 16, tt.uint32)
     work = jobs(device, blocks, workers=grid.x * grid.y)
     ranges = [(0, job["first"], job["last"]) for job in work]
     center_tiles = (
@@ -259,9 +263,6 @@ def spherical(
         leaf_scoring.score(tt, device, [group], ranges, top_one=partition_only)
         return c, labels
 
-    # Bound private route storage to 5 KiB per worker. Partitioning always
-    # consumes the full-width per-key result of the last assignment.
-    packed_ids = partition_only and nc <= 128 and blocks <= grid.x * grid.y * 63
     assignment = leaf_scoring.score_program(
         tt, device, [group], ranges, top_one=True, packed_ids=packed_ids
     )
@@ -295,7 +296,7 @@ def spherical(
     )
     final_assignment = (
         assignment
-        if partition_only and not packed_ids
+        if partition_only and (retain_ids or not packed_ids)
         else leaf_scoring.score_program(tt, device, [group], ranges, top_one=partition_only)
     )
     repeat_rounds(
