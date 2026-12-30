@@ -7,8 +7,10 @@ from .dm import launch
 
 def write_record(tt, device, records, dense_k, k, v, position, dense_position):
     # One BF16 [V|K] page per head; use the index builder's exact E4M3 encoder.
+    with torch.autocast("cpu", enabled=False):
+        rows = torch.cat((v, k), dim=-1)
     source = tt.from_torch(
-        torch.cat((v, k), dim=-1),
+        rows,
         device=device,
         dtype=tt.bfloat16,
         layout=tt.ROW_MAJOR_LAYOUT,

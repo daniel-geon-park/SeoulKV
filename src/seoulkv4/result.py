@@ -31,8 +31,10 @@ class DecodeResult:
         """Synchronize and copy the head diagonal into a CPU [1,1,16,D] tensor."""
         owner = self._owner()
         owner.synchronize()
-        groups = []
-        for item in self.device_tensors:
-            rows = owner._tt.to_torch(item)[0]
-            groups.append(torch.stack([rows[g, g] for g in range(4)]))
-        return torch.cat(groups, dim=0).reshape(1, 1, 16, -1).contiguous()
+        # Host model autocast must preserve the BF16 wire format at readback.
+        with torch.autocast("cpu", enabled=False):
+            groups = []
+            for item in self.device_tensors:
+                rows = owner._tt.to_torch(item)[0]
+                groups.append(torch.stack([rows[g, g] for g in range(4)]))
+            return torch.cat(groups, dim=0).reshape(1, 1, 16, -1).contiguous()
