@@ -32,8 +32,25 @@ For a runtime in a custom location, set `TT_METAL_RUNTIME_ROOT` to the
 directory containing its `tt_metal/` and `ttnn/` source trees before
 importing TTNN. A standard TTNN wheel sets this location automatically.
 
-Open a single-board TTNN MeshDevice and pass it to `SeoulKV4`. Use
-1,355,904 bytes of worker L1 for both ordinary 128K decode and selected-ID
-diagnostics. This leaves 172 KiB for kernel configuration on Blackhole
-v0.77.0. Reserve 16 MiB of trace storage when tracing. The caller controls
-the partition and closes the device.
+## Device configuration
+
+Use 1,323,136 bytes of worker L1 per core for D=128, 192 and 256, including
+selected-ID diagnostics. This leaves 204 KiB for kernel configuration on
+Blackhole v0.77.0 so that Stage 1.5 can load while earlier programs run.
+Reserve 16 MiB of trace storage when tracing.
+
+```python
+import ttnn
+from seoulkv4.config import DEFAULT_WORKER_L1_SIZE
+
+device = ttnn.open_mesh_device(
+    mesh_shape=ttnn.MeshShape(1, 1),
+    physical_device_ids=[0],
+    worker_l1_size=DEFAULT_WORKER_L1_SIZE,
+    trace_region_size=16 * 1024 * 1024,
+)
+```
+
+The caller chooses the partition at device creation and closes the device
+after releasing all traces, attention instances and indexes. SeoulKV4
+borrows the device and preserves its configuration.

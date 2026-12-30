@@ -139,9 +139,11 @@ heads with a common dimension D of 128, 192 or 256. It selects 100 retrieval tok
 includes the index's sink and local zones. Paged attention,
 MTP and concurrent use are outside this PoC.
 
-The validated device configuration is Blackhole with TTNN/TT-Metal 0.77.0
-and 1,355,904 bytes of worker L1. Use a 16 MiB trace region if capturing a
-trace. The library uses the caller's device configuration.
+For all three widths on Blackhole with TTNN/TT-Metal 0.77.0, use
+1,323,136 bytes of worker L1 per core. This leaves 204 KiB for program
+configuration. Pass `seoulkv4.config.DEFAULT_WORKER_L1_SIZE` as
+`worker_l1_size` when [opening the device](docs/TT_RUNTIME.md).
+Reserve 16 MiB for traces when tracing. The library borrows the open device.
 
 For selected-ID diagnostics, use `SeoulKV4Config(debug=True)` and call
 `attention.debug_snapshot()` after `run()`. Keep the same L1 partition for

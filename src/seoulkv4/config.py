@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 
+# Blackhole v0.77.0 leaves 204 KiB for program configuration at this data
+# L1 size (1,572,864 - 40,832 - 204 * 1024). This lets the dispatcher
+# supply Stage 1.5 before Fine completes at D=128, 192 and 256.
+DEFAULT_WORKER_L1_SIZE = 1_323_136
 DEFAULT_NPROBE = 256
 STAGE16_PER_HEAD = 256
 STAGE16_PER_SHARD = STAGE16_PER_HEAD

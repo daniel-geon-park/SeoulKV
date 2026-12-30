@@ -284,9 +284,10 @@ and D=256. This schedule is automatic. With append enabled, Stage 1.6
 fills the entire middle cache in GDDR.
 
 `debug=True` enables extra buffers for diagnostics. Both the ordinary and
-debug 128K profiles were validated with 1,355,904 bytes of worker L1 per
-core. This leaves a 172 KiB kernel configuration buffer for the full chain.
-Set the L1 partition and trace region when opening the device.
+debug 128K profiles were validated with 1,323,136 bytes of worker L1 per
+core at D=128, 192 and 256. This leaves 204 KiB for kernel configuration.
+Use `seoulkv4.config.DEFAULT_WORKER_L1_SIZE` when [opening the device](TT_RUNTIME.md).
+An existing MeshDevice keeps the partition chosen by its owner.
 
 ## `SeoulKV4`
 
