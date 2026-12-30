@@ -12,12 +12,12 @@ class PartialCB(IntEnum):
     PASSES = 5
 
 
-def buffers(tt, dim=256):
+def buffers(tt, dim=256, cached_blocks=0):
     # One full-width FP32 accumulator per group of 32 centers.
     batch = dim // 32
     return (
         (PartialCB.MEMBERS, tt.bfloat16, 2048, 4),
-        (PartialCB.KEYS, tt.bfloat16, 2048, 4 * batch),
+        (PartialCB.KEYS, tt.bfloat16, 2048, (cached_blocks or 4) * batch),
         (PartialCB.SUMS, tt.float32, 4096, batch),
         (PartialCB.PASSES, tt.uint32, 4096, 4),
     )
@@ -68,14 +68,17 @@ for (uint32_t group = 0; group < count; group += 32) {
     for (uint32_t b = first/32; b < (last+31)/32; ++b) {
         const uint32_t lo = first > b*32 ? first - b*32 : 0;
         const uint32_t hi = last < b*32+32 ? last - b*32 : 32;
-        cb_reserve_back(in, SKV4_TILES);
+        if (!COARSE_RETAIN_KEYS || group == 0) {
+            cb_reserve_back(in, SKV4_TILES);
 #if !COARSE_PACKED_IDS
-        for (uint32_t r = lo; r < hi; ++r)
-            noc_async_read(labels.get_noc_addr(b*32+r), buf+r*64, 64);
+            for (uint32_t r = lo; r < hi; ++r)
+                noc_async_read(labels.get_noc_addr(b*32+r), buf+r*64, 64);
 #endif
-        for (uint32_t t = 0; t < SKV4_TILES; ++t)
-            noc_async_read(keys.get_noc_addr(b*SKV4_TILES+t), get_write_ptr(in)+t*2048, 2048);
-        noc_async_read_barrier();
+            for (uint32_t t = 0; t < SKV4_TILES; ++t)
+                noc_async_read(keys.get_noc_addr(b*SKV4_TILES+t), get_write_ptr(in)+t*2048, 2048);
+            noc_async_read_barrier();
+            cb_push_back(in, SKV4_TILES);
+        }
         // The matrix engine rounds colliding terms within a dot product.
         // Give every center at most one key per pass, in row order.
 #if COARSE_PACKED_IDS
@@ -97,7 +100,6 @@ for (uint32_t group = 0; group < count; group += 32) {
         cb_reserve_back(SKV4_CB_PASSES, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_PASSES))[0] = passes;
         cb_push_back(SKV4_CB_PASSES, 1);
-        cb_push_back(in, SKV4_TILES);
         for (uint32_t i = 0; i < passes; ++i) {
             cb_reserve_back(membership, 1);
             const uint32_t mask = get_write_ptr(membership);
@@ -160,13 +162,15 @@ void kernel_main() {
             cb_wait_front(SKV4_CB_PASSES, 1);
             const uint32_t passes = read_tile_value(SKV4_CB_PASSES, 0, 0);
             cb_pop_front(SKV4_CB_PASSES, 1);
-            cb_wait_front(b, SKV4_TILES);
+            // Wait cumulatively as the first group consumes the shard.
+            const uint32_t offset = COARSE_RETAIN_KEYS ? (i-first/32)*SKV4_TILES : 0;
+            if (!COARSE_RETAIN_KEYS || group == 0) cb_wait_front(b, offset + SKV4_TILES);
             for (uint32_t j = 0; j < passes; ++j) {
                 cb_wait_front(a, 1);
-                for (uint32_t t = 0; t < SKV4_TILES; ++t) matmul_tiles(a, b, 0, t, t);
+                for (uint32_t t = 0; t < SKV4_TILES; ++t) matmul_tiles(a, b, 0, offset+t, t);
                 cb_pop_front(a, 1);
             }
-            cb_pop_front(b, SKV4_TILES);
+            if (!COARSE_RETAIN_KEYS) cb_pop_front(b, SKV4_TILES);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -174,5 +178,6 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(c, SKV4_TILES);
     }
+    if (COARSE_RETAIN_KEYS) cb_pop_front(b, ((last+31)/32 - first/32) * SKV4_TILES);
 }
 """

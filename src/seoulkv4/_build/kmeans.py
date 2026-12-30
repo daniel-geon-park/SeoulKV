@@ -147,6 +147,10 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
     tiles = max((j["last"] + 31) // 32 - j["first"] // 32 for j in work)
     if packed_ids and (padded > 128 or tiles > 64):
         raise ValueError("Packed Coarse assignment exceeds the worker route capacity")
+    # A 128K partition spans at most 39 key blocks per worker. Retain
+    # these through every 32-center group within the existing L1 budget.
+    cached_blocks = tiles if packed_ids and padded > 32 and tiles <= 40 else 0
+    cache = f"#define COARSE_RETAIN_KEYS {int(bool(cached_blocks))}\n"
     route_bytes = tiles * (64 + 4 * 4) if packed_ids else 32 * 64
     grid = device.compute_with_storage_grid_size()
     scratch_rows = workers * min(128, padded)
@@ -167,9 +171,9 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
             scalars=dict(count=count, cfirst=start),
             jobs=[dict(j, worker=w, groups=count // 32) for w, j in enumerate(work)],
             scratch=count * 64 + route_bytes,
-            preamble=f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
-            compute=coarse_reduce.COMPUTE,
-            compute_cbs=coarse_reduce.buffers(tt, dim),
+            preamble=cache + f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
+            compute=cache + coarse_reduce.COMPUTE,
+            compute_cbs=coarse_reduce.buffers(tt, dim, cached_blocks),
             dst_full_sync=dim > 128,
             compute_uses_jobs=True,
         )
