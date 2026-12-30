@@ -211,7 +211,11 @@ void kernel_main() {
 #if SKV4_CODEGEN_DYNAMIC
     // Consume the directory and masks before filling this same page with
     // scales. Only selected[] survives into the upper reader and scorer.
+#if SKV4_CODEGEN_DIRECT_ROWS
+    cb_reserve_back(SKV4_CB_SCALES, MAX_LOCAL / 32);
+#else
     cb_reserve_back(SKV4_CB_SCALES, 1);
+#endif
     const uint32_t meta = get_write_ptr(SKV4_CB_SCALES);
 #endif
 #if SKV4_CODEGEN_SELECT
@@ -724,16 +728,23 @@ void kernel_main() {
 #endif
 #endif
 #if SKV4_CODEGEN_DIRECT_ROWS
-    if (CHUNKS) cb_push_back(SKV4_CB_SELECTED_TAGS, CHUNKS);
-#endif
+    if (CHUNKS) {
+        cb_push_back(SKV4_CB_SELECTED_TAGS, CHUNKS);
+        cb_push_back(SKV4_CB_SCALES, CHUNKS);
+    }
+#else
     cb_push_back(SKV4_CB_SCALES, 1);
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_R_TABLE_COMPACT+=skv_tick()-tp_FP_R_TABLE_COMPACT;
     uint32_t tp_FP_R_QUERY=skv_tick();
 #endif
     cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
     for (uint32_t t = 0; t < SKV4_TILES; ++t) {
-        noc_async_read(query.get_noc_addr(t), get_write_ptr(SKV4_CB_QUERY) + t * 2048, 2048);
+        const uint64_t src = query.get_noc_addr(t);
+        const uint32_t dst = get_write_ptr(SKV4_CB_QUERY) + t * 256;
+        noc_async_read(src, dst, 128);
+        noc_async_read(src + 512, dst + 128, 128);
     }
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
@@ -1156,6 +1167,47 @@ void kernel_main() {
 #endif
     }
 #if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_DIRECT_ROWS
+    if (!cohort) {
+        // Upper-plane handshakes have drained. BRISC now lends the
+        // second half of the frontier and the unused bitmap inbox.
+        cb_wait_front(SKV4_CB_UPPER_DONE, 1);
+        auto req = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+            get_read_ptr(SKV4_CB_UPPER_DONE));
+        const uint32_t count = req[0], bytes = req[1], dest = req[2];
+        auto native = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(req[3]);
+        auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(req[4]);
+        cb_pop_front(SKV4_CB_UPPER_DONE, 1);
+        for (uint32_t offset = 0; offset < bytes; offset += MEM_ZEROS_SIZE) {
+            const uint32_t left = bytes - offset;
+            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dest + offset,
+                           left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+        }
+        noc_async_read_barrier();
+        auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dest);
+        uint32_t status = 0;
+        auto build = [&](uint32_t p) {
+            for (uint32_t col = 16; col < 32; ++col) {
+                #pragma GCC unroll 8
+                for (uint32_t row = 0; row < (p + 31) / 32; ++row) {
+                    const uint32_t rank = row * 32 + col;
+                    if (rank < p) {
+                        const uint32_t i = native[col * 16 + row] & 0xffffu;
+                        positions[rank] = i;
+                        if (i >= selector_live) status = 1;
+                        else bitmap[i / 32] |= 1u << (i % 32);
+                    }
+                }
+            }
+        };
+        if (count == 256) build(256);
+        else build(count);
+        cb_reserve_back(SKV4_CB_UPPER_JOB, 1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_JOB)) = status;
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_UPPER_JOB, 1);
+    }
+#endif
     }
 #if SKV4_PROFILE_PACKED_CLOCKS
 }
@@ -1299,20 +1351,23 @@ __attribute__((noinline,noclone)) void expand_eight_planes() {
             .mode<sfpi::DataLayout::U32>());
         const sfpi::vUInt hi = compact_plane(sfpi::dst_reg[face * 16 + 8 + v]
             .mode<sfpi::DataLayout::U32>());
+        // Merge the 2-bit planes once per vector. The two interleaved
+        // nibble streams use the same exact float construction as Stage 1.6.
+        const sfpi::vUInt mask = 0x33333333u;
+        const sfpi::vUInt even = sfpi::shft(hi & mask, 2) | (lo & mask);
+        const sfpi::vUInt odd = (hi & ~mask) | (sfpi::shft(lo, -2) & mask);
         #pragma GCC unroll 16
         for (uint32_t output = 0; output < 2*SKV4_TILES; ++output) {
             const uint32_t plane = output / 2, half = output % 2;
-            const int shift = -int(4 * plane + 2 * half);
-            const sfpi::vUInt code = (sfpi::shft(lo, shift) & 3u)
-                | sfpi::shft(sfpi::shft(hi, shift) & 3u, 2);
-            const sfpi::vInt odd = sfpi::vInt(code + code) - 15;
-            const sfpi::vFloat val = sfpi::convert<sfpi::vFloat>(
-                sfpi::convert<sfpi::vSMag>(odd), sfpi::RoundMode::Nearest);
+            const sfpi::vUInt bits = sfpi::shft(half ? odd : even, 19 - int(4 * plane))
+                                    & 0x00780000u;
+            const sfpi::vFloat val = sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 47.0f;
             sfpi::dst_reg[((plane + 1) & 7u) * 32 + face * 16 + half * 8 + v]
                 .mode<sfpi::DataLayout::F32>() = val;
         }
     }
 }
+#if !SKV4_CODEGEN_DIRECT_ROWS
 inline void fine_post_scale(uint32_t address) {
     const auto scales = reinterpret_cast<const uint16_t*>(address);
     // A score vector covers four query rows and the eight even/odd columns
@@ -1351,14 +1406,21 @@ inline void fine_post_scale(uint32_t address) {
         }
     }
 }
-#if SKV4_CODEGEN_DIRECT_ROWS
-// The UInt32 tag tile holds two rows of 16 in one face. Transposing
-// replicated subvectors broadcasts each half to all four query heads.
+#else
+// Dst1 and Dst2 each hold two rows of 16 unsigned words, in key order.
+// Broadcast the two halves of each parity across the four query heads.
 inline void fine_mask_scores(uint32_t active) {
-    #pragma GCC unroll 1
-    for (uint32_t face = 0; face < 2; ++face) {
+    #pragma GCC unroll 2
+    for (uint32_t parity = 0; parity < 2; ++parity) {
+        sfpi::vUInt x = sfpi::dst_reg[64 + parity].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt y = x, z = x, w = x;
+        sfpi::subvec_transp(x, y, z, w);
+        sfpi::vFloat left = sfpi::dst_reg[parity];
+        sfpi::vFloat right = sfpi::dst_reg[8 + parity];
+        sfpi::dst_reg[parity] = left * sfpi::as<sfpi::vFloat>(x);
+        sfpi::dst_reg[8 + parity] = right * sfpi::as<sfpi::vFloat>(y);
         #pragma GCC unroll 2
-        for (uint32_t parity = 0; parity < 2; ++parity) {
+        for (uint32_t face = 0; face < 2; ++face) {
             const uint32_t offs = face * 8 + parity;
             sfpi::vUInt a = sfpi::dst_reg[32 + parity].mode<sfpi::DataLayout::U32>();
             sfpi::vUInt b = a, c = a, d = a;
@@ -1530,16 +1592,17 @@ void kernel_main() {
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_C_STARTUP+=skv_tick()-tp_FP_C_STARTUP;
 #endif
-    uint32_t table_base = 0;
-    // This mailbox is a DATA-readiness fence, not only an address transfer.
-    // MATH's scalar L1 loads can run ahead of queued Tensix copy instructions.
 #if SKV4_PROFILE_PACKED_CLOCKS
     uint32_t tp_FP_C_TABLE_WAIT=skv_tick();
 #endif
+#if !SKV4_CODEGEN_DIRECT_ROWS
+    uint32_t table_base = 0;
+    // Fence scalar MATH loads in diagnostic runs without direct head rows.
     cb_wait_front(SKV4_CB_SCALES,1);
     UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
         get_local_cb_interface(SKV4_CB_SCALES).fifo_rd_ptr << 4));
     MATH(table_base = mailbox_read(ckernel::ThreadId::UnpackThreadId));
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC
@@ -1552,7 +1615,10 @@ void kernel_main() {
     const uint32_t local_chunks = dynamic[0];
 #if SKV4_CODEGEN_DIRECT_ROWS
     const uint32_t local_live = dynamic[7];
-    if (local_chunks) cb_wait_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+    if (local_chunks) {
+        cb_wait_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+        cb_wait_front(SKV4_CB_SCALES, local_chunks);
+    }
     cb_reserve_back(SKV4_CB_HEAD_ROWS, 1);
 #endif
     const uint32_t cohort_chunks = dynamic[1];
@@ -1633,12 +1699,14 @@ void kernel_main() {
                     uint32_t tp_FP_C_MATMUL_ISSUE=skv_tick();
 #endif
                     for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+#if !SKV4_CODEGEN_DIRECT_ROWS
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                         DST_ACCUM_MODE,fine_post_scale,0,VectorMode::None,
                         table_base + chunk * 128));
-#if SKV4_CODEGEN_DIRECT_ROWS
+#else
                     copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODED_KEYS, SKV4_CB_SELECTED_TAGS);
                     copy_tile(SKV4_CB_SELECTED_TAGS, chunk, 1);
+                    copy_tile(SKV4_CB_SCALES, chunk, 2);
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
                         fine_mask_scores, 0, VectorMode::None, local_live - chunk * 32));
                     reconfig_data_format_srca(SKV4_CB_SELECTED_TAGS, SKV4_CB_DECODED_KEYS);
@@ -1671,10 +1739,15 @@ void kernel_main() {
         }
     }
 #if SKV4_CODEGEN_DIRECT_ROWS
-    if (local_chunks) cb_pop_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+    if (local_chunks) {
+        cb_pop_front(SKV4_CB_SELECTED_TAGS, local_chunks);
+        cb_pop_front(SKV4_CB_SCALES, local_chunks);
+    }
     cb_push_back(SKV4_CB_HEAD_ROWS, 1);
+#else
+    cb_pop_front(SKV4_CB_SCALES,1);
 #endif
-    cb_pop_front(SKV4_CB_QUERY,SKV4_TILES); cb_pop_front(SKV4_CB_SCALES,1);
+    cb_pop_front(SKV4_CB_QUERY,SKV4_TILES);
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKVA_FP_C_STARTUP",skv_sum_FP_C_STARTUP);
     DeviceTimestampedData("SKVA_FP_C_TABLE_WAIT",skv_sum_FP_C_TABLE_WAIT);
@@ -2370,6 +2443,23 @@ void kernel_main() {
         auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
         auto own_bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch);
+#if SKV4_CODEGEN_DIRECT_ROWS
+        // Four reserved slices can store another complete bitmap until
+        // the exchange. The two RISCs write disjoint native columns.
+        static_assert(4 * MAX_SLICE_BYTES >= BITMAP_BYTES);
+        cb_reserve_back(SKV4_CB_UPPER_DONE, 1);
+        auto req = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_DONE));
+        req[0] = P;
+        req[1] = used_bytes;
+        req[2] = union_scratch + REMOTE_OFF;
+        req[3] = get_read_ptr(SKV4_CB_FRONTIER_VALUES);
+        req[4] = scratch;
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_UPPER_DONE, 1);
+        constexpr uint32_t columns = 16;
+#else
+        constexpr uint32_t columns = 32;
+#endif
         for (uint32_t offset = 0; offset < used_bytes; offset += MEM_ZEROS_SIZE) {
             const uint32_t left = used_bytes - offset;
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), union_scratch + offset,
@@ -2378,7 +2468,7 @@ void kernel_main() {
         noc_async_read_barrier();
         // Walk contiguous groups of native ranks. Scatter positions in the
         // original order. Bitmap updates commute even when a word repeats.
-        for (uint32_t col = 0; col < 32; ++col) {
+        for (uint32_t col = 0; col < columns; ++col) {
             #pragma GCC unroll 8
             for (uint32_t row = 0; row < (P + 31) / 32; ++row) {
                 const uint32_t rank = row * 32 + col;
@@ -2390,6 +2480,15 @@ void kernel_main() {
                 }
             }
         }
+#if SKV4_CODEGEN_DIRECT_ROWS
+        cb_wait_front(SKV4_CB_UPPER_JOB, 1);
+        local_status |= *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_UPPER_JOB));
+        cb_pop_front(SKV4_CB_UPPER_JOB, 1);
+        auto other = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(union_scratch + REMOTE_OFF);
+        #pragma GCC unroll 8
+        for (uint32_t w = 0; w < used_bytes / 4; ++w)
+            own_bitmap[w] |= other[w];
+#endif
         cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
         __sync_synchronize();
         // The diagnostic result stays in scratch through the final barrier.

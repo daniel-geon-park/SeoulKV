@@ -525,13 +525,15 @@ def build(
         # Even two sorted IDs can span all 512-centroid scale pages.
         scale_bytes = max(scale_bytes, max_local * 4 + ((n + 511) // 512) * 64)
     cb_specs = [
-        (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
+        (CB.QUERY, tt.bfloat16, 256, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat16, 2048, plan.tiles),
         (CB.SELECTED_TAGS, tt.uint32, 128, max_local // 32)
         if direct_rows
         else (CB.SELECTED_TAGS, tt.uint32, max_local * 4, 1),
         (CB.PACKED_KEY_PLANES, tt.uint32, 4096, 2),
-        (CB.SCALES, tt.uint8, scale_bytes, 1),
+        (CB.SCALES, tt.uint32, 128, (scale_bytes + 127) // 128)
+        if direct_rows
+        else (CB.SCALES, tt.uint8, scale_bytes, 1),
     ]
     # A full chunk can hit 32 distinct blocks. Leave room to align the base.
     cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 32 * lower_page + 64, 1))
@@ -565,8 +567,10 @@ def build(
                     data_format=dtype,
                     page_size=page,
                     **(
-                        {"tile": tt.TileDescriptor(height=2, width=16)}
-                        if i == CB.SELECTED_TAGS and direct_rows
+                        {"tile": tt.TileDescriptor(height=4, width=32)}
+                        if i == CB.QUERY
+                        else {"tile": tt.TileDescriptor(height=2, width=16)}
+                        if i in (CB.SELECTED_TAGS, CB.SCALES) and direct_rows
                         else {}
                     ),
                 )
