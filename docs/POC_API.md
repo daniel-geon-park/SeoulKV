@@ -36,6 +36,14 @@ The output has exactly D coordinates. Retrieval scores use the 8-bit
 summary key, so outputs can differ from older releases even with the
 same selected IDs.
 
+For more than 2,048 visible dense keys, the streaming numerator and
+denominator carry FP32 totals between chunks. This avoids losing later
+contributions when repeated BF16 additions stop changing the result.
+If the reserved dense window can cross that boundary, each attention
+worker reserves 40, 56 or 72 KiB of additional L1 for D=128, 192 or 256.
+The visible key count selects the arithmetic on every replay. Local chunk
+scores and the final output remain BF16.
+
 On device, one GDDR page holds eight consecutive Fine centroid residuals
 (2D bytes) or four consecutive Stage 1.6 key residuals (D bytes). Each
 reader reuses its last page and copies only the requested rows into the

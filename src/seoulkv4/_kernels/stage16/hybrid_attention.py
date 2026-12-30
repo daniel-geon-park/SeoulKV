@@ -25,6 +25,76 @@ INCLUDES = r"""
 # Same streaming softmax recurrence as TT-Metal v0.77.0 sparse_sdpa_compute.cpp
 # (Tenstorrent USA, Inc., Apache-2.0), with an independent retrieval chunk.
 COMPUTE = r"""
+#if SKV4_WIDE_ACCUMULATION
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/tile_move_copy.h"
+
+// Feed each local numerator and the partial denominator through one FP32
+// ring. The corrected totals reach BF16 only once, before normalization.
+template<uint32_t T>
+__attribute__((noinline,noclone)) void accumulate_long_window(
+        uint32_t part, uint32_t sum, uint32_t result, uint32_t total,
+        bool previous, bool last) {
+    static_assert(compute_kernel_lib::DEST_AUTO_LIMIT >= 7);
+    constexpr uint32_t acc=SKV4_CB_EXCHANGE_TILES, corr=SKV4_CB_ATTENTION_CORRECTION;
+    cb_wait_front(part,T);
+    cb_wait_front(sum,1);
+    if(previous) {
+        cb_wait_front(acc,T+1);
+        cb_wait_front(corr,1);
+    }
+    if(last) {
+        cb_reserve_back(result,T);
+        cb_reserve_back(total,1);
+    } else {
+        cb_reserve_back(acc,T+1);
+        pack_reconfig_data_format(acc);
+    }
+    const uint32_t dest=last ? result : acc;
+    PACK((llk_pack_init<ckernel::PackMode::Default,false,false,false>(dest,1)));
+    // Dst 0..2 holds current tiles, 3..5 the running total and 6 the
+    // rescaling column exp((old_max-new_max) * scale).
+    for(uint32_t start=0;start<T+1;start+=3) {
+        const uint32_t count=T+1-start<3 ? T+1-start : 3;
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(part);
+        for(uint32_t i=0;i<count;++i) {
+            const uint32_t t=start+i;
+            copy_tile(t==T ? sum : part,t==T ? 0 : t,i);
+        }
+        if(previous) {
+            copy_tile(corr,0,6);
+            copy_tile_to_dst_init_short_with_dt(part,acc);
+            for(uint32_t i=0;i<count;++i) copy_tile(acc,start+i,i+3);
+            copy_tile_to_dst_init_short_with_dt(acc,part);
+            sfpu_mul_bcast_col_init();
+            for(uint32_t i=0;i<count;++i) sfpu_mul_bcast_col(i+3,6);
+            add_binary_tile_init();
+            for(uint32_t i=0;i<count;++i) add_binary_tile(i,i+3,i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for(uint32_t i=0;i<count;++i) {
+            const uint32_t t=start+i;
+            if(last && t==T) pack_tile<true>(i,total,0);
+            else pack_tile<true>(i,dest,t);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(part,T);
+    cb_pop_front(sum,1);
+    if(previous) cb_pop_front(acc,T+1);
+    if(last) {
+        cb_push_back(result,T);
+        cb_push_back(total,1);
+    } else {
+        cb_push_back(acc,T+1);
+        pack_reconfig_data_format(part);
+    }
+}
+#endif
+
 // The Blackhole 8-bit tilizer reads the row stride back on TRISC to
 // address the lower faces. Complete the asynchronous UNPACK configuration
 // before that read, even when the entire input is already buffered.
@@ -64,6 +134,9 @@ void kernel_main() {
     const uint32_t dense=ckernel::read_tile_value(control,0,0);
     cb_pop_front(control,1);
     const uint32_t chunks=(dense+127)/128;
+#if SKV4_WIDE_ACCUMULATION
+    const bool wide=dense>SKV4_SHORT_DENSE_LIMIT;
+#endif
 #endif
     for(uint32_t chunk=0;chunk<=chunks;++chunk) {
         const bool retrieve=chunk==chunks;
@@ -147,6 +220,26 @@ void kernel_main() {
             blocked_matmul_and_pack<false,T,T>(logits,v,cur_out.get_cb_id(),0,i,0,i,width,1,4,4,true);
         pack_to_unpack_sync();
         reconfig_data_format_srca(logits);
+#if SKV4_WIDE_ACCUMULATION
+        if(wide) {
+            if(chunk) {
+                exp_packthread_tile_init<EXP_APPROX_MODE>();
+                cb_reserve_back(corr,1);
+                sub_exp_first_col_blocks<false,rate>(old_max.get_cb_id(),cur_max.get_cb_id(),corr,0,1);
+                cb_push_back(corr,1);
+                old_max.pop_front(1);
+            }
+            cur_sum.push_back(1);
+            cur_out.push_back(T);
+            cb_pop_front(logits,4);
+            cb_pop_front(v,4*T);
+            accumulate_long_window<T>(cur_out.get_cb_id(),cur_sum.get_cb_id(),
+                old_out.get_cb_id(),old_sum.get_cb_id(),chunk!=0,retrieve);
+            if(chunk) cb_pop_front(corr,1);
+            swap_cb(old_max,cur_max);
+            continue;
+        }
+#endif
         if(chunk) {
             exp_packthread_tile_init<EXP_APPROX_MODE>();
             cb_reserve_back(corr,1);
@@ -393,6 +486,13 @@ void kernel_main() {
 """
 
 
+SHORT_DENSE_LIMIT = 2048
+
+
+def wide_accumulation(zones):
+    return zones.dense_count + zones.padding > SHORT_DENSE_LIMIT
+
+
 def default_window(zones, growing):
     return not growing and (zones.sink, zones.local, zones.padding) == (128, 256, 0)
 
@@ -403,6 +503,8 @@ def sources(dim, zones, *, growing=False, profile=False):
 
     defs = (
         kernel_layout(dim)
+        + f"#define SKV4_WIDE_ACCUMULATION {int(wide_accumulation(zones))}\n"
+        + f"#define SKV4_SHORT_DENSE_LIMIT {SHORT_DENSE_LIMIT}\n"
         + f"#define SKV4_DEFAULT_WINDOW {int(default_window(zones, growing))}\n"
         + f"#define SKV4_GROWING_WINDOW {int(growing)}\n"
         + f"#define SKV4_DENSE_COUNT {zones.dense_count}\n"
@@ -474,6 +576,19 @@ def descriptors(
         (reader, compute, writer),
         strict=True,
     ):
+        config = donor.config
+        if donor is compute and wide_accumulation(zones):
+            config = tt.ComputeConfigDescriptor(
+                math_fidelity=tt.MathFidelity.HiFi2,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                dst_full_sync_en=True,
+            )
+            # A normal Float32 unpack through SrcA loses mantissa bits.
+            # Preserve all bits on the way back to Dst from this ring alone.
+            modes = config.unpack_to_dest_mode
+            modes.extend([tt.UnpackToDestMode.Default] * 64)
+            modes[CB.EXCHANGE_TILES] = tt.UnpackToDestMode.UnpackToDestFp32
         kernels.append(
             tt.KernelDescriptor(
                 kernel_source=src,
@@ -481,7 +596,7 @@ def descriptors(
                 core_ranges=targets,
                 compile_time_args=words,
                 runtime_args=args,
-                config=donor.config,
+                config=config,
             )
         )
 
@@ -526,6 +641,8 @@ def descriptors(
             cb(CB.SHARED_SCRATCH, tt.uint32, 768, 1),
         ]
     )
+    if wide_accumulation(zones):
+        cbs.append(cb(CB.EXCHANGE_TILES, tt.float32, 4096, 2 * (tiles + 1)))
     if not default_window(zones, growing):
         cbs.extend(
             [
