@@ -84,8 +84,9 @@ with SeoulKV4IndexBuilder(device=device) as builder:
 
 Set one `nprobe` for all heads or pass four values. Native selectors require
 multiples of 16 between 16 and 512, bounded by the centroid count. The default
-is 256. Each decode checks candidate capacity and the fixed top-2048 minimum;
-a small or concentrated cache can need a larger probe budget.
+is 256. The index needs at least 2,048 retrieval keys. At decode time,
+each KV group must supply at least 256 distinct candidates after posting
+deduplication. A small or concentrated cache can need a larger probe budget.
 
 Stage 1.5 caps each list at 64 postings, including spill. Each token keeps
 two distinct memberships. An overfull list keeps the first 64 tokens and

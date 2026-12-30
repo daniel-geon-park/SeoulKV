@@ -10,6 +10,7 @@ from seoulkv4.config import STAGE16_PER_HEAD
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import encounter_union
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import (
     build_all as build_coarse,
+    selector_groups,
 )
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_select import (
     readback as read_coarse,
@@ -99,6 +100,9 @@ def prepare(tt, device, q, args, *, index, static_buffers):
 
     groups = _worker_groups(device)
     coarse_groups, query_points = _overlap_groups(device)
+    # Short codebooks have fewer chunks than reserved Coarse workers.
+    # Notify exactly the cohorts that participate in this launch.
+    coarse_groups = selector_groups(live_cells, coarse_groups)
     prepared_query = query_prepare.build(
         tt,
         device,

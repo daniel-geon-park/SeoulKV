@@ -14,7 +14,10 @@ from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
 from seoulkv4._kernels.stage1_coarse.abi import OPERAND_BATCH
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
-from seoulkv4._kernels.stage1_coarse.configuration import consolidate, format_descriptors
+from seoulkv4._kernels.stage1_coarse.configuration import (
+    consolidate,
+    format_descriptors,
+)
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
@@ -73,6 +76,14 @@ def _descriptors(tt, groups):
 def _shape(cell):
     live = int(cell["ncentroids"] if "ncentroids" in cell else cell["upper"].shape[0])
     return live, (live + 63) // 64 * 2
+
+
+def selector_groups(cells, groups):
+    """Keep whole four-worker cohorts with at least one chunk per worker."""
+    return [
+        group[: _shape(cell)[1] // 4 * 4]
+        for cell, group in zip(cells, groups, strict=True)
+    ]
 
 
 class _SelectorCapacity(NamedTuple):

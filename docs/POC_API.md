@@ -180,9 +180,13 @@ class SeoulKV4Index:
   budget unless `nprobe` is supplied; changing it does not rebuild the index.
   Pass one value for all KV groups or four values in KV head order. Each value
   must be a multiple of 16 between 16 and 512 and cannot exceed the centroid
-  count. Each execution checks that the key pool fits Stage 1.5 capacity and
-  contains at least 2,048 keys. Increase `nprobe` if a small/concentrated cache
-  does not supply enough candidates; budgets are never silently reduced.
+  count. The index requires at least 2,048 retrieval keys. With a short
+  codebook, Coarse activates only whole four-worker groups with at least
+  one chunk per worker. The query and scoring programs use the same active
+  set. Each execution checks that each KV group's deduplicated candidate
+  pool fits Stage 1.5 capacity and contains at least 256 keys for Stage 1.6.
+  Increase `nprobe` if a small or concentrated cache supplies too few
+  candidates. The selector budgets stay fixed.
 - `dump(path)` saves a complete NPZ (Torch version 14, native version 15).
   Both formats record the head dimension and posting layout
   `spill2-cap64-u32-token4-v2`. The archive includes context, head order, zones,
