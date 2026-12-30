@@ -149,10 +149,15 @@ class SeoulKV4:
         if self._index._payload is not None:
             from seoulkv4._payload import fp8_bytes
 
-            for name, row, data in (("kv8", position, v), ("dense_k", dense_row, k)):
-                self._index._payload[name].view(4, -1, k.shape[-1])[:, row].copy_(
-                    fp8_bytes(data)
-                )
+            # Prefill may have created the archive tensors in inference mode
+            # even when the caller performs decode outside that scope.
+            with torch.inference_mode():
+                for name, row, data in (
+                    ("kv8", position, v),
+                    ("dense_k", dense_row, k),
+                ):
+                    table = self._index._payload[name].view(4, -1, k.shape[-1])
+                    table[:, row].copy_(fp8_bytes(data))
         self._index._inspection = None
         self._set_visible_length(position + 1)
 
