@@ -2,6 +2,7 @@
 
 from seoulkv4._spec import dense_pages, middle_page_bytes, page_bytes
 from seoulkv4._build import vector_codec
+from seoulkv4._kernels.common.seoulkv4_cluster_blocks import PREFIX_BLOCK_ROWS
 from seoulkv4._build.coordinate_max import partial_maxima as _coordinate_max
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
@@ -138,7 +139,12 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         scratch=2048 + query_abi.SCALE_FACES_PER_GROUP * query_abi.SCALE_PAGE_BYTES,
         jobs=[dict(head=h) for h in range(4)],
     )
-    prefix = allocate(tt, device, 4 * context, 64, tt.uint8)
+    # Write the final token-major pages directly, including the two
+    # partial edges of a retrieval interval not aligned to a page.
+    blocks = (r1 + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS - r0 // PREFIX_BLOCK_ROWS
+    block_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
+    prefix = tuple(allocate(tt, device, blocks, block_bytes, tt.uint8) for _ in range(4))
+    prefix_tables = {f"prefix{h}": rows for h, rows in enumerate(prefix)}
     p2, p4 = middle_page_bytes(dim // 4), page_bytes(dim // 2)
     residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
     residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
@@ -155,7 +161,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         keys=k,
         values=v,
         scales=scales,
-        prefix=prefix,
+        **prefix_tables,
         residual2=residual2,
         residual4=residual4,
         kv8=kv8,
@@ -174,7 +180,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
             keys=2 * dim,
             values=2 * dim,
             scales=1024,
-            prefix=64,
+            **{name: block_bytes for name in prefix_tables},
             residual2=p2,
             residual4=p4,
             kv8=2 * dim,
@@ -183,7 +189,8 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
             status=64,
         ),
         scalars=dict(
-            context=context, r0=r0, r1=r1, shards=shards, dim=dim, p2=p2, p4=p4
+            context=context, r0=r0, r1=r1, shards=shards, dim=dim, p2=p2, p4=p4,
+            block_rows=PREFIX_BLOCK_ROWS,
         ),
         jobs=work,
         writer_jobs=work,
@@ -194,7 +201,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         # A one-page input alone still lost a V stripe on repeated whole-layer
         # trace replay. Protect both Dst halves until the quartet is packed.
         dst_full_sync=True,
-        scratch=3072,
+        scratch=4 * vector_codec.STAGING_BYTES,
     )
     result = allocate(tt, device, 1, 16, tt.uint32)
     launch(

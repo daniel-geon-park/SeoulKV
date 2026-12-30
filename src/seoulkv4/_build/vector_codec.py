@@ -24,11 +24,14 @@ def buffers(tt):
     ]
 
 
+# The prefix slot includes one extra line to mirror the remote byte offset.
+STAGING_BYTES = 832
 HEADER = cpp_defines(CodecCB)
 
 ENCODE = (
     HEADER
     + f"#define CODEC_READER {int(BuildCB.SCRATCH)}\n"
+    + f"#define CODEC_STAGING_BYTES {STAGING_BYTES}\n"
     + r"""
 constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
 constexpr uint32_t plane = dim/4;
@@ -86,6 +89,21 @@ for (uint32_t start = first; start < last; start += 4) {
 static_assert(BUILD_RT_NORMALIZED3 == BUILD_RT_NORMALIZED0 + 3);
 const auto normalized = TensorAccessor(normalized0_args,
     get_arg_val<uint32_t>(BUILD_RT_NORMALIZED0 + head), 2*dim);
+static_assert(BUILD_RT_PREFIX3 == BUILD_RT_PREFIX0 + 3);
+constexpr uint32_t block = get_compile_time_arg_val(BUILD_CT_BLOCK_ROWS);
+const auto prefix = TensorAccessor(prefix0_args,
+    get_arg_val<uint32_t>(BUILD_RT_PREFIX0 + head), block*plane);
+// Padding belongs only to the first shard. Each live token is written
+// by its owner, even when a page straddles two workers.
+if (!first) {
+    if (r0 % block)
+        noc_async_write(MEM_ZEROS_BASE, prefix.get_noc_addr(0), (r0%block)*plane);
+    if (r1 % block) {
+        const uint32_t tail = (r1%block)*plane;
+        noc_async_write(MEM_ZEROS_BASE + tail%64,
+                        prefix.get_noc_addr(r1/block-r0/block) + tail, block*plane-tail);
+    }
+}
 // The writer drains each quartet independently. Keep all four output
 // records live until one write barrier frees their staging space.
 uint32_t invalid = 0;
@@ -94,8 +112,11 @@ for (uint32_t start = first; start < last; start += 4) {
     cb_wait_front(SKV4_CB_OUTPUT, 2);
     const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
     for (uint32_t j = 0; j < count; ++j) {
-        const uint32_t row_base = base + j*768;
-        auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(row_base);
+        const uint32_t i = start + j;
+        const uint32_t offset = (i%block)*plane;
+        const uint32_t row_base = base + j*CODEC_STAGING_BYTES + 64;
+        const uint32_t top_addr = row_base - 64 + offset%64;
+        auto top = reinterpret_cast<tt_l1_ptr uint8_t*>(top_addr);
         auto mid = reinterpret_cast<tt_l1_ptr uint8_t*>(row_base + 64);
         auto low = reinterpret_cast<tt_l1_ptr uint16_t*>(row_base + 128);
         auto record = reinterpret_cast<tt_l1_ptr uint32_t*>(row_base + 256);
@@ -115,13 +136,11 @@ for (uint32_t start = first; start < last; start += 4) {
         }
         invalid |= bad_key;
         const uint32_t row = head * context + start + j;
-        noc_async_write(row_base, prefix.get_noc_addr(row), plane);
         noc_async_write(row_base + 64, residual2.get_noc_addr(row/rows2) + (row%rows2)*plane, plane);
         noc_async_write(row_base + 128, residual4.get_noc_addr(row/rows4) + (row%rows4)*2*plane, 2*plane);
         // Adjacent workers may own consecutive rows. Write only this half
         // of the page, never a read/modify/write spanning both owners.
         noc_async_write(row_base + 256, kv8.get_noc_addr(row/2) + (row%2)*dim, dim);
-        const uint32_t i = start + j;
         const uint32_t dense = context - r1 + r0;
         const uint32_t pairs = dense ? (dense + 1)/2 : 1;
         if (i < r0 || i >= r1) {
@@ -134,6 +153,7 @@ for (uint32_t start = first; start < last; start += 4) {
                 + (dense%2)*dim, (2*pairs-dense)*dim);
         }
         if (i >= r0 && i < r1) {
+            noc_async_write(top_addr, prefix.get_noc_addr(i/block - r0/block) + offset, plane);
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);
             const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;

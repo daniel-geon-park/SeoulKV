@@ -546,25 +546,31 @@ def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
     )
     blocks = (r0 % PREFIX_BLOCK_ROWS + n + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
     row_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
-    token_rows = allocate(tt, device, blocks, row_bytes, tt.uint8)
-    launch(
-        tt,
-        device,
-        COPY,
-        dict(prefix=prefix, token_rows=token_rows, **guard),
-        pages=dict(prefix=64, token_rows=row_bytes, **guard_pages),
-        queue=queue,
-        scalars=dict(
-            context=context,
-            head=head,
-            plane=dim // 4,
-            r0=r0,
-            n=n,
-            block_rows=PREFIX_BLOCK_ROWS,
-            **limits,
-        ),
-        jobs=jobs(device, blocks, workers=grid.x * grid.y),
-    )
+    if isinstance(prefix, tuple):
+        token_rows = prefix[head]
+        if tuple(token_rows.shape) != (blocks, row_bytes):
+            raise ValueError("encoded prefix does not match the retrieval interval")
+    else:
+        # The standalone posting builder also accepts flat 64-byte prefix rows.
+        token_rows = allocate(tt, device, blocks, row_bytes, tt.uint8)
+        launch(
+            tt,
+            device,
+            COPY,
+            dict(prefix=prefix, token_rows=token_rows, **guard),
+            pages=dict(prefix=64, token_rows=row_bytes, **guard_pages),
+            queue=queue,
+            scalars=dict(
+                context=context,
+                head=head,
+                plane=dim // 4,
+                r0=r0,
+                n=n,
+                block_rows=PREFIX_BLOCK_ROWS,
+                **limits,
+            ),
+            jobs=jobs(device, blocks, workers=grid.x * grid.y),
+        )
     return (
         dict(descriptors=plan.descriptors, pages=pages, token_rows=token_rows),
         plan.bounds,
