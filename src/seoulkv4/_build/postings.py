@@ -10,6 +10,9 @@ from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
     posting_stats,
 )
 
+# Every scatter worker needs all list bases. Stripe the small shared table
+# across DRAM banks while keeping each private cursor table contiguous.
+OFFSET_BYTES = 4096
 HISTOGRAM_BATCH = 16
 HISTO = r"""
 const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
@@ -202,7 +205,11 @@ for (uint32_t c = 0; c < nc; ++c) {
         noc_async_write<64>(counts_addr + (c-15)*4, descriptors.get_noc_addr(c/16), 64);
 }
 if (total != 2*n) error |= 2;
-noc_async_write(offsets_addr, offsets.get_noc_addr(0), nc*4);
+constexpr uint32_t stripe = get_compile_time_arg_val(BUILD_CT_STRIPE);
+for (uint32_t pos = 0; pos < nc*4; pos += stripe) {
+    const uint32_t bytes = nc*4-pos < stripe ? nc*4-pos : stripe;
+    noc_async_write<stripe>(offsets_addr + pos, offsets.get_noc_addr(pos/stripe), bytes);
+}
 
 // Only lengths matter for the worst-case cumulative bounds. The spill
 // repair above guarantees there are at most cap distinct nonzero lengths.
@@ -262,8 +269,18 @@ const uint32_t labels = base + nc * 8, packets = labels + batch * 64;
 auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 const auto start = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base + nc * 4);
 const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(labels);
-noc_async_read(offsets.get_noc_addr(0), base + nc * 4, nc * 4);
-noc_async_read(cursors.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)), base, nc * 4);
+constexpr uint32_t stripe = get_compile_time_arg_val(BUILD_CT_STRIPE);
+constexpr uint32_t stripes = (nc*4 + stripe - 1) / stripe;
+const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
+noc_async_read(cursors.get_noc_addr(worker), base, nc * 4);
+// Rotate the first page to distribute simultaneous requests.
+uint32_t p = worker % stripes;
+for (uint32_t j = 0; j < stripes; ++j) {
+    const uint32_t pos = p * stripe;
+    const uint32_t bytes = nc*4-pos < stripe ? nc*4-pos : stripe;
+    noc_async_read<stripe>(offsets.get_noc_addr(p), base + nc*4 + pos, bytes);
+    if (++p == stripes) p = 0;
+}
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t count = last - r < batch ? last - r : batch;
@@ -436,7 +453,8 @@ def _prepare(tt, device, histogram, nc, worker, queue):
         jobs=jobs(device, slabs, workers=grid.x * grid.y),
         scratch=(nw + 1) * PREFIX_WIDTH * 4,
     )
-    offsets = allocate(tt, device, 1, nc, tt.uint32)
+    pages = (nc * 4 + OFFSET_BYTES - 1) // OFFSET_BYTES
+    offsets = allocate(tt, device, pages, OFFSET_BYTES // 4, tt.uint32)
     descriptors = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     bounds = allocate(tt, device, 33, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
@@ -459,13 +477,16 @@ def _prepare(tt, device, histogram, nc, worker, queue):
             remapped=64,
             cursors=nc * 4,
             errors=64,
-            offsets=nc * 4,
+            offsets=OFFSET_BYTES,
             descriptors=64,
             bounds=64,
             status=64,
         ),
         worker_offset=worker,
-        scalars=dict(nc=nc, workers=nw, n=n, cap=POSTING_LIMIT, page_bytes=PAGE_BYTES),
+        scalars=dict(
+            nc=nc, workers=nw, n=n, cap=POSTING_LIMIT,
+            page_bytes=PAGE_BYTES, stripe=OFFSET_BYTES,
+        ),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
@@ -535,12 +556,12 @@ def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
         pages=dict(
             remapped=64,
             cursors=nc * 4,
-            offsets=nc * 4,
+            offsets=OFFSET_BYTES,
             pages=page_bytes,
             **guard_pages,
         ),
         queue=queue,
-        scalars=dict(nc=nc, r0=r0, page_bytes=page_bytes, **limits),
+        scalars=dict(nc=nc, r0=r0, page_bytes=page_bytes, stripe=OFFSET_BYTES, **limits),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
         scratch=786432,
     )
