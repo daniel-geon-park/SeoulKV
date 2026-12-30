@@ -21,26 +21,33 @@ struct alignas(64) LeafRoute {
 };
 static_assert(sizeof(LeafRoute) == 64);
 
-inline void route_rows(uint32_t scratch, uint32_t groups, uint32_t count,
-                       bool track, const volatile tt_l1_ptr uint32_t* lab) {
-    auto routes = reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(scratch);
+inline void clear_routes(volatile tt_l1_ptr LeafRoute* routes, uint32_t groups, bool track) {
     for (uint32_t g = 0; g < groups; ++g) {
         routes[g].members = 0;
         routes[g].dirty = track ? 0 : ~0u;
     }
-    for (uint32_t r = 0; r < count; ++r) {
-        const uint32_t next = lab[16*r], old = lab[16*r+2];
-        auto& page = routes[next/32];
-        page.members = page.members | (1u << (31-r));
-        page.local_id[r] = next % 32;
-        if (track && next != old) {
-            page.dirty = page.dirty | (1u << (next%32));
-            if (old/32 < groups) {
-                auto& prior = routes[old/32];
-                prior.dirty = prior.dirty | (1u << (old%32));
-            }
+}
+
+inline void route_one(volatile tt_l1_ptr LeafRoute* routes, uint32_t groups,
+                      uint32_t r, uint32_t next, uint32_t old, bool track) {
+    auto& page = routes[next/32];
+    page.members = page.members | (1u << (31-r));
+    page.local_id[r] = next % 32;
+    if (track && next != old) {
+        page.dirty = page.dirty | (1u << (next%32));
+        if (old/32 < groups) {
+            auto& prior = routes[old/32];
+            prior.dirty = prior.dirty | (1u << (old%32));
         }
     }
+}
+
+inline void route_rows(uint32_t scratch, uint32_t groups, uint32_t count,
+                       bool track, const volatile tt_l1_ptr uint32_t* lab) {
+    auto routes = reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(scratch);
+    clear_routes(routes, groups, track);
+    for (uint32_t r = 0; r < count; ++r)
+        route_one(routes, groups, r, lab[16*r], lab[16*r+2], track);
 }
 """
 

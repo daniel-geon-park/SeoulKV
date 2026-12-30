@@ -334,10 +334,16 @@ void kernel_main() {
     const auto routes = TensorAccessor(oa, route_base, page);
     const uint32_t groups = (live + 31) / 32;
 #endif
+    const uint32_t history = LEAF_ARG(LEAF_TRACK_CHANGES);
+#if !COARSE_PACKED_IDS
+    const uint32_t addr = get_write_ptr(SKV4_CB_ROUTES);
+    auto slots = reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(addr);
+#endif
+#if !LEAF_LOCAL_HISTORY
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-    const uint32_t history = LEAF_ARG(LEAF_TRACK_CHANGES);
     const bool track = history != 0;
+#endif
 #if !COARSE_PACKED_IDS
     uint32_t moved = 0;
 #endif
@@ -351,6 +357,7 @@ void kernel_main() {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
 #if LEAF_LOCAL_HISTORY
         auto ids = prior + (b-first)*rows;
+        clear_routes(slots, groups, true);
 #else
         if (track && history != LEAF_FRESH_HISTORY) {
             for (uint32_t r = 0; r < count; ++r)
@@ -370,27 +377,32 @@ void kernel_main() {
 #else
         for (uint32_t r = 0; r < count; ++r) {
             const uint32_t row = (r/16)*512 + (r%16)*16;
-            labels[r*16] = tile[row] & 0xffffu;
+            const uint32_t next = tile[row] & 0xffffu;
+#if LEAF_LOCAL_HISTORY
+            // Fixed top-one jobs always track changes and publish routes.
+            const uint32_t old = history == LEAF_FRESH_HISTORY ? 0xffffffffu : ids[r];
+            ids[r] = next;
+            moved |= old ^ next;
+            route_one(slots, groups, r, next, old, true);
+#else
+            labels[r*16] = next;
 #if !LEAF_TOP_ONE
             labels[r*16+1] = live > 1 ? tile[row+1] & 0xffffu : 0;
 #endif
             if (track) {
-#if LEAF_LOCAL_HISTORY
-                const uint32_t old = history == LEAF_FRESH_HISTORY ? 0xffffffffu : ids[r];
-                ids[r] = labels[r*16];
-#else
                 const uint32_t old = history == LEAF_FRESH_HISTORY
                     ? 0xffffffffu : labels[(rows+r)*16];
-#endif
                 labels[r*16+2] = old;
-                moved |= labels[r*16] ^ old;
+                moved |= next ^ old;
             }
+#endif
         }
         cb_pop_front(SKV4_CB_SCORE, 1);
         if (route_base) {
-            const uint32_t addr = get_write_ptr(SKV4_CB_ROUTES);
+#if !LEAF_LOCAL_HISTORY
             route_rows(addr, groups, count, track, labels);
-            reinterpret_cast<volatile tt_l1_ptr LeafRoute*>(addr)->moved = moved;
+#endif
+            slots[0].moved = moved;
             for (uint32_t g = 0; g < groups; ++g)
                 noc_async_write(addr+g*page, routes.get_noc_addr(route_page+b*groups+g), page);
         }
@@ -503,6 +515,7 @@ def score_program(
             config=config,
         )
 
+    history_offset = packet.history_offset if packet else 0
     kernels = [
         kernel(
             READER, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles)
@@ -517,7 +530,7 @@ def score_program(
             (),
         ),
         kernel(
-            f"#define LEAF_LOCAL_HISTORY {packet.history_offset if packet else 0}\n" + WRITER,
+            f"#define LEAF_LOCAL_HISTORY {history_offset}\n" + WRITER,
             tt.WriterConfigDescriptor(),
             (first.labels,),
         ),
@@ -533,7 +546,7 @@ def score_program(
             (CB.KEYS, tt.bfloat16, 2048, plan.tiles),
             (CB.CENTERS, tt.bfloat16, 2048, center_blocks * plan.tiles),
             (CB.SCORE, tt.float32, 4096, 4),
-            (CB.LABELS, tt.uint32, 2048, 2),
+            *(() if history_offset else ((CB.LABELS, tt.uint32, 2048, 2),)),
             (CB.ROUTES, tt.uint32, 64, max_groups),
         ),
     )
