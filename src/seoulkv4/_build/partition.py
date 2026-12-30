@@ -4,15 +4,26 @@ from seoulkv4._build.dm import allocate, launch
 from seoulkv4._build.kmeans import jobs
 
 HISTOGRAM = r"""
-const uint32_t width=get_compile_time_arg_val(BUILD_CT_WIDTH),base=get_write_ptr(BUILD_SCRATCH);
-auto labels_in=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto cnt=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
-for(uint32_t c=0;c<width;++c) cnt[c]=0;
-for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(labels.get_noc_addr(r),base,64);noc_async_read_barrier();
-    if(labels_in[0]<width) ++cnt[labels_in[0]];
+constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
+constexpr uint32_t batch = 32;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
+const uint32_t buffer = base + width*4;
+const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(buffer);
+for (uint32_t c = 0; c < width; ++c) cnt[c] = 0;
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
+    const uint32_t size = last - r < batch ? last - r : batch;
+    for (uint32_t i = 0; i < size; ++i)
+        noc_async_read(labels.get_noc_addr(r+i), buffer+i*64, 64);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t c = ids[i*16];
+        if (c < width) ++cnt[c];
+    }
 }
-noc_async_write(base+64,partials.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)),width*4);noc_async_write_barrier();
+noc_async_write(base, partials.get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_WORKER)), width*4);
+noc_async_write_barrier();
 """
 
 PREFIX = r"""
@@ -33,23 +44,38 @@ noc_async_write(base+workers*width*4,counts.get_noc_addr(0),width*4);noc_async_w
 """
 
 SCATTER = r"""
-const uint32_t width=get_compile_time_arg_val(BUILD_CT_WIDTH),r0=get_compile_time_arg_val(BUILD_CT_R0);
-const uint32_t worker=get_arg_val<uint32_t>(BUILD_RT_WORKER),base=get_write_ptr(BUILD_SCRATCH);
-auto cursor=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+width*4);
-const uint32_t input=base+width*4+64,packet=input+512;
-auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packet);
-for(uint32_t d=0;d<16;++d) token[d]=0;
-noc_async_read(cursors.get_noc_addr(worker),base,width*4);noc_async_read_barrier();
-for(uint32_t r=get_arg_val<uint32_t>(BUILD_RT_FIRST);r<get_arg_val<uint32_t>(BUILD_RT_LAST);++r) {
-    noc_async_read(labels.get_noc_addr(r),base+width*4,64);
-    noc_async_read(keys.get_noc_addr(r),input,2*SKV4_DIM);noc_async_read_barrier();
-    uint32_t c=label[0];
-    if(c>=width) continue;
-    const uint32_t dest=cursor[c]++;
-    token[0]=r0+r;
-    noc_async_write(input,output.get_noc_addr(dest),2*SKV4_DIM);
-    noc_async_write(packet,tokens.get_noc_addr(dest),64);noc_async_write_barrier();
+constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
+constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
+constexpr uint32_t batch = 32, bytes = 2 * SKV4_DIM;
+const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t buffer = base + width*4, packet = buffer + batch*64;
+const uint32_t input = packet + batch*64;
+auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(buffer);
+auto token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packet);
+noc_async_read(cursors.get_noc_addr(worker), base, width*4);
+for (uint32_t d = 0; d < 16*batch; ++d) token[d] = 0;
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
+    const uint32_t size = last - r < batch ? last - r : batch;
+    for (uint32_t i = 0; i < size; ++i) {
+        noc_async_read(labels.get_noc_addr(r+i), buffer+i*64, 64);
+        noc_async_read(keys.get_noc_addr(r+i), input+i*bytes, bytes);
+    }
+    noc_async_read_barrier();
+    // Compute ranks in token order. Keys and token packets keep distinct
+    // slots until every write in this batch has completed.
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t c = ids[i*16];
+        if (c >= width) continue;
+        const uint32_t dest = cursor[c];
+        cursor[c] = dest + 1;
+        token[i*16] = r0 + r + i;
+        noc_async_write<bytes>(input+i*bytes, output.get_noc_addr(dest), bytes);
+        noc_async_write<64>(packet+i*64, tokens.get_noc_addr(dest), 64);
+    }
+    noc_async_write_barrier();
 }
 """
 
