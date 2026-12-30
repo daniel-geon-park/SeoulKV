@@ -1,5 +1,6 @@
 """Assemble the unchanged SeoulKV4 device programs."""
 
+from math import prod
 import os
 import torch
 
@@ -200,6 +201,21 @@ def enqueue(state):
     state["selector"]["run"]()
 
 
+def _derived_query_bytes(query):
+    """Logical L1 output payload, excluding the raw input, static data and CBs."""
+    operands = (
+        *query["coarse"],
+        *query["fine"],
+        query["stage15"],
+        query["matrix"],
+        query["compact"],
+    )
+    # BF16 operands and byte-addressed norm/sum pages.
+    return 2 * sum(prod(t.shape) for t in operands) + sum(
+        prod(t.shape) for t in query["norm"]
+    )
+
+
 def metadata(state):
     zones = state["stage1_state"]["attention_zones"]
     dense = zones.dense_count
@@ -209,9 +225,8 @@ def metadata(state):
     stored = dense_pages(dense + zones.padding) * 2
     scratch_tier = "GDDR" if state.get("visible_end") is not None else "L1"
     query_bytes = 16 * 2 * state["head_dim"]
-    device_query = (
-        state["stage1_state"]["query_prepare"].get("binding_source") == "device"
-    )
+    query = state["stage1_state"]["query_prepare"]
+    device_query = query.get("binding_source") == "device"
     implementation = (
         "Stage 1.5 -> source-owned GQA union -> matrix Stage 1.6 -> "
         "union matrix Stage II -> sparse attention"
@@ -248,7 +263,7 @@ def metadata(state):
             "device_query_payload_bytes": query_bytes if device_query else 0,
             "raw_query_tier": "T2/GDDR",
             "derived_query_tier": "T1/L1",
-            "derived_query_bytes": 327936 + query_bytes,
+            "derived_query_bytes": _derived_query_bytes(query),
             "static_scale_bytes": (
                 query_prepare_abi.SCALE_SHAPE[0] * query_prepare_abi.SCALE_PAGE_BYTES
             ),
