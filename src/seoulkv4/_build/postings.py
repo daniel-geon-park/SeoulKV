@@ -63,11 +63,15 @@ noc_async_write(base, errors.get_noc_addr(worker), 64);
 noc_async_write_barrier();
 """
 
-# Disjoint 128-centroid slabs keep the original worker order inside each list.
+# Disjoint slabs keep the original worker order inside each list.
+PREFIX_WIDTH = 64
 PREFIX_WORKERS = r"""
-constexpr uint32_t width = 128, stride = width * sizeof(uint32_t);
-const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
-const uint32_t nw = get_compile_time_arg_val(BUILD_CT_WORKERS);
+constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
+constexpr uint32_t stride = width * sizeof(uint32_t);
+static_assert(width % 8 == 0);
+constexpr uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
+constexpr uint32_t nw = get_compile_time_arg_val(BUILD_CT_WORKERS);
+static_assert(nc % 16 == 0);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto starts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 const uint32_t totals_addr = base + nw * stride;
@@ -79,15 +83,24 @@ for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     for (uint32_t w = 0; w < nw; ++w)
         noc_async_read(partials.get_noc_addr(w) + first*4, base + w*stride, size*4);
     noc_async_read_barrier();
-    for (uint32_t j = 0; j < size; ++j) counts[j] = 0;
-    for (uint32_t w = 0; w < nw; ++w) {
-        for (uint32_t j = 0; j < size; ++j) {
-            const uint32_t value = starts[w*width+j];
-            starts[w*width+j] = counts[j];
-            counts[j] += value;
+    // nc is a whole number of 16-entry descriptor pages. Hold eight
+    // independent scans in registers across all token shards.
+    for (uint32_t j = 0; j < size; j += 8) {
+        uint32_t sums[8] = {};
+        for (uint32_t w = 0; w < nw; ++w) {
+            #pragma GCC unroll 8
+            for (uint32_t k = 0; k < 8; ++k) {
+                const uint32_t pos = w*width+j+k;
+                const uint32_t value = starts[pos];
+                starts[pos] = sums[k];
+                sums[k] += value;
+            }
         }
-        noc_async_write(base + w*stride, cursors.get_noc_addr(w) + first*4, size*4);
+        #pragma GCC unroll 8
+        for (uint32_t k = 0; k < 8; ++k) counts[j+k] = sums[k];
     }
+    for (uint32_t w = 0; w < nw; ++w)
+        noc_async_write(base + w*stride, cursors.get_noc_addr(w) + first*4, size*4);
     noc_async_write(totals_addr, totals.get_noc_addr(0) + first*4, size*4);
     noc_async_write_barrier();
 }
@@ -410,7 +423,7 @@ def _prepare(tt, device, histogram, nc, worker, queue):
     nw = len(jobs(device, n))
     cursors = allocate(tt, device, nw, nc, tt.uint32)
     totals = allocate(tt, device, 1, nc, tt.uint32)
-    slabs = (nc + 127) // 128
+    slabs = (nc + PREFIX_WIDTH - 1) // PREFIX_WIDTH
     grid = device.compute_with_storage_grid_size()
     launch(
         tt,
@@ -419,9 +432,9 @@ def _prepare(tt, device, histogram, nc, worker, queue):
         dict(partials=partials, cursors=cursors, totals=totals),
         pages=dict(partials=nc * 4, cursors=nc * 4, totals=nc * 4),
         queue=queue,
-        scalars=dict(nc=nc, workers=nw),
+        scalars=dict(nc=nc, workers=nw, width=PREFIX_WIDTH),
         jobs=jobs(device, slabs, workers=grid.x * grid.y),
-        scratch=(nw + 1) * 512,
+        scratch=(nw + 1) * PREFIX_WIDTH * 4,
     )
     offsets = allocate(tt, device, 1, nc, tt.uint32)
     descriptors = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
