@@ -20,6 +20,20 @@ def centroid_count(retrieval_tokens):
     return math.ceil(retrieval_tokens / (4 * GROUP_SCALE_SIZE)) * GROUP_SCALE_SIZE
 
 
+def _normalize_keys(x):
+    """Normalize finite FP32 rows, retaining the direction of very large keys."""
+    norms = x.norm(dim=-1, keepdim=True)
+    overflow = torch.isinf(norms.squeeze(-1))
+    if overflow.any():
+        # Even 256 copies of BF16_MAX fit the squared sum after this shift.
+        # On overflowing rows the scaled norm remains well above epsilon.
+        x = x.clone()
+        scaled = x[overflow] * (2.0**-70)
+        x[overflow] = scaled
+        norms[overflow] = scaled.norm(dim=-1, keepdim=True)
+    return x / norms.clamp_min(1e-9)
+
+
 @torch.no_grad()
 def build_stage1_cell(
     k, *, p, lam, seed, r0, r1, device=None, coarse_clusters=128, iters=10
@@ -31,7 +45,7 @@ def build_stage1_cell(
     x = k[r0:r1].to(device=device or k.device, dtype=torch.float32)
     if not torch.isfinite(x).all():
         raise ValueError("retrieval keys must be finite")
-    x = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    x = _normalize_keys(x)
     # Keep FP32 assignment scores independent of surrounding model autocast.
     with torch.autocast(x.device.type, enabled=False):
         centroids, vals, off, _, _, stats = _refined_hierarchical_ivf(

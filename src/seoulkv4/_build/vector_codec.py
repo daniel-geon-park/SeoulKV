@@ -106,7 +106,26 @@ auto publish = [&](uint32_t start, uint32_t output, uint32_t begin, uint32_t cou
             noc_async_write(top_addr, prefix.get_noc_addr(i/block - r0/block) + offset, plane);
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);
-            const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;
+            uint32_t src = output + 4096 + j*512;
+            if (bad_key & 0x80808080u) {
+                src = MEM_ZEROS_BASE;
+            } else if (!*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + 2048)) {
+                // Only an overflowing squared norm gives a finite key a zero
+                // reciprocal. Reuse this RISC's private row until its write
+                // barrier. A 70-bit shift keeps the sum finite for D <= 256.
+                noc_async_read(keys.get_noc_addr(row), src, 2*dim);
+                noc_async_read_barrier();
+                auto raw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
+                float sum = 0.f;
+                for (uint32_t c = 0; c < dim; ++c) {
+                    const float x = from_bf16(raw[c]) * 0x1p-70f;
+                    sum += x * x;
+                }
+                const float factor = invnorm(sum);
+                for (uint32_t c = 0; c < dim; ++c)
+                    raw[c] = to_bf16((from_bf16(raw[c]) * 0x1p-70f) * factor);
+                __sync_synchronize();
+            }
             noc_async_write(src, normalized.get_noc_addr(i-r0), 2*dim);
         }
     }
@@ -342,6 +361,9 @@ namespace ckernel::sfpu {
     sfpi::dst_reg[35] = d;
     for (uint32_t row = 0; row < 4; ++row) {
         sfpi::vFloat factor = sfpi::dst_reg[32 + row];
+        // The four normalized rows occupy the first half of the output
+        // tile. Keep the reciprocal at the matching offset in its spare half.
+        sfpi::dst_reg[112 + 4*row].mode<sfpi::DataLayout::F32>() = factor;
         #pragma GCC unroll 4
         for (uint32_t j = 0; j < 2*((SKV4_TILES+3)/4); ++j) {
             auto raw = load_word(8*row + j);

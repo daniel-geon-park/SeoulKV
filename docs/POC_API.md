@@ -150,6 +150,9 @@ class SeoulKV4Index:
   key coordinate at or above `2^127`, rebuild it from K/V. Earlier encoders
   stored zero codes for that entire coordinate. Loading preserves archived
   codes, and the original key values cannot be recovered from those zeros.
+  Before clustering, both builders rescale individual rows whose FP32
+  squared norm overflows. Rebuild from K/V if an older build encountered
+  that overflow. Earlier builds treated those retrieval keys as zero vectors.
   Each spill-2 posting stores only a pair of 32-bit IDs for the token and
   its other cluster. A list holds at most 64 entries including spill.
   The builder reserves the first 64 tokens per physical cluster in token ID
