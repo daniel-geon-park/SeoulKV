@@ -261,11 +261,20 @@ def spherical(
     # At most 64 label pages per worker, including a partial first page.
     packed_ids = partition_only and nc <= 128 and blocks <= grid.x * grid.y * 63
     retain_ids = packed_ids and compact_output and iterations > 0
-    labels = allocate(tt, device, blocks if retain_ids else n, 16, tt.uint32)
+    # Only the compact Coarse case keeps both the small codebook and
+    # its page of IDs per 32 keys in L1 across the Lloyd iterations.
+    labels = allocate(
+        tt, device, blocks if retain_ids else n, 16, tt.uint32, l1=retain_ids
+    )
     work = jobs(device, blocks, workers=grid.x * grid.y)
     ranges = [(0, job["first"], job["last"]) for job in work]
     center_tiles = (
-        queue.tiles(c) if queue else tt.to_layout(c, tt.TILE_LAYOUT, pad_value=0)
+        queue.tiles(c, l1=retain_ids)
+        if queue
+        else tt.to_layout(
+            c, tt.TILE_LAYOUT, pad_value=0,
+            memory_config=tt.L1_MEMORY_CONFIG if retain_ids else tt.DRAM_MEMORY_CONFIG,
+        )
     )
     group = leaf_scoring.ScoreGroup(key_tiles, center_tiles, labels, n, nc, head_dim=head_dim)
     if iterations == 0:

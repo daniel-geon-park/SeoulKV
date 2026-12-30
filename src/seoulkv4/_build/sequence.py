@@ -148,7 +148,7 @@ class LayerSequence:
         self.address_owners.clear()
         self.report = None
 
-    def tiles(self, rows):
+    def tiles(self, rows, *, l1=False):
         from .kmeans import jobs
 
         tt, device = self.tt, self.device
@@ -159,7 +159,7 @@ class LayerSequence:
             tt.bfloat16,
             tt.TILE_LAYOUT,
             device,
-            tt.DRAM_MEMORY_CONFIG,
+            tt.L1_MEMORY_CONFIG if l1 else tt.DRAM_MEMORY_CONFIG,
         )
         args = dict(
             src=rows.buffer_address(), dst=output.buffer_address(), rows_count=n
