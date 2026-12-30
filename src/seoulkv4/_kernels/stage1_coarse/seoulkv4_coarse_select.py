@@ -26,7 +26,9 @@ from seoulkv4._kernels.stage1_coarse.abi import (
 from seoulkv4._kernels.stage1_coarse.configuration import format_descriptors
 
 
-def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
+def prepare(
+    tt, device, cell, padded, points, shards, *, debug_heads=False, capacity=None
+):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
         raise ValueError("coarse K512 requires P in 16..512, multiple of16")
@@ -41,9 +43,17 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
     if cohorts[-1][0] + cohorts[-1][1] != padded:
         raise ValueError("coarse cohorts do not cover the padded centroid range")
     max_local = max(span * 32 for _, _, span in shards)
+    chunks = max(math.ceil(width / 512) for _, width in cohorts)
+    workers = len(points)
+    if capacity is not None:
+        # A four-worker cohort spans at most 4 * capacity.chunks groups
+        # of 32 centroids. One K512 page covers 16 such groups.
+        assert chunks <= (capacity.chunks + 3) // 4 and workers <= capacity.workers
+        max_local = capacity.chunks * 32
+        chunks = (capacity.chunks + 3) // 4
+        workers = capacity.workers
     mask_tiles = math.ceil(max_local / MASK_SCORES)
     pitch = mask_tiles * MASK_SCORES
-    chunks = max(math.ceil(width / 512) for _, width in cohorts)
     cores = _ranges(tt, points)
     frontier_specs = (
         [
@@ -63,7 +73,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         (CB.LOCAL_SCORE_TILES, tt.bfloat16, 2048, chunks),
         # Production sends PACK bytes directly. Only debug stages a 3 KiB frontier.
         (CB.SELECTOR_SCRATCH, tt.uint8, 3072 if debug_heads else HEADER_WORDS * 4, 1),
-        (CB.WORKER_COUNTS, tt.uint8, len(points) * 64, 1),
+        (CB.WORKER_COUNTS, tt.uint8, workers * 64, 1),
         (CB.LOWER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.UPPER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.CONTROL, tt.uint8, 64, 1),

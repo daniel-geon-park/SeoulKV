@@ -6,6 +6,8 @@ score-only runs export intervals to DRAM for independent verification.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
@@ -68,6 +70,28 @@ def _descriptors(tt, groups):
     ]
 
 
+def _shape(cell):
+    live = int(cell["ncentroids"] if "ncentroids" in cell else cell["upper"].shape[0])
+    return live, (live + 63) // 64 * 2
+
+
+class _SelectorCapacity(NamedTuple):
+    chunks: int
+    workers: int
+
+
+def _selector_capacity(cells, groups):
+    """Use one CB layout for the overlapping selector, with per-cell work."""
+    if not groups or not all(groups):
+        return None  # build_cell rejects empty worker groups
+    # Contiguous even sharding gives the largest worker the rounded-up share.
+    chunks = max(
+        (_shape(cell)[1] + len(group) - 1) // len(group)
+        for cell, group in zip(cells, groups, strict=True)
+    )
+    return _SelectorCapacity(chunks, max(map(len, groups)))
+
+
 def build_cell(
     tt,
     device,
@@ -80,15 +104,13 @@ def build_cell(
     external_norm=None,
     wait_query=False,
     static_buffers=None,
+    capacity=None,
 ):
     """Build one dense cell scorer over a fixed, disjoint worker group."""
     if debug_heads and not select:
         raise ValueError("debug head export requires the Coarse selector")
-    ncentroids = int(
-        cell["ncentroids"] if "ncentroids" in cell else cell["upper"].shape[0]
-    )
-    padded = (ncentroids + 63) // 64 * 64
-    chunks = padded // 32
+    ncentroids, chunks = _shape(cell)
+    padded = chunks * 32
     if not points or len(points) != len(set(points)) or len(points) > chunks:
         raise ValueError("coarse scoring needs distinct workers, at most one per chunk")
 
@@ -143,6 +165,9 @@ def build_cell(
         end = chunks * (worker + 1) // len(points)
         shards.append((point, first, end - first))
     max_chunks = max(span for _, _, span in shards)
+    if capacity is not None:
+        assert select and max_chunks <= capacity.chunks
+        max_chunks = capacity.chunks
     cores = _ranges(tt, points)
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 256, plan.tiles),
@@ -198,6 +223,7 @@ def build_cell(
             points,
             shards,
             debug_heads=debug_heads,
+            capacity=capacity,
         )
         cbs.extend(selection["cbs"])
         cb_specs.extend(selection["cb_specs"])
@@ -341,6 +367,11 @@ def build_all(
     points = [point for group in groups for point in group]
     if len(points) != len(set(points)):
         raise ValueError("coarse cell worker groups must be disjoint")
+    capacity = (
+        _selector_capacity(cells, groups)
+        if select and wait_query and not debug_heads
+        else None
+    )
     states = [
         build_cell(
             tt,
@@ -355,6 +386,7 @@ def build_all(
             external_norm=None if external_norms is None else external_norms[index],
             wait_query=wait_query,
             static_buffers=None if static_buffers is None else static_buffers[index],
+            capacity=capacity,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

@@ -37,6 +37,11 @@ def _overlap_groups(device):
     cohorts = min(27, (len(points) - query_count) // 4)
     if cohorts < 16:
         raise ValueError("Coarse/Q overlap requires at least four cohorts per cell")
+    if (grid.x, grid.y) == (11, 10) and query_count == 8:
+        # Keep 25 four-worker cohorts, but issue all Coarse configuration
+        # over one 10x10 rectangle. Q owners and helpers share the first column.
+        points = [(x, y) for y in range(10) for x in range(1, 11)]
+        points.extend((0, y) for y in range(10))
     groups, at = [], 0
     for cell in range(4):
         workers = 4 * (cohorts // 4 + (cell < cohorts % 4))
