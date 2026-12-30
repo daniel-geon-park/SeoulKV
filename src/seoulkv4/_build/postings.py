@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control
+from seoulkv4._build.dm import allocate, dataflow_program, launch, read_control, submit
 from seoulkv4._build.kmeans import jobs
 from seoulkv4._postings import PAGE_BYTES, POSTING_LIMIT
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
@@ -386,12 +386,28 @@ def build(
         histogram, program = histogram_program(tt, device, memberships, inverse, nc)
         tt.generic_op(*program)
         tt.synchronize_device(device)
+    return build_heads(
+        tt, device, [histogram], prefix,
+        nc=nc, r0=r0, context=context, first_head=head, dim=dim, queue=queue,
+    )[0]
+
+
+@dataclass(frozen=True)
+class PostingPlan:
+    remapped: object
+    cursors: object
+    offsets: object
+    descriptors: object
+    bounds: object
+    status: object
+
+
+def _prepare(tt, device, histogram, nc, worker, queue):
     partials = histogram.partials
     remapped = histogram.remapped
     errors = histogram.errors
-    n = int(memberships.shape[-2])
-    work = jobs(device, n)
-    nw = len(work)
+    n = int(remapped.shape[-2])
+    nw = len(jobs(device, n))
     cursors = allocate(tt, device, nw, nc, tt.uint32)
     totals = allocate(tt, device, 1, nc, tt.uint32)
     slabs = (nc + 127) // 128
@@ -411,7 +427,7 @@ def build(
     descriptors = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     bounds = allocate(tt, device, 33, 16, tt.uint32)
     status = allocate(tt, device, 1, 16, tt.uint32)
-    launch(
+    program = dataflow_program(
         tt,
         device,
         PLAN,
@@ -435,11 +451,41 @@ def build(
             bounds=64,
             status=64,
         ),
-        queue=queue,
+        worker_offset=worker,
         scalars=dict(nc=nc, workers=nw, n=n, cap=POSTING_LIMIT, page_bytes=PAGE_BYTES),
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
+    plan = PostingPlan(remapped, cursors, offsets, descriptors, bounds, status)
+    return plan, program
+
+
+def build_heads(
+    tt, device, histograms, prefix, *, nc, r0, context, first_head=0, dim=256, queue=None
+):
+    """Run the serial next-fit planners on distinct workers in one program."""
+    plans, inputs, kernels, cbs = [], [], [], []
+    for worker, histogram in enumerate(histograms):
+        plan, (io, program) = _prepare(tt, device, histogram, nc, worker, queue)
+        plans.append(plan)
+        inputs.extend(io)
+        kernels.extend(program.kernels)
+        cbs.extend(program.cbs)
+    # Prefixes must be ready before any planner can repair overflows. All
+    # status words and corrected cursors are visible before the first scatter.
+    combined = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+    submit(tt, device, (inputs, combined), queue=queue)
+    return [
+        _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue)
+        for head, plan in enumerate(plans, first_head)
+    ]
+
+
+def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
+    n = int(plan.remapped.shape[-2])
+    work = jobs(device, n)
+    grid = device.compute_with_storage_grid_size()
+    status = plan.status
     if queue is None:
         stat = read_control(tt, status, 16)
         stats = manifest(nc, stat, dim, r0=r0)
@@ -467,9 +513,9 @@ def build(
         device,
         SCATTER,
         dict(
-            remapped=remapped,
-            cursors=cursors,
-            offsets=offsets,
+            remapped=plan.remapped,
+            cursors=plan.cursors,
+            offsets=plan.offsets,
             pages=pages,
             **guard,
         ),
@@ -507,8 +553,8 @@ def build(
         jobs=jobs(device, blocks, workers=grid.x * grid.y),
     )
     return (
-        dict(descriptors=descriptors, pages=pages, token_rows=token_rows),
-        bounds,
+        dict(descriptors=plan.descriptors, pages=pages, token_rows=token_rows),
+        plan.bounds,
         stats,
     )
 

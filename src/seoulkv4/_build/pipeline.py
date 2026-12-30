@@ -84,6 +84,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     if queue is not None and bulk is None:
         raise ValueError("reusable layer requires a bounded Leaf schedule")
     leaf_pool = {}
+    histograms = []
     if bulk is None:
         part = pending.pop(0)
         initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan)
@@ -135,27 +136,34 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
             queue=queue,
         )
         del next_seeds, histogram_program
-        logger.info("head %s: spill-2 posting packing", head)
-        packed, bound, st = postings.build(
-            tt,
-            device,
-            clustered["memberships"],
-            inverse,
-            encoded["prefix"],
-            nc=nc,
-            r0=sink,
-            context=context,
-            head=head,
-            histogram=histogram,
-            dim=dim,
-            queue=queue,
-        )
-        times[f"head{head}_packing"] = perf_counter() - at
+        histograms.append(histogram)
         coarse.append(co)
         fine.append(fi)
-        blocks.append(packed)
-        bounds.append(bound)
-        stats.append(st)
+        times[f"head{head}_packing"] = perf_counter() - at
+        # Bounded heads share a single planner launch. Keep the original
+        # per-head residency when the input requires an unbounded fit.
+        if bulk is None or head == 3:
+            at = perf_counter()
+            packed_heads = postings.build_heads(
+                tt,
+                device,
+                histograms,
+                encoded["prefix"],
+                nc=nc,
+                r0=sink,
+                context=context,
+                first_head=head + 1 - len(histograms),
+                dim=dim,
+                queue=queue,
+            )
+            times[f"head{head}_postings" if bulk is None else "layer_postings"] = (
+                perf_counter() - at
+            )
+            for packed, bound, st in packed_heads:
+                blocks.append(packed)
+                bounds.append(bound)
+                stats.append(st)
+            histograms.clear()
         specs.append(
             CellSpec(context, sink, context - local, nc, probes[head], float(lam))
         )
