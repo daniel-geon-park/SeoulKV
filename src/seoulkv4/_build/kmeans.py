@@ -143,7 +143,7 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
     work = jobs(device, int(x.shape[-2]))
     workers = len(work)
     # Shard ends need not be tile aligned. Each tile has one label page
-    # and four private pass counts, shared between the two coordinate halves.
+    # and four private pass counts shared across the full coordinate width.
     tiles = max((j["last"] + 31) // 32 - j["first"] // 32 for j in work)
     if packed_ids and (padded > 128 or tiles > 64):
         raise ValueError("Packed Coarse assignment exceeds the worker route capacity")
@@ -170,6 +170,7 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
             preamble=f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
             compute=coarse_reduce.COMPUTE,
             compute_cbs=coarse_reduce.buffers(tt, dim),
+            dst_full_sync=dim > 128,
             compute_uses_jobs=True,
         )
         finalize = dataflow_program(
