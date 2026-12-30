@@ -503,7 +503,7 @@ def reader(*, local, id_bits, head_dim=256, retained_dram=False, local_middle=Fa
     )
 
 
-WRITER = r"""
+WRITER_FRONTIERS = r"""
 inline uint16_t ordered(uint16_t v) { return v&0x8000u?uint16_t(~v):uint16_t(v^0x8000u); }
 void kernel_main() {
     constexpr bool DEBUG=get_compile_time_arg_val(SKV4_ARG_RF_CT_DEBUG)!=0;
@@ -732,10 +732,20 @@ void kernel_main() {
     noc_async_atomic_barrier();
     if(part==0) {
         await(SKV4_SEM_STAGE2_FRONTIERS_READY,4);
-        auto p=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);
-        uint32_t cursor[4] = {};
-        uint32_t values[4] = {p[0], p[200], p[400], p[600]};
-        if constexpr(DEBUG) for(uint32_t i=0;i<4;++i) values[i]&=0xffffu;
+        auto p=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive);"""
+
+# Keep the exact packet builder available to standalone C++ tests.
+FINAL_MERGE = r"""
+        // A larger key wins. With equal BF16 keys the smaller shard wins.
+        // Each shard owns 200 consecutive words, so the inverted word
+        // offset breaks ties and also identifies the cursor to advance.
+        auto ranked_cursor = [&](uint32_t pos) {
+            return (p[pos] << 16) | (pos ^ 0xffffu);
+        };
+        uint32_t a = ranked_cursor(0), b = ranked_cursor(200);
+        uint32_t c = ranked_cursor(400), d = ranked_cursor(600);
+        if (b > a) { const uint32_t tmp = a; a = b; b = tmp; }
+        if (d > c) { const uint32_t tmp = c; c = d; d = tmp; }
         uint32_t mismatches=0;
         auto final=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(final_ids);
         // One head packet, 128 ID slots followed by 128 BF16 scores.
@@ -743,18 +753,28 @@ void kernel_main() {
         for(uint32_t j=100;j<128;++j) { final[j]=0xffffffffu; logits[j]=0xff80u; }
         if constexpr(DEBUG) final[100]=total;
         for(uint32_t rank=0;rank<100;++rank) {
-            const uint32_t a = values[1] > values[0] ? 1 : 0;
-            const uint32_t b = values[3] > values[2] ? 3 : 2;
-            const uint32_t winner = values[b] > values[a] ? b : a;
-            const uint32_t pos = winner * 200 + 2 * cursor[winner]++;
+            const bool right = c > a;
+            const uint32_t best = right ? c : a;
+            const uint32_t pos = (~best) & 0xffffu;
             final[rank] = p[pos+1];
             // Undo the BF16 sortable encoding of exactly the winning lane.
-            const uint32_t key=values[winner];
+            const uint32_t key = best >> 16;
             logits[rank]=uint16_t(key ^ ((key & 0x8000u) ? 0x8000u : 0xffffu));
             if constexpr(DEBUG) mismatches += logits[rank] != (p[pos] >> 16);
-            if (rank + 1 < 100) values[winner] = p[pos + 2] & (DEBUG ? 0xffffu : 0xffffffffu);
+            if (rank + 1 == 100) break;
+            // Only the winning pair needs another comparison.
+            const uint32_t next = ranked_cursor(pos + 2);
+            if (right) {
+                if (next > d) c = next;
+                else { c = d; d = next; }
+            } else {
+                if (next > b) a = next;
+                else { a = b; b = next; }
+            }
         }
-        if constexpr(DEBUG) final[101]=mismatches;
+        if constexpr(DEBUG) final[101]=mismatches;"""
+
+WRITER_HANDOFF = r"""
         __sync_synchronize();
         noc_async_write(final_ids,handoff.get_noc_addr(slot*4+shard),768);
         if constexpr(DEBUG) {
@@ -784,5 +804,7 @@ def writer(*, local, id_bits, attention=False, head_dim=256):
         TilePlan(head_dim).defines()
         + header("writer", local=local, id_bits=id_bits, attention=attention)
         + DATAFLOW
-        + WRITER
+        + WRITER_FRONTIERS
+        + FINAL_MERGE
+        + WRITER_HANDOFF
     )
