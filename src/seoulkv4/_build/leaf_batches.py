@@ -387,13 +387,14 @@ def score_ranges(buckets, workers, *, top_one):
     if not buckets:
         return
 
-    # Retain the validated schedule while moving selection into Dst.
-    # These are relative scheduling weights, not BRISC comparison counts.
+    # The matrix engine consumes whole 32-center tiles. SFPU merges
+    # pairs, including the final masked pair. Account for both costs
+    # when splitting contiguous key blocks between workers.
     costs = []
     for bucket in buckets:
-        groups, tail = divmod(bucket.leaves, 128 if top_one else 64)
-        width = 16 if top_one else 32
-        cost = width * groups + min(width, tail) + 10
+        tiles = (bucket.leaves + 31) // 32
+        pairs = (tiles + 1) // 2
+        cost = 1 + tiles + (2 if top_one else 1) * pairs
         costs.append(((bucket.size + 31) // 32, cost))
 
     # Find the smallest per-worker budget that fits the grid. At a given

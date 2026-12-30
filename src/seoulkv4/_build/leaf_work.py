@@ -114,13 +114,13 @@ if (stage == op_READER || stage == op_WRITER) {
     }
 } else if (stage == op_ONE || stage == op_TWO) {
     const bool top_one = stage == op_ONE;
-    const uint32_t span = top_one ? 128 : 64, width = top_one ? 16 : 32;
     uint32_t low = 1, high = 1;
     for (uint32_t i=0; i<count; ++i) {
         auto& b = slices[i];
         if (top_one && b.rows < b.leaves) continue;
-        const uint32_t tail = b.leaves % span;
-        b.pad = width*(b.leaves/span) + (width < tail ? width : tail) + 10;
+        // Match the whole-tile and pair costs in score_ranges.
+        const uint32_t tiles = b.groups(), pairs = (tiles+1)/2;
+        b.pad = 1 + tiles + (top_one ? 2 : 1)*pairs;
         if (b.pad > low) low = b.pad;
         if (b.keys()*b.pad > high) high = b.keys()*b.pad;
     }
