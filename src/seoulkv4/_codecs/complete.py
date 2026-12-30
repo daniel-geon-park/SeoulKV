@@ -93,6 +93,44 @@ def dump(path, cells, metadata, payload):
             temp_path.unlink(missing_ok=True)
 
 
+def _validate_operands(cells, payload, dim):
+    """Match the device pages to the CPU summary after any layout migration."""
+    from seoulkv4._payload import coarse_arrays, fine_arrays
+    from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
+
+    def check(name, saved, expected):
+        # The archive digest covers bytes only. A reshape or dtype change can
+        # preserve the digest while changing the TT page size or its contents.
+        if (
+            not isinstance(saved, torch.Tensor)
+            or saved.dtype != torch.uint8
+            or not saved.is_contiguous()
+            or not torch.equal(saved, expected)
+        ):
+            raise ValueError(f"packed operand disagrees with CPU summary: {name}")
+
+    scales = payload.get("scales")
+    if (
+        not isinstance(scales, torch.Tensor)
+        or scales.shape != (4, dim)
+        or scales.dtype != torch.float32
+        or not torch.isfinite(scales).all()
+        or (scales <= 0).any()
+    ):
+        raise ValueError("invalid raw key scales")
+    check("query_scales", payload.get("query_scales"), prepack_scale_tiles(scales))
+    for stage, pack in (("coarse", coarse_arrays), ("fine", fine_arrays)):
+        pages = payload.get(stage)
+        if not isinstance(pages, list) or len(pages) != len(cells):
+            raise ValueError(f"invalid {stage} cell count")
+        for head, (cell, saved) in enumerate(zip(cells, pages, strict=True)):
+            expected = pack(cell)
+            if not isinstance(saved, dict) or saved.keys() != expected.keys():
+                raise ValueError(f"invalid {stage} buffers")
+            for name, data in expected.items():
+                check(f"{stage}/{head}/{name}", saved[name], data)
+
+
 def load(path):
     with np.load(path, allow_pickle=False) as archive:
         meta = json.loads(str(archive["metadata"]))
@@ -124,6 +162,7 @@ def load(path):
     layout = WIDE_POSTING_LAYOUT if wide else POSTING_LAYOUT
     if not legacy and meta.get("posting_layout") != layout:
         raise ValueError("unsupported posting layout")
+    _validate_operands(cells, payload, dim)
     spec = IndexSpec.from_host(cells, payload)
     if meta["version"] < VERSION:
         records.migrate(payload, spec.cells[0], dim)
