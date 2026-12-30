@@ -20,20 +20,9 @@ const auto owner_routes = TensorAccessor(routes_args, LEAF_ARG(BUILD_RT_ROUTE_BA
 const auto tiled = TensorAccessor(tiles_args, LEAF_ARG(BUILD_RT_TILE_BASE), 2048);
 const auto dst = TensorAccessor(output_args, LEAF_ARG(BUILD_RT_OUT_BASE), 2*SKV4_DIM);
 const uint32_t n = LEAF_ARG(BUILD_RT_ROWS);
-auto send = [&](uint32_t word, const tt_l1_ptr uint32_t* members = nullptr) {
+auto send = [&](uint32_t word) {
     cb_reserve_back(tag_cb, 1);
-    auto tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
-    tag[0] = word;
-    if (word & quartet_end) {
-        // The original optimized RISC code rounded 1/m once, then
-        // multiplied every coordinate by that FP32 reciprocal.
-        for (uint32_t i = 0; i < 4; ++i) {
-            FloatWord scale;
-            const uint32_t m = members[i];
-            scale.f = m ? 1.f / float(m) : 0.f;
-            tag[1+i] = scale.u;
-        }
-    }
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb)) = word;
     cb_push_back(tag_cb, 1);
 };
 // Every stream, including an idle writer, needs one terminator.
@@ -92,18 +81,33 @@ for (uint32_t g = 0; g < 8; ++g) {
     if (r == n) continue;
     loc[g] = groups++;
     while (r < n) {
-        uint32_t word = 0;
-        cb_reserve_back(input_cb, 1);
+        // One tag page covers up to four key tiles. Never consume a
+        // padded tile after the quartet-end bit in the last live tag.
+        cb_reserve_back(input_cb, burst);
+        cb_reserve_back(tag_cb, 1);
+        auto tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
         const uint32_t ptr = get_write_ptr(input_cb);
-        for (uint32_t i = 0; i < 4 && r < n; ++i) {
-            noc_async_read(x.get_noc_addr(key_row + r), ptr+i*512, 2*SKV4_DIM);
-            word |= owners[r] << (4*i);
-            r = links[r];
+        for (uint32_t t = 0; t < burst; ++t) {
+            uint32_t word = 0;
+            for (uint32_t i = 0; i < 4 && r < n; ++i) {
+                noc_async_read<2*SKV4_DIM>(x.get_noc_addr(key_row+r), ptr+t*2048+i*512, 2*SKV4_DIM);
+                word |= owners[r] << (4*i);
+                r = links[r];
+            }
+            tag[t] = word | (r == n ? quartet_end : 0);
+            if (r != n) continue;
+            // Preserve the rounded FP32 reciprocal from the scalar path.
+            for (uint32_t i = 0; i < 4; ++i) {
+                FloatWord scale;
+                const uint32_t m = counts[4*g+i];
+                scale.f = m ? 1.f / float(m) : 0.f;
+                tag[burst+i] = scale.u;
+            }
+            break;
         }
         noc_async_read_barrier();
-        cb_push_back(input_cb, 1);
-        if (r == n) send(word | quartet_end, counts + 4*g);
-        else send(word);
+        cb_push_back(input_cb, burst);
+        cb_push_back(tag_cb, 1);
     }
 }
 // The terminator also tells all TRISCs whether to rebuild this tile.

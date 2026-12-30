@@ -6,6 +6,10 @@ from seoulkv4._kernels.common.cb_layout import cpp_defines
 from .dm import BuildCB
 
 
+# Keep two bursts available while the current one is in Dst.
+BURST = 4
+
+
 class StreamCB(IntEnum):
     READER_KEYS = 2
     READER_TAGS = 3
@@ -27,7 +31,7 @@ def buffers(tt, paired, dim=256):
         (cb.READER_KEYS, cb.READER_TAGS, cb.READER_OUTPUT, cb.READER_ROWS, cb.READER_TILES),
         (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_OUTPUT, cb.WRITER_ROWS, cb.WRITER_TILES),
     ):
-        yield keys, tt.bfloat16, 2048, 4
+        yield keys, tt.bfloat16, 2048, 2 * BURST
         yield tags, tt.uint32, 4096, 4
         yield out, tt.bfloat16, 2048, 8
         yield rows, tt.bfloat16, 2048, dim // 32
@@ -38,6 +42,7 @@ def buffers(tt, paired, dim=256):
 
 HEADER = (
     cpp_defines(StreamCB)
+    + f"constexpr uint32_t burst = {BURST};\n"
     + r"""
 constexpr uint32_t rebuild_tiles = 1u << 16;
 constexpr uint32_t valid_row = 8, shard_end = 4, quartet_end = 1u << 31;
@@ -205,21 +210,25 @@ inline bool consume() {
         tile_regs_acquire();
         [[maybe_unused]] uint32_t reset = 1;
         for (;;) {
-            [[maybe_unused]] uint32_t a = 0, b = 0, c = 0, d = 0;
-            if (word & quartet_end) {
-                a = read_tile_value(tags, 0, 1);
-                b = read_tile_value(tags, 0, 2);
-                c = read_tile_value(tags, 0, 3);
-                d = read_tile_value(tags, 0, 4);
+            cb_wait_front(input, burst);
+            for (uint32_t t = 0; t < burst; ++t) {
+                if (t) word = read_tile_value(tags, 0, t);
+                [[maybe_unused]] uint32_t a = 0, b = 0, c = 0, d = 0;
+                if (word & quartet_end) {
+                    a = read_tile_value(tags, 0, burst);
+                    b = read_tile_value(tags, 0, burst+1);
+                    c = read_tile_value(tags, 0, burst+2);
+                    d = read_tile_value(tags, 0, burst+3);
+                }
+                copy_tile(input, t, 0);
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+                    scatter, 0, VectorMode::None, word, reset, a, b, c, d));
+                reset = 0;
+                if (word & quartet_end) break;
             }
+            cb_pop_front(input, burst);
             cb_pop_front(tags, 1);
-            cb_wait_front(input, 1);
-            copy_tile(input, 0, 0);
-            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
-                scatter, 0, VectorMode::None, word, reset, a, b, c, d));
-            cb_pop_front(input, 1);
             if (word & quartet_end) break;
-            reset = 0;
             cb_wait_front(tags, 1);
             word = read_tile_value(tags, 0, 0);
         }
