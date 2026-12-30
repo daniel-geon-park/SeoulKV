@@ -17,7 +17,7 @@ from seoulkv4._codecs.complete import (
     interleave_legacy_centroids,
 )
 from seoulkv4._spec import CellSpec, IndexSpec, validate_lam, validate_probe_count
-from seoulkv4._codecs.index import read_metadata
+from seoulkv4._codecs.index import open_archive, read_metadata
 from seoulkv4._native import posting_bounds
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
@@ -173,7 +173,7 @@ def dump(path, spec, payload):
 
 def load(path):
     try:
-        with np.load(path, allow_pickle=False) as archive:
+        with open_archive(path) as archive:
             meta = read_metadata(archive)
             codec = RECORD_CODEC if meta.get("version") == VERSION else records.LEGACY_CODEC
             if (

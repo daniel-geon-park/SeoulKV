@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import torch
-import numpy as np
 
 from seoulkv4 import _payload
 from seoulkv4._postings import bound_cell
@@ -17,6 +16,7 @@ from seoulkv4._codecs.index import (
     QUERY_FIELDS,
     fingerprint,
     load_index,
+    open_archive,
     read_metadata,
     require_group_scale_cell,
 )
@@ -158,7 +158,7 @@ class SeoulKV4Index:
         cls, path: str | Path, *, nprobe: int | Sequence[int] | None = None
     ) -> SeoulKV4Index:
         """Read a complete artifact; Stage-I-only files need from_legacy()."""
-        with np.load(path, allow_pickle=False) as archive:
+        with open_archive(path) as archive:
             version = read_metadata(archive)["version"]
         if version in (6, 9, 11, 13, native.VERSION):
             spec, payload = native.load(path)
@@ -193,7 +193,7 @@ class SeoulKV4Index:
         if len(cells) != 4 or any(c["context"] != k.shape[1] for c in cells):
             raise ValueError("legacy index and K/V context mismatch")
         for head, cell in enumerate(cells):
-            if fingerprint(k[head]) != cell["key_hash"]:
+            if fingerprint(k[head]) != cell.get("key_hash"):
                 raise ValueError(f"Stage-I index K fingerprint mismatch at cell {head}")
         if nprobe is not None:
             probes = _probe_counts(nprobe, min(len(c["centroids"]) for c in cells))

@@ -10,7 +10,12 @@ import numpy as np
 import torch
 
 from seoulkv4._codecs.index import COMPLETE_VERSION as VERSION
-from seoulkv4._codecs.index import _archive_arrays, load_index, read_metadata
+from seoulkv4._codecs.index import (
+    _archive_arrays,
+    load_index,
+    open_archive,
+    read_metadata,
+)
 from seoulkv4._codecs.postings import restore_postings
 from seoulkv4._codecs import records
 from seoulkv4._postings import POSTING_LAYOUT, WIDE_POSTING_LAYOUT
@@ -59,6 +64,8 @@ def _flatten(value, arrays, path="payload"):
 def _restore(value, archive):
     if isinstance(value, dict):
         if set(value) == {"array", "sha256"}:
+            if not isinstance(value["array"], str):
+                raise ValueError("invalid index payload array name")
             data = archive[value["array"]]
             if hashlib.sha256(data.tobytes()).hexdigest() != value["sha256"]:
                 raise ValueError("complete index payload checksum mismatch")
@@ -132,13 +139,15 @@ def _validate_operands(cells, payload, dim):
 
 
 def load(path):
-    with np.load(path, allow_pickle=False) as archive:
+    with open_archive(path) as archive:
         meta = read_metadata(archive)
         if meta.get("version") in (1, 2, 3, 4):
             raise LegacyIndexError(
                 "Stage-I-only archive: use SeoulKV4Index.from_legacy(path, k, v)"
             )
-        codec = records.CODEC if meta.get("version") == VERSION else records.LEGACY_CODEC
+        codec = (
+            records.CODEC if meta.get("version") == VERSION else records.LEGACY_CODEC
+        )
         if (meta.get("version"), meta.get("layout")) not in (
             (5, None),
             (VERSION, CENTROID_LAYOUT),
@@ -148,13 +157,30 @@ def load(path):
             (12, CENTROID_LAYOUT),
         ) or meta.get("record_codec") != codec:
             raise ValueError("unsupported complete index format")
-        payload = _restore(meta["payload"], archive)
+        payload = _restore(meta.get("payload"), archive)
+        if not isinstance(payload, dict):
+            raise ValueError("missing or malformed complete index payload")
+        for name in ("kv8", "residual2", "residual4"):
+            if not isinstance(payload.get(name), torch.Tensor):
+                raise ValueError(f"missing or malformed complete index tensor: {name}")
+        if meta["version"] == VERSION and not isinstance(
+            payload.get("dense_k"), torch.Tensor
+        ):
+            raise ValueError("missing or malformed dense keys")
+        postings = payload.get("postings")
+        if (
+            not isinstance(postings, list)
+            or len(postings) != 4
+            or not all(
+                isinstance(p, dict) and isinstance(p.get("stats"), dict)
+                for p in postings
+            )
+        ):
+            raise ValueError("invalid complete index postings")
         if meta["version"] == 5:
             interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
-    dim = validate_dim(
-        meta.get("head_dim") if meta["version"] >= 8 else 256
-    )
+    dim = validate_dim(meta.get("head_dim") if meta["version"] >= 8 else 256)
     if len(cells) != 4 or any(c["centroids"].shape[-1] != dim for c in cells):
         raise ValueError("complete archive head dimension mismatch")
     legacy = meta["version"] < 10

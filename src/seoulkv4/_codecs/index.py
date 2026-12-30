@@ -1,10 +1,12 @@
 """Grouped Stage-I index serialization and shared bit codecs."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 from os import replace as replace_file
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
 
 import numpy as np
 import torch
@@ -17,6 +19,21 @@ COMPLETE_VERSION = 14
 GROUP_SCALE_SIZE = 32
 GROUP_SCALE_CODEC = "group-scale-32-v1"
 QUERY_FIELDS = frozenset({"q", "query_hash", "coarse_ids", "head_mask"})
+
+
+@contextmanager
+def open_archive(path):
+    """Read NPZ index data with format errors distinct from filesystem errors."""
+    try:
+        archive = np.load(path, allow_pickle=False)
+        if not isinstance(archive, np.lib.npyio.NpzFile):
+            raise ValueError("expected an NPZ index archive")
+        with archive:
+            if len(set(archive.files)) != len(archive.files):
+                raise ValueError("duplicate index archive member")
+            yield archive
+    except (BadZipFile, EOFError, KeyError, TypeError, IndexError) as exc:
+        raise ValueError(f"malformed index archive: {exc}") from exc
 
 
 def read_metadata(archive):
@@ -201,7 +218,7 @@ def validate_cell(c):
 
 
 def _load_archive(path, *, allow_index):
-    with np.load(path, allow_pickle=False) as z:
+    with open_archive(path) as z:
         meta = read_metadata(z)
         version = meta["version"]
         if version not in (
@@ -222,15 +239,24 @@ def _load_archive(path, *, allow_index):
             raise ValueError(
                 "this Stage-I index has no replay query; use SeoulKV4Index.load()"
             )
+        rows = meta.get("cells")
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not all(isinstance(c, dict) for c in rows)
+        ):
+            raise ValueError("invalid Stage-I cell metadata")
         bf16 = set(meta.get("bf16_arrays", ())) if static else set()
         if not bf16.issubset(z.files):
             raise ValueError("Stage-I index is missing a declared BF16 array")
         cells = []
-        for i, info in enumerate(meta["cells"]):
+        for i, info in enumerate(rows):
             c = dict(info)
             prefix = f"{i}_"
             for name in z.files:
                 if name.startswith(prefix):
+                    if name[len(prefix) :] in c:
+                        raise ValueError(f"duplicate scalar and array for {name}")
                     tensor = torch.from_numpy(z[name])
                     if name in bf16:
                         if tensor.dtype != torch.int16:
