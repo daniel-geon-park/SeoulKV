@@ -13,16 +13,19 @@ def _pack_lowbits(values, bits):
     return (grouped << shifts).sum(dim=-1).to(torch.uint8).contiguous()
 
 
+def quantize_key_codes(keys, scale):
+    """Compute the nested 8-bit midrise code at positive FP32 column scales."""
+    # (x + a) / (2a / 256) can overflow for finite BF16 inputs. Halve both
+    # operands before adding so even x = a = BF16_MAX stays finite.
+    shifted = torch.add(scale * 0.5, keys, alpha=0.5)
+    return (shifted / (scale / 256)).floor().clamp(0, 255).to(torch.uint8)
+
+
 def _stage15_key_codec(k):
     """Quantize host keys independently of the query."""
     kf = k.float()
     scales = kf.abs().amax(dim=1).clamp_min(1e-9)
-    step8 = 2 * scales[:, None, :] / 256
-    code8 = (
-        torch.clamp(torch.floor((kf + scales[:, None, :]) / step8), 0, 255)
-        .to(torch.uint8)
-        .contiguous()
-    )
+    code8 = quantize_key_codes(kf, scales[:, None, :]).contiguous()
     return {"code8": code8, "scales": scales.contiguous()}
 
 

@@ -125,12 +125,12 @@ for (uint32_t d = 0; d < 256; ++d) {
     const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8)
                        + 64 * ((d / 2) % 2) + d % 2;
     const float a = scale[d];
-    // If 2*a overflows, the original divide returns zero or NaN (code zero).
-    const bool overflow = a >= 0x1p127f;
-    const float step = overflow ? 0.f : a / 128.f;
-    params[pos] = overflow ? 0.f : a;
+    // Work in half units. The shifted value and all 257 bin boundaries
+    // then fit in FP32 for every finite BF16 key, including BF16_MAX.
+    const float step = a / 256.f;
+    params[pos] = a * 0.5f;
     params[256 + pos] = step;
-    params[512 + pos] = overflow ? 0.f : 1.f / step;
+    params[512 + pos] = 1.f / step;
 }
 cb_push_back(SKV4_CB_PARAMETERS, 1);
 
@@ -239,10 +239,10 @@ namespace ckernel::sfpu {
 }
 
 [[gnu::always_inline]] inline sfpi::vUInt quantize(sfpi::vUInt bits, uint32_t offset) {
-    const auto a = sfpi::as<sfpi::vFloat>(load_word(32 + offset));
+    const auto half_scale = sfpi::as<sfpi::vFloat>(load_word(32 + offset));
     const auto step = sfpi::as<sfpi::vFloat>(load_word(40 + offset));
     const auto inv = sfpi::as<sfpi::vFloat>(load_word(48 + offset));
-    const sfpi::vFloat shifted = sfpi::as<sfpi::vFloat>(bits) + a;
+    const sfpi::vFloat shifted = sfpi::as<sfpi::vFloat>(bits) * 0.5f + half_scale;
     // At 2^23 an FP32 ulp is one. Find the nearest integer and correct
     // against its actual boundary. BF16 scale * 8-bit integer is exact.
     sfpi::vFloat biased = shifted * inv + 8388608.f;
@@ -250,7 +250,6 @@ namespace ckernel::sfpu {
     sfpi::vUInt code = sfpi::as<sfpi::vUInt>(biased) & 511u;
     v_if (shifted < nearest * step) { code = code - 1u; } v_endif;
     v_if (code >= 256u) { code = 255; } v_endif;
-    v_if (step == 0.f) { code = 0; } v_endif;
     return code;
 }
 

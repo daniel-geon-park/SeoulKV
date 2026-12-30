@@ -137,6 +137,11 @@ class SeoulKV4Index:
   omit `build_device`. Mixed backends, sharded K/V and mismatched devices are
   rejected. Both paths construct all key planes, posting blocks, centroid
   layouts, FP32 scales, FP8 V and dense FP8 K. No original K/V is retained.
+  The 8-bit key encoder computes the midpoint numerator and step at half
+  scale to avoid FP32 overflow. If an old index was built with any absolute
+  key coordinate at or above `2^127`, rebuild it from K/V. Earlier encoders
+  stored zero codes for that entire coordinate. Loading preserves archived
+  codes, and the original key values cannot be recovered from those zeros.
   Each spill-2 posting stores only a pair of 32-bit IDs for the token and
   its other cluster. A list holds at most 64 entries including spill.
   The builder reserves the first 64 tokens per physical cluster in token ID
