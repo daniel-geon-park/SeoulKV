@@ -155,9 +155,13 @@ for (uint32_t start = first; start < last; start += 4) {
         noc_async_read(keys.get_noc_addr(row), ptr + j*1024, 2*dim);
         noc_async_read(values.get_noc_addr(row), ptr + j*1024 + 512, 2*dim);
         if constexpr (dim < 256) {
-            // Internal SFPU tiles and Lloyd scratch have a fixed width.
-            auto buf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr + j*1024);
-            for (uint32_t t = dim/2; t < 128; ++t) buf[t] = buf[t+128] = 0;
+            // The one-page input CB reuses the same four slots. Only
+            // live columns are replaced after this initial fill.
+            if (start == first) {
+                constexpr uint32_t tail = 512 - 2*dim;
+                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), ptr + j*1024 + 2*dim, tail);
+                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), ptr + j*1024 + 512 + 2*dim, tail);
+            }
         }
     }
     noc_async_read_barrier();
