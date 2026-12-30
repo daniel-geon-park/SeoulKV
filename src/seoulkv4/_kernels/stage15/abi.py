@@ -50,6 +50,7 @@ class Stage15Semaphore(IntEnum):
     INGEST_RELEASE = 9
     TREE_FRONTIERS_READY = 10
     COMPACTION_READY = 11
+    PARTNER_READY = 12
 
 
 STAGE15_HEADER = layout("worker", "slot", "context")

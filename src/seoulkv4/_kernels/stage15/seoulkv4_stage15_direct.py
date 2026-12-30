@@ -233,7 +233,7 @@ def build_direct(
     cb(CB.COMPUTE_CONTROL, tt.uint32, 64)
     cb(CB.WRITER_CONTROL, tt.uint32, 64)
     cb(CB.QUERY_READY, tt.uint32, 64)
-    cb(CB.COMPACT_TOPK_INPUT, tt.bfloat16, 2048)
+    cb(CB.COMPACT_TOPK_INPUT, tt.uint32, 4096)
     block_rows = PREFIX_BLOCK_ROWS
     if any(
         layout["prefix_block_rows"] != block_rows
