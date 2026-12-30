@@ -1189,6 +1189,7 @@ void kernel_main() {
     // Root publishes the complete count array before doing its own compact.
     // Other workers do independent local work while counts are in flight.
 #if SKV4_PROFILE
+    // Keep this site distinct from COMPACT_HELP_B in the v0.77 profiler.
     DeviceTimestampedData("SKV_S15D_COUNT_ROOT_WAIT_B", 0);
 #endif
     if(worker==0) slot_barrier(SW+G,3);
@@ -1578,6 +1579,11 @@ __attribute__((noinline)) void s15_compute_1() {
 #if !SKV4_CODEGEN_DEBUG
         // The compact root carries Dst0:1 into s15_compute_2. Only the
         // two peer runs cross a core boundary. Debug exports every run.
+#if SKV4_PROFILE
+        if (shard == 0) {
+            DeviceTimestampedData("SKV_S15D_C_LOCAL_E", 0);
+        }
+#endif
         if (shard == 0) return;
 #endif
     } else {
