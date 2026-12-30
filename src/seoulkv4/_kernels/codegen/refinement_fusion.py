@@ -370,7 +370,7 @@ void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
 
 COMPUTE = r"""
 inline void init_head_row_pack(uint32_t row_elements) {
-    pack_untilize_dest_init<1, 1>(SKV4_CB_HEAD_SCORE_ROWS);
+    pack_untilize_dest_init<1, 1, false, 32, false, false>(SKV4_CB_HEAD_SCORE_ROWS);
     PACK({
         // Each head gets a contiguous BF16 row, at this phase's row pitch.
         const uint32_t stride = row_elements / 8;  // units of 16 bytes
@@ -383,6 +383,9 @@ inline void init_head_row_pack(uint32_t row_elements) {
 }
 void kernel_main() {
     compute_kernel_hw_startup(SKV4_CB_PACKED_MIDDLE,SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
+    // Both row packs consume live FP32 DEST tiles. Choose their layout before
+    // the first score, independently of the preceding program on this core.
+    MATH((llk_math_reconfig_remap(true)));
     const uint32_t part=get_arg_val<uint32_t>(SKV4_ARG_RF_COMPUTE_RT_PART);
     cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
     const uint32_t live=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
