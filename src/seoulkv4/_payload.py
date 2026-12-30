@@ -53,7 +53,9 @@ def fp8_bytes(values):
     return values.to(torch.float8_e4m3fn).view(torch.uint8)
 
 
+@torch.no_grad()
 def build(cells, k, v):
+    """Encode a static snapshot without retaining the input activation graph."""
     from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
 
     codec = _stage15_key_codec(k)
