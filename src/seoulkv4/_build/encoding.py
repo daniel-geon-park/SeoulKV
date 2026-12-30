@@ -171,7 +171,12 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
     pairs = dense_pages(context - r1 + r0)
     kv8 = allocate(tt, device, 2 * context, 2 * dim, tt.fp8_e4m3)
     dense_k = allocate(tt, device, 4 * pairs, 2 * dim, tt.fp8_e4m3)
-    normalized = allocate(tt, device, 4 * (r1 - r0), dim, tt.bfloat16)
+    # Lloyd uses one head at a time. Keep the four destinations as first-
+    # class operands so the trace owns them without a full-layer slice.
+    normalized = tuple(
+        allocate(tt, device, r1 - r0, dim, tt.bfloat16) for _ in range(4)
+    )
+    heads = {f"normalized{h}": rows for h, rows in enumerate(normalized)}
     tensors = dict(
         keys=k,
         values=v,
@@ -181,7 +186,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         residual4=residual4,
         kv8=kv8,
         dense_k=dense_k,
-        normalized=normalized,
+        **heads,
         status=status,
     )
     launch(
@@ -199,7 +204,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
             residual4=p4,
             kv8=2 * dim,
             dense_k=2 * dim,
-            normalized=2 * dim,
+            **{name: 2 * dim for name in heads},
             status=64,
         ),
         scalars=dict(

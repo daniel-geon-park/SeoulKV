@@ -82,6 +82,10 @@ for (uint32_t start = first; start < last; start += 4) {
     cb_push_back(SKV4_CB_INPUT, 1);
 }
 #else
+// The four interleaved BF16 destinations have the same page stride.
+static_assert(BUILD_RT_NORMALIZED3 == BUILD_RT_NORMALIZED0 + 3);
+const auto normalized = TensorAccessor(normalized0_args,
+    get_arg_val<uint32_t>(BUILD_RT_NORMALIZED0 + head), 2*dim);
 // The writer drains each quartet independently. Keep all four output
 // records live until one write barrier frees their staging space.
 uint32_t invalid = 0;
@@ -133,7 +137,7 @@ for (uint32_t start = first; start < last; start += 4) {
             // Deferred validation must never feed a NaN to Lloyd selection.
             static_assert(MEM_ZEROS_SIZE >= 512);
             const uint32_t src = (bad_key & 0x80808080u) ? MEM_ZEROS_BASE : output + 4096 + j*512;
-            noc_async_write(src, normalized.get_noc_addr(head*(r1-r0) + i-r0), 2*dim);
+            noc_async_write(src, normalized.get_noc_addr(i-r0), 2*dim);
         }
     }
     noc_async_write_barrier();

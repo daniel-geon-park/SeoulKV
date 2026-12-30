@@ -26,7 +26,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     bounds = []
     specs = []
     stats = []
-    clear_build_accumulators(tt, device, encoded["normalized"], queue=queue)
+    clear_build_accumulators(tt, device, encoded["normalized"][0], queue=queue)
     # All heads use the same seeded token positions, each in its own K tensor.
     coarse_count = min(128, nc, n)
     coarse_ids = make_ids(
@@ -37,11 +37,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
 
     def prepare_head(head):
         at = perf_counter()
-        x = (
-            queue.head_rows(encoded["normalized"], head, n)
-            if queue
-            else tt.slice(encoded["normalized"], (head * n, 0), ((head + 1) * n, dim))
-        )
+        x = encoded["normalized"][head]
         part = hierarchical.prepare_cell(
             tt,
             device,

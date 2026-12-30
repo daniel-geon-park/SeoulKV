@@ -142,20 +142,6 @@ class LayerSequence:
         self.manifests.clear()
         self.report = None
 
-    def head_rows(self, source, head, n):
-        dim = int(source.shape[-1])
-        out = dm.allocate(self.tt, self.device, n, dim, self.tt.bfloat16)
-        result = self.add(
-            self.tt.slice,
-            source,
-            (head * n, 0),
-            ((head + 1) * n, dim),
-            output_tensor=out,
-        )
-        if result.buffer_address() != out.buffer_address():
-            raise RuntimeError("slice did not write the fixed layer buffer")
-        return out
-
     def tiles(self, rows):
         from .kmeans import jobs
 
