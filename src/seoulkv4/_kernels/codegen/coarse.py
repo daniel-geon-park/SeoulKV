@@ -458,6 +458,19 @@ inline void expand_native_pair() {
     }
 }
 
+// All pairs share one SFPU prologue. The final D256 pair overwrites
+// Dst0 only after the other three pairs have consumed their input.
+inline void expand_native_tile() {
+    expand_native_pair<0, 1, 2>();
+    expand_native_pair<1, 3, 4>();
+#if SKV4_TILES >= 6
+    expand_native_pair<2, 5, 6>();
+#endif
+#if SKV4_TILES >= 8
+    expand_native_pair<3, 7, 0>();
+#endif
+}
+
 inline void coarse_scale_interval(
     uint32_t scale_address, uint32_t row, uint32_t qnorm_address) {
     const auto scale_words = reinterpret_cast<const uint32_t*>(scale_address);
@@ -484,11 +497,15 @@ inline void coarse_scale_interval(
         sfpi::subvec_transp(a, b, c, d);
         return sfpi::as<sfpi::vFloat>(a);
     };
-    // SFPTRANSP also transposes the other quartet of LREGs. Park qn
-    // outside the upper interval rows until the second transpose retires.
-    sfpi::dst_reg[63] = load_heads(qnorms);
-    const sfpi::vFloat correction = load_heads(qnorms + SKV4_QUERY_SUM_WORD_OFFSET) * 3.0f;
-    const sfpi::vFloat qn = sfpi::dst_reg[63];
+    // Keep query vectors in Dst5 beyond the four norm pairs. Only
+    // the last PACK in each 12-chunk batch clears this half of Dst.
+    // Each SFPTRANSP also transposes the other quartet of LREGs.
+    if (row == 0 || row == 12) {
+        sfpi::dst_reg[168] = load_heads(qnorms);
+        sfpi::dst_reg[169] = load_heads(qnorms + SKV4_QUERY_SUM_WORD_OFFSET) * 3.0f;
+    }
+    const sfpi::vFloat qn = sfpi::dst_reg[168];
+    const sfpi::vFloat correction = sfpi::dst_reg[169];
     const sfpi::vFloat scale =
         sfpi::as<sfpi::vFloat>(sfpi::vUInt(scale_words[0]));
     // Only these four upper-row vectors are consumed by the selector.  The
@@ -549,18 +566,8 @@ inline void expand_operand() {
     cb_reserve_back(SKV4_CB_DECODED_KEYS, SKV4_TILES);
     tile_regs_acquire();
     copy_tile(SKV4_CB_PACKED_UPPER, 0, 0);
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_pair, (0, 1, 2), 0, VectorMode::None));
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_pair, (1, 3, 4), 0, VectorMode::None));
-#if SKV4_TILES >= 6
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_pair, (2, 5, 6), 0, VectorMode::None));
-#endif
-#if SKV4_TILES >= 8
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE,
-        expand_native_pair, (3, 7, 0), 0, VectorMode::None));
-#endif
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+        expand_native_tile, 0, VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
     #pragma GCC unroll 1
