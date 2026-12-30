@@ -11,8 +11,9 @@ class QueryPrepareCB(IntEnum):
     QUERY_TILES = 2
     SCALE_TILES = 3
     NORM_TILE = 4
-    # FP32 transport: normal products rounded to BF16, exceptions unchanged.
-    # Writer-only data, not a generic unrounded FP32 arithmetic operand.
+    # Private FP32 transport. Normal products are rounded to BF16. If Q * a
+    # overflows, 0x7f00 with a nonzero low half carries BF16(Q * a / 256).
+    # Tiny products and BF16 rounding boundaries retain the original FP32.
     PRODUCT_TILES = 5
     OUTPUT_SCRATCH = 6
 

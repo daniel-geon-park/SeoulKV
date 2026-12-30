@@ -58,8 +58,9 @@ def reference(q, scales, lambdas):
     from seoulkv4._kernels.stage15.seoulkv4_stage15_matrix import prepare_matrix_query
     from seoulkv4._kernels.stage16.seoulkv4_union_matrix import matrix_query
 
-    q15 = (qg.float() * scales[:, None] / 64).bfloat16()
-    qs = (qg.float() * scales[:, None] / 256).bfloat16()
+    # The raw product can overflow even when all final operands fit.
+    q15 = (qg.float() * (scales[:, None] / 64)).bfloat16()
+    qs = (qg.float() * (scales[:, None] / 256)).bfloat16()
     norms = qg.float().norm(dim=-1) * torch.as_tensor(lambdas)[:, None]
     return dict(
         coarse=coarse,

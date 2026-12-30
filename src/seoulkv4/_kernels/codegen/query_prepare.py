@@ -187,7 +187,6 @@ COMPUTE = r"""
 #include "api/compute/reg_api.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
@@ -218,12 +217,15 @@ inline void qp_norm_reduce() {
     calculate_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DataFormat::Float32, true>();
 }
 inline void qp_round_product() {
-    // Normal-range powers of two commute with BF16 rounding. Keep exceptional
-    // words intact for the exact scalar underflow/overflow path. FP32 PACK
-    // transports these bits unchanged; no BF16 PACK rounding mode is assumed.
+    // Normal-range powers of two commute with BF16 rounding. Keep tiny
+    // products and BF16 rounding boundaries intact for the scalar writer.
+    // FP32 PACK transports these bits unchanged.
     #pragma GCC unroll 1
     for (uint32_t i = 0; i < 32; ++i) {
-        sfpi::vUInt bits = sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
+        sfpi::vFloat q = sfpi::dst_reg[i].mode<sfpi::DataLayout::F32>();
+        sfpi::vFloat a = sfpi::dst_reg[32 + i].mode<sfpi::DataLayout::F32>();
+        sfpi::vFloat product = q * a;
+        sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(product);
         sfpi::vUInt magnitude = bits & 0x7fffffffu;
         v_if (magnitude >= 0x04800000u) {
             v_if (magnitude < 0x7f800000u) {
@@ -232,6 +234,15 @@ inline void qp_round_product() {
                 v_if ((rounded & 0x7f800000u) != 0x7f800000u) {
                     bits = rounded & 0xffff0000u;
                 } v_endif;
+            } v_elseif (magnitude == 0x7f800000u) {
+                // Q and scale are finite. Only rescale an overflowing product:
+                // doing so unconditionally flushes some tiny operands to zero.
+                sfpi::vFloat reduced = q * (a * (1.0f / 256.0f));
+                sfpi::vUInt raw = sfpi::as<sfpi::vUInt>(reduced);
+                sfpi::vUInt rounded = raw + 0x7fffu + (sfpi::shft(raw, -16) & 1u);
+                // 0x7f00xxxx is always rounded to xxxx=0 above. A nonzero
+                // payload carries the signed BF16 lower operand (Q * a / 256).
+                bits = 0x7f000000u | sfpi::shft(rounded, -16);
             } v_endif;
         } v_endif;
         sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = bits;
@@ -294,8 +305,6 @@ void kernel_main() {
         copy_tile(SKV4_CB_QUERY_TILES, tile, 0);
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_QUERY_TILES, SKV4_CB_SCALE_TILES);
         copy_tile(SKV4_CB_SCALE_TILES, tile, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
             qp_round_product, 0, VectorMode::None));
         tile_regs_commit(); tile_regs_wait();
@@ -335,14 +344,18 @@ inline uint16_t bf16(uint32_t bits) {
     if ((bits & 0x7fffffffu) > 0x7f800000u) return uint16_t((bits >> 16) | 64u);
     return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1)) >> 16);
 }
-inline uint16_t times16(uint16_t bits) {
+template<uint32_t shift>
+inline uint16_t times_pow2(uint16_t bits) {
     const uint32_t sign = bits & 0x8000u, exp = (bits >> 7) & 255;
     if (exp == 255) return bits;
-    if (exp) return uint16_t(sign | (exp + 4 >= 255 ? 0x7f80u : bits + (4u << 7)));
-    uint32_t m = (bits & 127u) << 4, e = 1;
+    if (exp) return uint16_t(sign | (exp + shift >= 255 ? 0x7f80u : bits + (shift << 7)));
+    uint32_t m = (bits & 127u) << shift, e = 1;
     if (m < 128) return uint16_t(sign | m);
     while (m >= 256) { m >>= 1; ++e; }
     return uint16_t(sign | (e << 7) | (m & 127u));
+}
+inline bool overflow_product(uint32_t product) {
+    return (product >> 16) == 0x7f00u && uint16_t(product) != 0;
 }
 inline uint32_t tile_offset(uint32_t row, uint32_t col) {
     return (row / 16 * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16;
@@ -350,9 +363,17 @@ inline uint32_t tile_offset(uint32_t row, uint32_t col) {
 __attribute__((noinline,noclone))
 void exceptional_scaled_query(uint32_t product, uint16_t& q15, uint16_t& upper,
                               uint16_t& lower) {
-    q15 = times16(bf16(downscale(product, 6)));
+    if (overflow_product(product)) {
+        // The lower operand is normal or infinite, so power-of-two scaling
+        // after BF16 rounding is exact up to the final overflow boundary.
+        lower = uint16_t(product);
+        upper = times_pow2<4>(lower);
+        q15 = times_pow2<6>(lower);
+        return;
+    }
+    q15 = times_pow2<4>(bf16(downscale(product, 6)));
     lower = bf16(downscale(product, 8));
-    upper = times16(lower);
+    upper = times_pow2<4>(lower);
 }
 inline void scaled_query(uint32_t product, uint16_t& q15, uint16_t& upper,
                          uint16_t& lower) {
@@ -374,6 +395,7 @@ inline uint16_t lower_query(uint32_t product) {
     if (magnitude >= 0x04800000u && magnitude < 0x7f800000u
             && (product & 0xffffu) == 0)
         return uint16_t((product >> 16) - (8u << 7));
+    if (overflow_product(product)) return uint16_t(product);
     return bf16(downscale(product, 8));
 }
 void kernel_main() {
