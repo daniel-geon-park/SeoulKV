@@ -329,7 +329,9 @@ void kernel_main() {
             }
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
                 accumulate_winners,0,VectorMode::None,c*32,remaining));
-            reconfig_data_format<SrcOrder::Reverse>(keys, centers);
+            // Both inputs remain BF16 tiles. SFPU touches Dst only.
+            // Complete its writes before the next pair reuses Dst0/1.
+            MATH(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU));
             c += ntiles;
         }
         tile_regs_commit();
