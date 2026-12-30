@@ -61,16 +61,35 @@ PROFILE_MACROS = r"""
 """
 
 
-READER = r"""
+_LOCAL_ZEROS = r"""
 #include "api/dataflow/dataflow_api.h"
+
+// Use the local read-only zero region on each NoC. The caller drains all
+// reads before filling the live rows of the selected packet or tile.
+template<uint32_t Bytes>
+inline void qp_clear(uint32_t dst) {
+    constexpr uint32_t packets = Bytes / MEM_ZEROS_SIZE;
+    constexpr uint32_t tail = Bytes % MEM_ZEROS_SIZE;
+    if constexpr (packets) {
+        noc_async_read_one_packet_set_state(get_noc_addr(MEM_ZEROS_BASE), MEM_ZEROS_SIZE);
+        #pragma GCC unroll 4
+        for (uint32_t p = 0; p < packets; ++p)
+            noc_async_read_one_packet_with_state<false>(MEM_ZEROS_BASE, dst + p * MEM_ZEROS_SIZE);
+        noc_async_read_inc_num_issued(packets);
+    }
+    if constexpr (tail)
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst + packets * MEM_ZEROS_SIZE, tail);
+}
+"""
+
+
+READER = _LOCAL_ZEROS + r"""
 void kernel_main() {
     QP_BEGIN(R_SETUP)
     constexpr auto qa = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();
     constexpr auto sa = TensorAccessorArgs<qa.next_compile_time_args_offset()>();
-    constexpr auto za = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 8 * SKV4_QP_DIM);
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_SCALES), SKV4_QP_SCALE_PAGE_BYTES);
-    const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
     cb_reserve_back(SKV4_CB_RAW_QUERY, 1);
     QP_END(R_SETUP)
@@ -81,7 +100,7 @@ void kernel_main() {
         for (uint32_t h = 0; h < 4; ++h) {
             const uint32_t dst = get_write_ptr(SKV4_CB_RAW_QUERY) + 512*h;
             noc_async_read(q.get_noc_addr(group) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
-            noc_async_read(zeros.get_noc_addr(0), dst + 2*SKV4_QP_DIM, 512 - 2*SKV4_QP_DIM);
+            qp_clear<512 - 2*SKV4_QP_DIM>(dst + 2*SKV4_QP_DIM);
         }
     }
     noc_async_read_barrier();
@@ -90,7 +109,7 @@ void kernel_main() {
     auto raw = reinterpret_cast<const uint16_t*>(get_write_ptr(SKV4_CB_RAW_QUERY));
     cb_reserve_back(SKV4_CB_QUERY_TILES, SKV4_TILES);
     auto qt = reinterpret_cast<uint32_t*>(get_write_ptr(SKV4_CB_QUERY_TILES));
-    noc_async_read(zeros.get_noc_addr(0), get_write_ptr(SKV4_CB_QUERY_TILES), SKV4_TILES * 2048);
+    qp_clear<SKV4_TILES * 2048>(get_write_ptr(SKV4_CB_QUERY_TILES));
     noc_async_read_barrier();
     QP_END(R_ZERO)
     QP_BEGIN(R_LAYOUT)
@@ -117,7 +136,7 @@ void kernel_main() {
     // Only the product needs scales. Fill its tiles while MATH computes Q norms.
     cb_reserve_back(SKV4_CB_SCALE_TILES, SKV4_TILES);
     const uint32_t scale_base = get_write_ptr(SKV4_CB_SCALE_TILES);
-    noc_async_read(zeros.get_noc_addr(0), scale_base, SKV4_TILES * 4096);
+    qp_clear<SKV4_TILES * 4096>(scale_base);
     noc_async_read_barrier();
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         for (uint32_t face = 0; face < 2; ++face) {
@@ -276,8 +295,7 @@ void kernel_main() {
 }
 """
 
-WRITER = r"""
-#include "api/dataflow/dataflow_api.h"
+WRITER = _LOCAL_ZEROS + r"""
 // Divide finite FP32 by an exact power of two, including gradual underflow.
 inline uint32_t downscale(uint32_t bits, uint32_t shift) {
     const uint32_t exp = (bits >> 23) & 255, sign = bits & 0x80000000u;
@@ -343,20 +361,17 @@ void kernel_main() {
     constexpr auto pa = TensorAccessorArgs<na.next_compile_time_args_offset()>();
     constexpr auto ma = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
     constexpr auto ra = TensorAccessorArgs<ma.next_compile_time_args_offset()>();
-    constexpr auto za = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
     const auto coarse = TensorAccessor(ca, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COARSE), 2048);
     const auto fine = TensorAccessor(fa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_FINE), 2048);
     const auto norm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_NORM), 64);
     const auto stage15 = TensorAccessor(pa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_STAGE15), 2048);
     const auto matrix = TensorAccessor(ma, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_MATRIX), 2048);
     const auto compact = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_COMPACT), 2 * SKV4_QP_DIM);
-    const auto zeros = TensorAccessor(za, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_ZEROS), SKV4_QP_SCRATCH_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
-    // Clear the whole scratch through one bulk API read while waiting for Q.
-    // The NoC implementation may split this into physical burst packets.
+    // Initialize all five packets and the 64-byte norm while waiting for Q.
     cb_reserve_back(SKV4_CB_OUTPUT_SCRATCH, 1);
     const uint32_t scratch = get_write_ptr(SKV4_CB_OUTPUT_SCRATCH);
-    noc_async_read(zeros.get_noc_addr(0), scratch, SKV4_QP_SCRATCH_BYTES);
+    qp_clear<SKV4_QP_SCRATCH_BYTES>(scratch);
     QP_END(W_SETUP)
     QP_BEGIN(W_WAIT_RAW)
     if (worker == 0) {

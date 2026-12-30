@@ -35,8 +35,8 @@ PACKET_ELEMENTS = PACKET_BYTES // 2
 SCRATCH_BYTES = 5 * PACKET_BYTES + 64
 MAX_COARSE_CONSUMERS = 28
 
-READER_RT = layout("raw_query", "scales", "zeros", "group")
-READER_CT = CompileABI(layout(), ("raw_query", "scales", "zeros"))
+READER_RT = layout("raw_query", "scales", "group")
+READER_CT = CompileABI(layout(), ("raw_query", "scales"))
 COMPUTE_CT = CompileABI(layout("lambda_bits"), ())
 WRITER_RT = layout(
     "coarse",
@@ -45,7 +45,6 @@ WRITER_RT = layout(
     "stage15",
     "matrix",
     "compact",
-    "zeros",
     "group",
     "worker",
     Field("peers", 2 * (WRITERS_PER_GROUP - 1)),
@@ -56,5 +55,5 @@ WRITER_RT = layout(
 )
 WRITER_CT = CompileABI(
     layout("consumer_ready_semaphore"),
-    ("coarse", "fine", "norm", "stage15", "matrix", "compact", "zeros"),
+    ("coarse", "fine", "norm", "stage15", "matrix", "compact"),
 )

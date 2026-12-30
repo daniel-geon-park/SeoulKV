@@ -83,7 +83,6 @@ def build(
     consumer_groups=None,
     consumer_ready_semaphore=0,
     static_scale=None,
-    scratch_in_dram=False,
     head_dim=256,
 ):
     if len(lambdas) != 4 or (
@@ -119,14 +118,6 @@ def build(
             device=device,
             memory_config=tt.L1_MEMORY_CONFIG,
         )
-    )
-    # This single 41-KiB page costs a full page per L1 bank per live layer.
-    zeros = tt.from_torch(
-        torch.zeros(1, abi.SCRATCH_BYTES, dtype=torch.uint8),
-        dtype=tt.uint8,
-        layout=tt.ROW_MAJOR_LAYOUT,
-        device=device,
-        memory_config=tt.DRAM_MEMORY_CONFIG if scratch_in_dram else tt.L1_MEMORY_CONFIG,
     )
     plan = TilePlan(head_dim)
     coarse = [allocate((1, 1, 32, plan.dim), tiled=True) for _ in range(4)]
@@ -205,9 +196,8 @@ def build(
             stage15=stage15,
             matrix=matrix,
             compact=compact,
-            zeros=zeros,
         )
-        input_tensors = dict(raw_query=raw, scales=scale, zeros=zeros)
+        input_tensors = dict(raw_query=raw, scales=scale)
         peers = [
             coord
             for point in groups[group][1:]
@@ -325,11 +315,10 @@ def build(
             for sem in abi.QueryPrepareSemaphore
         ],
     )
-    io = [raw, scale, zeros, *coarse, *fine, *norm, stage15, matrix, compact]
+    io = [raw, scale, *coarse, *fine, *norm, stage15, matrix, compact]
     return dict(
         raw=raw,
         scales=scale,
-        zeros=zeros,
         coarse=coarse,
         fine=fine,
         norm=norm,

@@ -110,7 +110,6 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         consumer_ready_semaphore=int(CoarseSemaphore.QUERY_READY),
         static_scale=static_buffers["query_scales"],
         head_dim=index._spec.head_dim,
-        scratch_in_dram=getattr(args, "append_enabled", False),
     )
     query_prepare.bind(tt, prepared_query, q)
     coarse = build_coarse(

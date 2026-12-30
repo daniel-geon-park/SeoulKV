@@ -267,7 +267,7 @@ def metadata(state):
             "static_scale_bytes": (
                 query_prepare_abi.SCALE_SHAPE[0] * query_prepare_abi.SCALE_PAGE_BYTES
             ),
-            "static_zero_bytes": query_prepare_abi.SCRATCH_BYTES,
+            "static_zero_bytes": 0,
             "attention_input": f"compact {2 * state['head_dim']}-B L1 row/head; diagonal CB built locally",
         },
         "implemented_stages": [
