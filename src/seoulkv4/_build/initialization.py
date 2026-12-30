@@ -3,6 +3,16 @@
 from .dm import allocate, dataflow_program, submit
 from .planner import TOPK
 
+# Save whole MT19937 states at twist boundaries. The bounded table is
+# shared by all heads. Longer schedules discard the remainder as usual.
+CHECKPOINTS = 48
+TWISTS = 8
+STATE_WORDS = 624
+CHECKPOINT_DEFINES = (
+    f"constexpr uint32_t checkpoint_count = {CHECKPOINTS};\n"
+    f"constexpr uint32_t checkpoint_draws = {TWISTS * STATE_WORDS};\n"
+)
+
 # State lives in the circular buffer. Keep the RNG and STL selection arrays
 # off the small dataflow RISC stack.
 SEED_TYPES = (
@@ -75,6 +85,31 @@ struct RandomRows {
 };
 """
 )
+
+# A worker disjoint from the encoder produces the same primary state
+# sequence once on every build. No schedule or input is read on the host.
+SAVE_STATES = r"""
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+auto rng = reinterpret_cast<SeedRng*>(base);
+rng->reset(get_arg_val<uint32_t>(BUILD_RT_SEED) + 0x48494552u);
+for (uint32_t i = 0; i < checkpoint_count; ++i) {
+    rng->discard(checkpoint_draws);
+    noc_async_write(base, checkpoints.get_noc_addr(i), sizeof(rng->state));
+    noc_async_write_barrier();
+}
+"""
+
+
+def checkpoint_program(tt, device, seed, worker_offset):
+    table = allocate(tt, device, CHECKPOINTS, STATE_WORDS, tt.uint32)
+    return table, dataflow_program(
+        tt, device, SAVE_STATES, dict(checkpoints=table),
+        pages=dict(checkpoints=4 * STATE_WORDS),
+        scalars={}, jobs=[dict(seed=seed & 0xFFFFFFFF)],
+        scratch=4 * STATE_WORDS + 64, worker_offset=worker_offset,
+        preamble=SEED_TYPES + CHECKPOINT_DEFINES,
+    )
+
 
 # The first two 64B packets stage permutation pages, the third is the append
 # buffer. Short prefixes of large permutations use only swap history.
@@ -179,7 +214,8 @@ auto size = [&](uint32_t i, uint32_t field) {
 const uint32_t first_bucket = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last_bucket = get_arg_val<uint32_t>(BUILD_RT_LAST);
 written = pending = first_bucket ? ends[15+2*first_bucket] : 0;
-primary->reset(seed + 0x48494552u);
+uint32_t skipped = 0;
+bool primed = false;
 auto rows = reinterpret_cast<Priority*>(storage);
 auto before = [](const Priority& a, const Priority& b) { return a.value < b.value; };
 for (uint32_t start = 0; start < last_bucket; start += 16) {
@@ -194,7 +230,25 @@ for (uint32_t start = 0; start < last_bucket; start += 16) {
     // Each worker recovers the exact primary position, including draws for
     // padded rows in its first partial batch. Fallback consumes none.
     const uint32_t first_live = std::min(stop, std::max(start, first_bucket));
-    if (!separate) primary->discard((first_live-start)*max_n);
+    if (!separate && !primed) {
+        skipped += (first_live-start)*max_n;
+        if (first_live == stop) continue;
+#ifdef BUILD_RT_CHECKPOINTS
+        const uint32_t slot = std::min(checkpoint_count, skipped / checkpoint_draws);
+        if (slot) {
+            noc_async_read(checkpoints.get_noc_addr(slot-1), reinterpret_cast<uint32_t>(primary),
+                           sizeof(primary->state));
+            noc_async_read_barrier();
+            primary->next = 624;
+            skipped -= slot * checkpoint_draws;
+        } else
+#endif
+        {
+            primary->reset(seed + 0x48494552u);
+        }
+        primary->discard(skipped);
+        primed = true;
+    }
     for (uint32_t i = first_live; i < std::min(stop, last_bucket); ++i) {
         uint32_t n = size(i,0), k = size(i,1);
         if (separate) {
@@ -236,7 +290,8 @@ def seed_workers(device, plan):
 
 
 def seed_program(
-    tt, device, *, keys, leaves, seed, plan=None, worker_offset=0, layer_workers=None
+    tt, device, *, keys, leaves, seed, plan=None, worker_offset=0,
+    layer_workers=None, checkpoints=None
 ):
     ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
     # Only long shuffles with more than 128 draws use the GDDR table.
@@ -253,6 +308,9 @@ def seed_program(
     else:
         tensors["schedule"] = plan.tensor
         pages["schedule"] = scalars["schedule_bytes"] = int(plan.tensor.shape[1]) * 4
+        if checkpoints is not None:
+            tensors["checkpoints"] = checkpoints
+            pages["checkpoints"] = 4 * STATE_WORDS
         buckets = plan.bucket_count or len(plan.ends)
         workers = layer_workers or seed_workers(device, plan)
         unit = 1 if layer_workers else 16
@@ -276,7 +334,7 @@ def seed_program(
         scalars=scalars,
         jobs=jobs,
         worker_offset=worker_offset,
-        preamble=SEED_TYPES,
+        preamble=SEED_TYPES + (CHECKPOINT_DEFINES if checkpoints is not None else ""),
         scratch=6400 + 32768 * (8 if plan else 4),
     )
     return ids, program
@@ -290,7 +348,7 @@ def make_ids(tt, device, *, keys, leaves, seed, plan=None, queue=None):
     return ids
 
 
-def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None):
+def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None, checkpoints=None):
     """One disjoint worker range and private RNG scratch per head."""
     widths = [seed_workers(device, plan) for plan in plans]
     grid = device.compute_with_storage_grid_size()
@@ -321,6 +379,7 @@ def layer_ids(tt, device, plans, *, keys, leaves, seed, queue=None):
             plan=plan,
             worker_offset=offset,
             layer_workers=layer_workers,
+            checkpoints=checkpoints,
         )
         ids.append(output)
         inputs.extend(io)

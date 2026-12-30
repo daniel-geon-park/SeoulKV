@@ -10,6 +10,10 @@ MAX_ROWS = 8192
 MAX_CENTERS = 64
 
 
+def eligible(workers, buckets, keys):
+    return workers == WORKERS and buckets == 128 and 65536 <= keys <= 131072
+
+
 # The device planner uses the key offsets for tie-breaking. These increase
 # strictly with the original IDs of all nonempty buckets.
 HEADER = (

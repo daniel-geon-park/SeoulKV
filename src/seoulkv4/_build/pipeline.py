@@ -3,9 +3,9 @@
 import logging
 from time import perf_counter
 from seoulkv4._build import encoding, hierarchical, centroids, postings
-from . import leaf_replay
+from . import leaf_replay, leaf_schedule
 from .accumulator import clear_build_accumulators
-from .initialization import layer_ids, make_ids, seed_program, seed_workers
+from .initialization import checkpoint_program, layer_ids, make_ids, seed_program, seed_workers
 from .dm import allocate
 from seoulkv4._spec import CellSpec, IndexSpec
 
@@ -16,8 +16,15 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     logger = logging.getLogger(__name__)
     start = perf_counter()
     logger.info("device key encoding: T=%s", context)
+    grid = device.compute_with_storage_grid_size()
+    workers = grid.x * grid.y
+    coarse_count = min(128, nc, n)
+    checkpoints = companion = None
+    # The encoder uses 4*floor(workers/4) workers. Leave it unchanged.
+    if workers % 4 and leaf_schedule.eligible(workers, coarse_count, n):
+        checkpoints, companion = checkpoint_program(tt, device, seed, workers - 1)
     encoded = encoding.prepare(
-        tt, device, k, v, r0=sink, r1=context - local, queue=queue
+        tt, device, k, v, r0=sink, r1=context - local, queue=queue, companion=companion
     )
     times = dict(encoding=perf_counter() - start)
     coarse = []
@@ -28,12 +35,9 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     stats = []
     clear_build_accumulators(tt, device, encoded["normalized"][0], queue=queue)
     # All heads use the same seeded token positions, each in its own K tensor.
-    coarse_count = min(128, nc, n)
     coarse_ids = make_ids(
         tt, device, keys=n, leaves=coarse_count, seed=seed, queue=queue
     )
-    grid = device.compute_with_storage_grid_size()
-    workers = grid.x * grid.y
 
     def prepare_head(head):
         at = perf_counter()
@@ -74,6 +78,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
                 leaves=nc,
                 seed=seed,
                 queue=queue,
+                checkpoints=checkpoints,
             )
             bulk = leaf_replay.fit_layer(
                 tt, device, pending, ids, nc, sink, queue=queue

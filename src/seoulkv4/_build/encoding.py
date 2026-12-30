@@ -96,7 +96,7 @@ noc_async_write_barrier();
 """
 
 
-def prepare(tt, device, k, v, *, r0, r1, queue=None):
+def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
     """Device-only encoding. Original K/V remain caller-owned."""
     context, dim = tuple(k.shape)[-2:]
     k = row_storage(tt, device, k)
@@ -169,6 +169,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         ENCODE,
         tensors,
         queue=queue,
+        companion=companion,
         pages=dict(
             keys=2 * dim,
             values=2 * dim,

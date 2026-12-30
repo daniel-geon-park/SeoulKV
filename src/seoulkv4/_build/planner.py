@@ -177,11 +177,7 @@ def plan_buckets(
     grid = device.compute_with_storage_grid_size()
     tensors = dict(histogram=counts, schedule=schedule)
     pages = dict(histogram=int(counts.shape[1]) * 4, schedule=words * 4)
-    if (
-        grid.x * grid.y == leaf_schedule.WORKERS
-        and buckets == 128
-        and 65536 <= keys <= 131072
-    ):
+    if leaf_schedule.eligible(grid.x * grid.y, buckets, keys):
         tensors["placement"] = allocate(
             tt, device, leaf_schedule.BATCHES, leaf_schedule.SLOTS * 8, tt.uint32
         )
