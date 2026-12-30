@@ -298,17 +298,18 @@ COMPUTE_HEADERS = r"""
 TOPK = r"""
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
-// Carry the ordered BF16 score with the rebuilt row index. No second
-// scalar lookup of the unranked score row is needed.
+// Retain the exact BF16-only rebuild, including tie permutations.
+// Its UInt32 index lane can carry the complete ordered score and row.
 inline void zip_stage2_ranks() {
     using namespace sfpi;
     #pragma GCC unroll 4
     for (uint32_t i = 0; i < 16; ++i) {
-        vUInt score = dst_reg[i].mode<sfpi::DataLayout::U32>();
-        vUInt id = dst_reg[32+i].mode<sfpi::DataLayout::U32>();
-        vUInt sign = shft(score, -31);
-        vUInt key = score ^ (0x80000000u | (vUInt(0u) - sign));
+        const vUInt word = dst_reg[i].mode<sfpi::DataLayout::U32>();
+        const vUInt id = shft(word & 0x03c0u,-6) | shft(word & 15u,4)
+            | shft(word & 0x0400u,-2);
+        const vUInt key = word ^ (0x80000000u | (vUInt(0u) - shft(word, -31)));
         dst_reg[32+i].mode<sfpi::DataLayout::U32>() = (key & 0xffff0000u) | id;
+        dst_reg[i].mode<sfpi::DataLayout::U32>() = word & 0xffff0000u;
     }
 }
 // Decode only after the native sort so BF16 ties behave exactly as before.
@@ -333,13 +334,10 @@ void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
     else { if(second) topk_xl_add_lsb_indices<K,1>(0); else topk_xl_add_lsb_indices<K,0>(0); }
     topk_xl_init<K,true>(); topk_xl_local_sort<K>(0,false);
     if constexpr(SEPARATE) {
-        topk_xl_separate_indices_row_major_init_static<0,0>();
-        topk_xl_separate_indices_row_major_reinit();
-        topk_xl_separate_indices_row_major<K>(0);
-        topk_xl_separate_indices_row_major_advance_chunk_base<K>();
-        topk_xl_init<K,false>(); topk_xl_rebuild<K,false>(0,false);
+        static_assert(K == 512);
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
             zip_stage2_ranks,0,VectorMode::None));
+        topk_xl_init<K,false>(); topk_xl_rebuild<K,false>(0,false);
     } else {
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
             remap_sorted_lanes,0,VectorMode::None));
@@ -409,24 +407,6 @@ void kernel_main() {
     if(live>1024) {
         cb_wait_front(SKV4_CB_TOPK_SECOND_INPUT,1);
         sort_half<1024,false>(SKV4_CB_TOPK_SECOND_INPUT,SKV4_CB_STAGE16_FRONTIER,live-1024,true);
-    }
-    // The head owner receives four 256-entry sorted frontier packets.
-    if (part == 0) {
-        static_assert(SKV4_FUSED_LOCAL_M * 4 == 1024);
-        cb_wait_front(SKV4_CB_STAGE16_MERGE, 1);
-        copy_tile_to_dst_init_short_with_dt(SKV4_CB_SELECTOR_INPUT, SKV4_CB_STAGE16_MERGE);
-        tile_regs_acquire();
-        copy_tile(SKV4_CB_STAGE16_MERGE, 0, 0);
-        topk_xl_init<1024,true>();
-        topk_xl_local_sort<1024>(0,false);
-        tile_regs_commit();
-        cb_reserve_back(SKV4_CB_STAGE16_THRESHOLD, 1);
-        tile_regs_wait();
-        pack_reconfig_data_format(SKV4_CB_STAGE16_THRESHOLD);
-        pack_tile(0, SKV4_CB_STAGE16_THRESHOLD);
-        tile_regs_release();
-        cb_push_back(SKV4_CB_STAGE16_THRESHOLD, 1);
-        cb_pop_front(SKV4_CB_STAGE16_MERGE, 1);
     }
     // Operation-specific transition; do not run hardware startup again.
     uint32_t output_chunk = 0;
@@ -629,42 +609,40 @@ void kernel_main() {
     if(part==0) {
         await(SKV4_SEM_STAGE16_FRONTIERS_READY,4);
         auto pages=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(merge);
-        cb_reserve_back(SKV4_CB_STAGE16_MERGE, 1);
-        cb_push_back(SKV4_CB_STAGE16_MERGE, 1);
-        cb_wait_front(SKV4_CB_STAGE16_THRESHOLD, 1);
-        constexpr uint32_t last = SKV4_FUSED_M16 - 1;
-        const auto sorted = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-            get_read_ptr(SKV4_CB_STAGE16_THRESHOLD));
-        const uint16_t threshold = ordered(sorted[(last >> 6) + ((last & 63u) << 4)] >> 16);
-        cb_pop_front(SKV4_CB_STAGE16_THRESHOLD, 1);
-        uint32_t lengths[4];
-        uint32_t total_above = 0;
-        for (uint32_t s = 0; s < 4; ++s) {
-            uint32_t lo = 0, hi = SKV4_FUSED_LOCAL_M;
-            while (lo < hi) {
-                const uint32_t mid = (lo + hi) / 2;
-                if (ordered(pages[s*SKV4_FUSED_LOCAL_M + mid] >> 16) > threshold)
-                    lo = mid+1;
-                else hi = mid;
+"""
+
+# The offline oracle runs this same four-way selection fragment.
+PREFIX_LENGTHS = r"""        // Up to step-1 earlier ranks in each list can precede the
+        // best of these four pivots. Since 4*(step-1) < remaining,
+        // its entire prefix belongs to the result. Ties favor low shard.
+        static_assert(SKV4_FUSED_M16 <= SKV4_FUSED_LOCAL_M);
+        uint32_t lengths[4] = {};
+        for (uint32_t remaining = SKV4_FUSED_M16; remaining;) {
+            const uint32_t step = (remaining + 3) >> 2;
+            const auto pivot = pages + step - 1;
+            uint32_t scores[4];
+            #pragma GCC unroll 4
+            for (uint32_t s = 0; s < 4; ++s)
+                scores[s] = pivot[s * SKV4_FUSED_LOCAL_M + lengths[s]];
+            #pragma GCC unroll 4
+            for (uint32_t s = 0; s < 4; ++s) {
+                const uint32_t word = scores[s];
+                scores[s] = (word ^ (0x80000000u | (0u - (word >> 31)))) >> 16;
             }
-            lengths[s] = lo;
-            total_above += lo;
-        }
-        // Deterministic equal-score order is shard first, then local rank.
-        uint32_t remaining = SKV4_FUSED_M16 - total_above;
-        for (uint32_t s = 0; s < 4 && remaining; ++s) {
-            uint32_t lo = lengths[s], hi = lo + remaining;
-            if (hi > SKV4_FUSED_LOCAL_M) hi = SKV4_FUSED_LOCAL_M;
-            while (lo < hi) {
-                const uint32_t mid = (lo+hi)/2;
-                if (ordered(pages[s*SKV4_FUSED_LOCAL_M + mid] >> 16) >= threshold)
-                    lo = mid+1;
-                else hi = mid;
+            if (scores[0] >= scores[1]) {
+                if (scores[0] >= scores[2] && scores[0] >= scores[3]) lengths[0] += step;
+                else if (scores[2] >= scores[3]) lengths[2] += step;
+                else lengths[3] += step;
+            } else {
+                if (scores[1] >= scores[2] && scores[1] >= scores[3]) lengths[1] += step;
+                else if (scores[2] >= scores[3]) lengths[2] += step;
+                else lengths[3] += step;
             }
-            remaining -= lo - lengths[s];
-            lengths[s] = lo;
+            remaining -= step;
         }
-        // One prefix length per source shard. The owner handles all four heads.
+"""
+
+WRITER_UNION = r"""        // One prefix length per source shard. The owner handles all four heads.
         for (uint32_t s = 0; s < 4; ++s)
             noc_semaphore_inc(get_noc_addr(hx[s], hy[s], sem(SKV4_SEM_HEAD0_READY + shard)), lengths[s] + 1);
         noc_async_atomic_barrier();
@@ -808,6 +786,8 @@ def writer(*, local, id_bits, attention=False, head_dim=256):
         + header("writer", local=local, id_bits=id_bits, attention=attention)
         + DATAFLOW
         + WRITER_FRONTIERS
+        + PREFIX_LENGTHS
+        + WRITER_UNION
         + FINAL_MERGE
         + WRITER_HANDOFF
     )

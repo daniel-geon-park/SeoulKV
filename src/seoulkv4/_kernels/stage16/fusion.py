@@ -60,7 +60,6 @@ def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_
         cb(CB.STAGE16_FRONTIER, tt.float32, 4096, 2),
         cb(CB.LIVE_CONTROL, tt.bfloat16, 16, 2),
         cb(CB.STAGE16_MERGE, tt.uint32, STAGE16_PER_SHARD * 16),
-        cb(CB.STAGE16_THRESHOLD, tt.uint32, 4096),
         cb(
             CB.MATRIX_QUERY, tt.bfloat16, 256, tiles,
             tile=tt.TileDescriptor(height=4, width=32),
