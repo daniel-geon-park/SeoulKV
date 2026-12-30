@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -75,7 +76,10 @@ class SeoulKV4:
                 or tuple(q.shape) != (1, 1, 16, head_dim)
             ):
                 raise ValueError("expected CPU BF16 Q [1,1,16,D]")
-            if not torch.isfinite(q).all():
+            # One reduction on the replay submission thread. aminmax propagates
+            # NaNs and captures both signs of infinity without a per-element mask.
+            lo, hi = q.aminmax()
+            if not (math.isfinite(lo.item()) and math.isfinite(hi.item())):
                 raise ValueError("CPU BF16 Q must be finite")
             return
         from seoulkv4._kernels.query_prepare.host import validate_device_query
