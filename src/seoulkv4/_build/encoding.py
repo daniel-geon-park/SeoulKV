@@ -194,7 +194,10 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         ),
         jobs=work,
         writer_jobs=work,
-        compute=vector_codec.COMPUTE,
+        compute=(
+            f"#define CODEC_R0 {int(r0)}u\n#define CODEC_R1 {int(r1)}u\n"
+            + vector_codec.COMPUTE
+        ),
         head_dim=dim,
         compute_cbs=vector_codec.buffers(tt),
         compute_uses_jobs=True,

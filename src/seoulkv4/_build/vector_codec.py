@@ -75,7 +75,6 @@ auto publish = [&](uint32_t start, uint32_t output, uint32_t begin, uint32_t cou
         for (uint32_t g = 0; g < plane; ++g) {
             const uint32_t k = out[2*g], v = out[128 + 2*g], code = out[2*g+1];
             record[g] = v;
-            record[plane+g] = k;
             top[g] = code >> 24;
             mid[g] = code >> 16;
             low[g] = code;
@@ -93,6 +92,8 @@ auto publish = [&](uint32_t start, uint32_t output, uint32_t begin, uint32_t cou
         const uint32_t dense = context - r1 + r0;
         const uint32_t pairs = dense ? (dense + 1)/2 : 1;
         if (i < r0 || i >= r1) {
+            #pragma GCC unroll 4
+            for (uint32_t g = 0; g < plane; ++g) record[plane+g] = out[2*g];
             const uint32_t pos = i < r0 ? i : r0 + i - r1;
             noc_async_write(row_base + 256 + dim,
                 dense_k.get_noc_addr(head*pairs + pos/2) + (pos%2)*dim, dim);
@@ -355,7 +356,19 @@ namespace ckernel::sfpu {
     }
 }
 
-inline void encode_rows() {
+// A retrieval-only quartet needs the finite-input check, but no FP8 K.
+// Adding 0x80 sets the sign bit of a masked BF16 iff the exponent is
+// all ones. Each 16-bit sum fits independently. Preserve the writer's
+// existing invalid marker for either sign and every NaN payload.
+inline sfpi::vUInt check_key(sfpi::vUInt a, sfpi::vUInt b) {
+    sfpi::vUInt x = (a & 0x7fff7fffu) + 0x00800080u;
+    sfpi::vUInt y = (b & 0x7fff7fffu) + 0x00800080u;
+    sfpi::vUInt marker = 0u;
+    v_if (((x | y) & 0x80008000u) != 0u) { marker = 127u; } v_endif;
+    return marker;
+}
+
+inline void encode_rows(uint32_t dense) {
     for (uint32_t row = 0; row < 4; ++row) {
         for (uint32_t half = 0; half < (SKV4_TILES+3)/4; ++half) {
             const uint32_t i = 8*row + 2*half;
@@ -370,8 +383,13 @@ inline void encode_rows() {
     }
     for (uint32_t i = 0; i < 32; i += 2) {
         if ((i%4)*2 >= SKV4_TILES) continue;
-        sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
-            fp8_pair(load_word(i)) | sfpi::shft(fp8_pair(load_word(i+1)), 16);
+        if (!dense && (i & 4u) == 0) {
+            sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
+                check_key(load_word(i), load_word(i+1));
+        } else {
+            sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() =
+                fp8_pair(load_word(i)) | sfpi::shft(fp8_pair(load_word(i+1)), 16);
+        }
     }
     ordered_squares();
     normalize_keys();
@@ -393,7 +411,7 @@ void kernel_main() {
         copy_tile(input, 0, 0);
         copy_tile(SKV4_CB_PARAMETERS, 0, 1);
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
-            encode_rows, 0, VectorMode::None));
+            encode_rows, 0, VectorMode::None, pos < CODEC_R0 || pos+4 > CODEC_R1));
         tile_regs_commit();
         cb_pop_front(input, 1);
         cb_reserve_back(output, 2);
