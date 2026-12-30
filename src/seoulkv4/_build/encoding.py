@@ -89,13 +89,50 @@ def untilize_into(tt, device, source, out, *, defer_sync=False):
     )
 
 
+_COMPACT_ROWS = r"""
+constexpr uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
+constexpr uint32_t stride = get_compile_time_arg_val(BUILD_CT_STRIDE);
+constexpr uint32_t bytes = get_compile_time_arg_val(BUILD_CT_DIM) * 2;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t end = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t i = get_arg_val<uint32_t>(BUILD_RT_FIRST); i < end; ) {
+    // A batch must stop before the padding between two KV heads.
+    const uint32_t head = i / context, offset = i % context;
+    const uint32_t left = context - offset < end - i ? context - offset : end - i;
+    const uint32_t n = left < 16 ? left : 16;
+    for (uint32_t j = 0; j < n; ++j)
+        noc_async_read(source.get_noc_addr(head * stride + offset + j), base + j * bytes, bytes);
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < n; ++j)
+        noc_async_write(base + j * bytes, output.get_noc_addr(i + j), bytes);
+    noc_async_write_barrier();
+    i += n;
+}
+"""
+
+
 def row_storage(tt, device, source):
     """Reorder BF16 words without PACK's signed-zero canonicalization."""
     context, dim = tuple(source.shape)[-2:]
-    if source.layout == tt.ROW_MAJOR_LAYOUT:
+    row_major = source.layout == tt.ROW_MAJOR_LAYOUT
+    if row_major and tuple(source.padded_shape)[-2:] == (context, dim):
         return tt.reshape(source, (4 * context, dim))
     out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
-    untilize_into(tt, device, source, out)
+    if row_major:
+        # Reshaping a padded view flattens the physical rows, including gaps.
+        stride, pitch = tuple(source.padded_shape)[-2:]
+        launch(
+            tt,
+            device,
+            _COMPACT_ROWS,
+            dict(source=source, output=out),
+            pages=dict(source=2 * pitch, output=2 * dim),
+            scalars=dict(context=context, stride=stride, dim=dim),
+            jobs=parallel_jobs(device, 4 * context),
+            scratch=16 * dim * 2,
+        )
+    else:
+        untilize_into(tt, device, source, out)
     return out
 
 
