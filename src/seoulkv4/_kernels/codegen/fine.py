@@ -2364,6 +2364,9 @@ void kernel_main() {
     // non-posted atomic before the early kernel exit can expose this core's L1
     // semaphore region to the next program.
     noc_async_atomic_barrier();
+#if SKV4_PROFILE_PACKED_CLOCKS
+    } // FINE_FRONTIER_WAIT_SEND
+#endif
 #if SKV4_CODEGEN_DIRECT_ROWS
     const uint32_t selectors = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
     const uint32_t owners = selectors >= 16 ? 16 : (selectors >= 8 ? 8 : 4);
@@ -2386,7 +2389,6 @@ void kernel_main() {
             noc_semaphore_set(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), 0);
 #if SKV4_PROFILE_PACKED_CLOCKS
-    }
     if (owner >= owners) {
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_DUAL_RISC
