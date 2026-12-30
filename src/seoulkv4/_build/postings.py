@@ -94,24 +94,29 @@ for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 """
 
 PLAN = r"""
-const uint32_t nc=get_compile_time_arg_val(BUILD_CT_NC),nw=get_compile_time_arg_val(BUILD_CT_WORKERS);
-const uint32_t n=get_compile_time_arg_val(BUILD_CT_N),base=get_write_ptr(BUILD_SCRATCH);
-auto count=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+65536);
-auto off=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+65536+nc*4);
-const uint32_t hp=base+65536+2*nc*4+64;
-auto heap=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hp);
-auto bound=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hp+2048);
-const uint32_t temp=hp+2048+2112;
-auto packet=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(temp);
-uint32_t total=0,error=0,max_count=0,max_block=0,sum_block=0;
-for(uint32_t c=0;c<nc;++c)off[c]=0;
-for(uint32_t c=0;c<512;++c)heap[c]=0;
-for(uint32_t w=0;w<nw;++w) {noc_async_read(errors.get_noc_addr(w),temp,64);noc_async_read_barrier();error|=packet[0];}
-noc_async_read(totals.get_noc_addr(0),base+65536,nc*4);
+constexpr uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
+constexpr uint32_t nw = get_compile_time_arg_val(BUILD_CT_WORKERS);
+constexpr uint32_t n = get_compile_time_arg_val(BUILD_CT_N);
+constexpr uint32_t cap = get_compile_time_arg_val(BUILD_CT_CAP);
+constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+const uint32_t counts_addr = base + 65536, offsets_addr = counts_addr + nc*4;
+const uint32_t bins_addr = offsets_addr + nc*4;
+const uint32_t bounds_addr = bins_addr + ((cap + 16) / 16) * 64;
+auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counts_addr);
+auto off = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(offsets_addr);
+auto freq = reinterpret_cast<tt_l1_ptr uint32_t*>(bins_addr);
+auto bound = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bounds_addr);
+auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+uint32_t error = 0;
+noc_async_read(totals.get_noc_addr(0), counts_addr, nc*4);
+for (uint32_t w = 0; w < nw; ++w)
+    noc_async_read(errors.get_noc_addr(w), base + w*64, 64);
+for (uint32_t i = 0; i <= cap; ++i) freq[i] = 0;
 noc_async_read_barrier();
+for (uint32_t w = 0; w < nw; ++w) error |= packet[16*w];
 // Reserve original memberships before moving excess ones. Keep the parallel
 // histogram and worker cursors untouched for the usual, already bounded case.
-constexpr uint32_t cap = get_compile_time_arg_val(BUILD_CT_CAP);
 bool overflow = false;
 for (uint32_t c = 0; c < nc; ++c) {
     if (count[c] > cap) {
@@ -120,13 +125,14 @@ for (uint32_t c = 0; c < nc; ++c) {
     }
 }
 if (overflow && !error) {
+    for (uint32_t c = 0; c < nc; ++c) off[c] = 0;
     // Reuse the zeroed offsets as per-list emission counters. Preserve the
     // histogram's contiguous token ranges and SCATTER's worker order.
     constexpr uint32_t batch = 128;
     auto pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     uint32_t dest = 0;
     for (uint32_t w = 0; w < nw && !error; ++w) {
-        noc_async_write(base + 65536 + nc*4, cursors.get_noc_addr(w), nc*4);
+        noc_async_write(offsets_addr, cursors.get_noc_addr(w), nc*4);
         noc_async_write_barrier();
         const uint32_t end = n * (w + 1) / nw;
         for (uint32_t r = n * w / nw; r < end && !error; r += batch) {
@@ -164,50 +170,52 @@ if (overflow && !error) {
         }
     }
 }
-for(uint32_t c=0;c<nc;++c) {
-    const uint32_t run=count[c];
-    total+=run;
-    uint32_t bytes=((run*8+63)/64)*64;
-    if(run>max_count)max_count=run;
-    if(bytes>max_block)max_block=bytes;
-    sum_block+=bytes;
-    if(run>heap[0]) {
-        heap[0]=run;uint32_t at=0;
-        while(at*2+1<512){uint32_t child=at*2+1;if(child+1<512 && heap[child+1]<heap[child])++child;
-            if(heap[at]<=heap[child]) {break;}
-            uint32_t v=heap[at];heap[at]=heap[child];heap[child]=v;at=child;}
-    }
-}
-if(total!=2*n)error|=2;
-constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
-uint32_t page = 0, at = 0;
-for(uint32_t c=0;c<nc;++c) {
-    uint32_t num=count[c],bytes=((num*8+63)/64)*64;
-    if(at+bytes>page_bytes){++page;at=0;}
-    const uint32_t line = page * (page_bytes / 64) + at / 64;
-    off[c] = line * 64;
-    packet[c % 16] = (line << 8) | num;
+// Reuse the count plane for final packed descriptors. Each 64-byte
+// write owns its source line until the single final barrier.
+uint32_t page = 0, at = 0, total = 0, maximum = 0, used = 0;
+for (uint32_t c = 0; c < nc; ++c) {
+    const uint32_t run = count[c];
+    const uint32_t bytes = (run * 8 + 63) & ~63u;
+    if (at + bytes > page_bytes) { ++page; at = 0; }
+    const uint32_t addr = page * page_bytes + at;
+    count[c] = ((addr / 64) << 8) | run;
+    off[c] = addr;
     at += bytes;
-    if (c % 16 == 15) {
-        noc_async_write(temp, descriptors.get_noc_addr(c / 16), 64);
-        noc_async_write_barrier();
+    total += run;
+    used += bytes;
+    ++freq[run];
+    if (run > maximum) maximum = run;
+    if (c % 16 == 15)
+        noc_async_write<64>(counts_addr + (c-15)*4, descriptors.get_noc_addr(c/16), 64);
+}
+if (total != 2*n) error |= 2;
+noc_async_write(offsets_addr, offsets.get_noc_addr(0), nc*4);
+
+// Only lengths matter for the worst-case cumulative bounds. The spill
+// repair above guarantees there are at most cap distinct nonzero lengths.
+uint32_t pos = 0, sum = 0;
+bound[pos++] = 0;
+for (uint32_t len = maximum; len > 0 && pos <= 512; --len) {
+    const uint32_t num = freq[len];
+    for (uint32_t i = 0; i < num && pos <= 512; ++i) {
+        sum += len;
+        bound[pos++] = sum;
     }
 }
-noc_async_write(base+65536+nc*4,offsets.get_noc_addr(0),nc*4);
-for(uint32_t end=512;end>1;--end) {
-    uint32_t v=heap[0];heap[0]=heap[end-1];heap[end-1]=v;
-    uint32_t p=0;
-    while(p*2+1<end-1){uint32_t child=p*2+1;if(child+1<end-1 && heap[child+1]<heap[child])++child;
-        if(heap[p]<=heap[child]) {break;}
-        v=heap[p];heap[p]=heap[child];heap[child]=v;p=child;}
-}
-for(uint32_t c=0;c<528;++c)bound[c]=0;
-for(uint32_t c=0;c<512;++c)bound[c+1]=bound[c]+heap[c];
-for(uint32_t c=0;c<33;++c)noc_async_write(hp+2048+c*64,bounds.get_noc_addr(c),64);
-for(uint32_t c=0;c<16;++c){packet[c]=0;}
-packet[0]=error;packet[1]=max_count;packet[2]=max_block;packet[3]=page_bytes;
-packet[4]=page+1;packet[5]=total;packet[6]=sum_block;
-noc_async_write(temp,status.get_noc_addr(0),64);noc_async_write_barrier();
+while (pos <= 512) bound[pos++] = sum;
+while (pos < 528) bound[pos++] = 0;
+for (uint32_t c = 0; c < 33; ++c)
+    noc_async_write<64>(bounds_addr + c*64, bounds.get_noc_addr(c), 64);
+packet[0] = error;
+packet[1] = maximum;
+packet[2] = (maximum * 8 + 63) & ~63u;
+packet[3] = page_bytes;
+packet[4] = page + 1;
+packet[5] = total;
+packet[6] = used;
+for (uint32_t i = 7; i < 16; ++i) packet[i] = 0;
+noc_async_write<64>(base, status.get_noc_addr(0), 64);
+noc_async_write_barrier();
 """
 
 # At 128K, 2*n records plus at most 56B of alignment per list are
