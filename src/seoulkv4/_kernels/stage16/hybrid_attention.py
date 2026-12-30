@@ -25,6 +25,20 @@ INCLUDES = r"""
 # Same streaming softmax recurrence as TT-Metal v0.77.0 sparse_sdpa_compute.cpp
 # (Tenstorrent USA, Inc., Apache-2.0), with an independent retrieval chunk.
 COMPUTE = r"""
+// The Blackhole 8-bit tilizer reads the row stride back on TRISC to
+// address the lower faces. Complete the asynchronous UNPACK configuration
+// before that read, even when the entire input is already buffered.
+template<uint32_t T, uint32_t input, uint32_t output>
+inline void tilize_fp8_chunk() {
+    namespace cfg = compute_kernel_lib::tilize_config;
+    reconfig_data_format_srca(input);
+    pack_reconfig_data_format(output);
+    tilize_init(input,T,output);
+    UNPACK((tensix_sync()));
+    compute_kernel_lib::tilize<T,input,output,cfg::InitUninitMode::UninitOnly,
+        cfg::WaitMode::WaitBlock,cfg::ReconfigureRegisterDatatypeMode::NoReconfigure>(4,128);
+}
+
 void kernel_main() {
     constexpr uint32_t T=SKV4_TILES;
     constexpr uint32_t input=SKV4_CB_SPARSE_KV_RECORDS, v=SKV4_CB_LOCAL_FRONTIERS;
@@ -55,13 +69,13 @@ void kernel_main() {
         const bool retrieve=chunk==chunks;
         const uint32_t logits=retrieve ? supplied : scores;
         if(!retrieve) {
-            compute_kernel_lib::tilize<T,input,v>(4,128);
+            tilize_fp8_chunk<T,input,v>();
             cb_wait_front(v,4*T);
         }
         cur_sum.reserve_back(1);
         cur_out.reserve_back(T);
         if(!retrieve) {
-            compute_kernel_lib::tilize<T,keys,k>(4,128);
+            tilize_fp8_chunk<T,keys,k>();
             cb_wait_front(k,4*T);
             reconfig_full_operand(k,q);
             pack_reconfig_data_format(scores);
@@ -116,7 +130,7 @@ void kernel_main() {
         pack_to_unpack_sync();
         if(retrieve) {
             // Let max, exp and the partial sum run while both RISCs gather V.
-            compute_kernel_lib::tilize<T,SKV4_CB_PACKED_MIDDLE,v>(4,128);
+            tilize_fp8_chunk<T,SKV4_CB_PACKED_MIDDLE,v>();
             cb_wait_front(v,4*T);
             reconfig_full_operand(v,logits);
             pack_reconfig_data_format(cur_out.get_cb_id());
