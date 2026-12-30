@@ -21,39 +21,34 @@ DATAFLOW = HEADER + f"#define PARTIAL_READER {int(dm.BuildCB.SCRATCH)}\n" + r"""
 constexpr uint32_t centers = get_compile_time_arg_val(BUILD_CT_CENTERS);
 static_assert(centers <= 128 && centers % 32 == 0);
 const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
-const uint32_t start = worker * centers;
-#if BUILD_SCRATCH == PARTIAL_READER
+[[maybe_unused]] const uint32_t start = worker * centers;
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t n = last - first;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t labels_base = base + centers*64;
-auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
 const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(labels_base);
 const uint32_t pages = (last+31)/32 - first/32;
-auto links = reinterpret_cast<tt_l1_ptr uint16_t*>(labels_base + pages*64);
-uint32_t heads[centers/4];
 for (uint32_t i = 0; i < pages; ++i)
-    noc_async_read(labels.get_noc_addr(first/32+i), labels_base+i*64, 64);
-for (uint32_t i = 0; i < centers/4; ++i) heads[i] = n;
-for (uint32_t i = 0; i < centers; ++i) cnt[16*i] = 0;
-noc_async_read_barrier();
-// Prepend in reverse order. Each list contains only the keys of four
-// centroids. Preserve every per-centroid addition in original token order.
+    noc_async_read<64>(labels.get_noc_addr(first/32+i), labels_base+i*64, 64);
 auto id = [&](uint32_t r) -> uint32_t {
     const uint32_t i = first%32 + r;
     return ids[(i/32)*64 + i%32];
 };
+#if BUILD_SCRATCH == PARTIAL_READER
+// At most 64 x 32 rows per worker. Pack the 11-bit local row and its
+// nonzero four-bit tag together, leaving zero for the end of a list.
+auto links = reinterpret_cast<tt_l1_ptr uint16_t*>(labels_base + pages*64);
+uint32_t heads[centers/4]{};
+noc_async_read_barrier();
+// Prepend in reverse order to sum every centroid in token order.
 for (uint32_t r = n; r > 0;) {
     const uint32_t c = id(--r);
-    ++cnt[c*16];
     links[r] = heads[c/4];
-    heads[c/4] = r;
+    heads[c/4] = (r << 4) | 4u | (c & 3u);
 }
-for (uint32_t c = 0; c < centers; ++c)
-    noc_async_write<64>(base+c*64, counts.get_noc_addr(start+c), 64);
 for (uint32_t g = 0; g < centers/4; ++g) {
-    uint32_t r = heads[g];
+    uint32_t link = heads[g];
     // Even an empty quartet emits one tag and an all-zero sum tile.
     do {
         cb_reserve_back(SKV4_CB_KEYS, batch_tiles);
@@ -62,21 +57,29 @@ for (uint32_t g = 0; g < centers/4; ++g) {
         auto tags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_TAGS));
         for (uint32_t t = 0; t < batch_tiles; ++t) {
             uint32_t word = 0;
-            for (uint32_t i = 0; i < 4 && r < n; ++i) {
-                noc_async_read(keys.get_noc_addr(first+r), data+t*2048+i*512, 2*SKV4_DIM);
-                word |= (4u | (id(r) & 3u)) << (4*i);
-                r = links[r];
+            for (uint32_t i = 0; i < 4 && link; ++i) {
+                const uint32_t r = link >> 4;
+                noc_async_read<2*SKV4_DIM>(keys.get_noc_addr(first+r), data+t*2048+i*512, 2*SKV4_DIM);
+                word |= (link & 15u) << (4*i);
+                link = links[r];
             }
-            tags[t] = word | (r == n ? end_group : 0);
-            if (r == n) break;
+            tags[t] = word | (!link ? end_group : 0);
+            if (!link) break;
         }
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_KEYS, batch_tiles);
         cb_push_back(SKV4_CB_TAGS, 1);
-    } while (r < n);
+    } while (link);
 }
-noc_async_write_barrier();
 #else
+// Count directly on the output RISC while the input RISC builds lists.
+auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
+for (uint32_t i = 0; i < centers; ++i) cnt[16*i] = 0;
+noc_async_read_barrier();
+for (uint32_t r = 0; r < n; ++r) ++cnt[16*id(r)];
+for (uint32_t c = 0; c < centers; ++c)
+    noc_async_write<64>(base+c*64, counts.get_noc_addr(start+c), 64);
+noc_async_write_barrier();
 for (uint32_t c = 0; c < centers; c += 4) {
     cb_wait_front(SKV4_CB_SUMS, 1);
     const uint32_t data = get_read_ptr(SKV4_CB_SUMS);
