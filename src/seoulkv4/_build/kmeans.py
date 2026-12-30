@@ -2,7 +2,7 @@
 
 import struct
 
-from . import coarse_fold, coarse_reduce, leaf_scoring
+from . import coarse_fold, coarse_reduce, coarse_scatter, leaf_scoring
 from .initialization import make_ids
 from .dm import allocate, dataflow_program, launch, repeat_rounds
 from . import tiling
@@ -158,10 +158,14 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
     return out
 
 
-def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_ids=False):
+def _update_programs(
+    tt, device, x, labels, previous, out, epsilon, *, packed_ids=False, rows=None
+):
     """Bind partial and final reductions to a shared, per-call scratch allocation."""
     padded, dim = tuple(previous.shape)[-2:]
-    work = jobs(device, int(x.shape[-2]))
+    # Reusable tiled allocations include the padded tail. Never gather it.
+    source = rows if rows is not None else x
+    work = jobs(device, int(source.shape[-2]))
     workers = len(work)
     # Shard ends need not be tile aligned. Each tile has one label page
     # and four private pass counts shared across the full coordinate width.
@@ -182,22 +186,27 @@ def _update_programs(tt, device, x, labels, previous, out, epsilon, *, packed_id
     programs = []
     for start in range(0, padded, 128):
         count = min(128, padded - start)
-        partial = dataflow_program(
-            tt,
-            device,
-            coarse_reduce.DATAFLOW,
-            partial_io,
-            head_dim=dim,
-            pages=dict(keys=2048, labels=64, sums=4 * dim, counts=64),
-            scalars=dict(count=count, cfirst=start),
-            jobs=[dict(j, worker=w, groups=count // 32) for w, j in enumerate(work)],
-            scratch=count * 64 + route_bytes,
-            preamble=cache + f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
-            compute=cache + coarse_reduce.COMPUTE,
-            compute_cbs=coarse_reduce.buffers(tt, dim, cached_blocks),
-            dst_full_sync=dim > 128,
-            compute_uses_jobs=True,
-        )
+        if packed_ids and rows is not None:
+            partial = coarse_scatter.program(
+                tt, device, rows, labels, sums, counts, count, work, tiles
+            )
+        else:
+            partial = dataflow_program(
+                tt,
+                device,
+                coarse_reduce.DATAFLOW,
+                partial_io,
+                head_dim=dim,
+                pages=dict(keys=2048, labels=64, sums=4 * dim, counts=64),
+                scalars=dict(count=count, cfirst=start),
+                jobs=[dict(j, worker=w, groups=count // 32) for w, j in enumerate(work)],
+                scratch=count * 64 + route_bytes,
+                preamble=cache + f"#define COARSE_PACKED_IDS {int(packed_ids)}\n",
+                compute=cache + coarse_reduce.COMPUTE,
+                compute_cbs=coarse_reduce.buffers(tt, dim, cached_blocks),
+                dst_full_sync=dim > 128,
+                compute_uses_jobs=True,
+            )
         finalize = dataflow_program(
             tt,
             device,
@@ -269,7 +278,7 @@ def spherical(
     # The previous row is only read for an empty centroid, by its sole writer.
     # Other centroids depend exclusively on sums from the finished assignment.
     updates = _update_programs(
-        tt, device, key_tiles, labels, c, c, epsilon, packed_ids=packed_ids
+        tt, device, key_tiles, labels, c, c, epsilon, packed_ids=packed_ids, rows=x
     )
     padded = int(c.shape[-2])
     operands = dict(rows=c, tiles=center_tiles)
