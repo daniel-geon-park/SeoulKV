@@ -36,13 +36,8 @@ auto send = [&](uint32_t word, const tt_l1_ptr uint32_t* members = nullptr) {
     }
     cb_push_back(tag_cb, 1);
 };
-// The same queue carries a scatter terminator, then a rescale header.
-// Every stream, even an idle writer, must participate in both phases.
-auto empty_stream = [&]() {
-    send(0);
-    send(0);
-};
-if (!n) { empty_stream(); return; }
+// Every stream, including an idle writer, needs one terminator.
+if (!n) { send(0); return; }
 const uint32_t shards = LEAF_ARG(BUILD_RT_SHARDS);
 const uint32_t first = LEAF_ARG(BUILD_RT_CFIRST);
 const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
@@ -65,7 +60,7 @@ for (uint32_t b = 0; b < blocks; b += batch_rows) {
     noc_async_read_barrier();
     for (uint32_t j = b; j < end; ++j) dirty |= packets[j].dirty;
 }
-if (!dirty) { empty_stream(); return; }
+if (!dirty) { send(0); return; }
 
 // Only this owner's rows enter the linked lists. Walk them backwards so
 // prepending preserves FP32 summation order, including uneven shard cuts.
@@ -111,31 +106,10 @@ for (uint32_t g = 0; g < 8; ++g) {
         else send(word);
     }
 }
-send(0);
-if (!groups) { send(0); return; }
-// Every group yields two tiles, means then ordered norms.
-cb_wait_front(sum_cb, 2*groups);
-cb_reserve_back(tag_cb, 1);
-auto scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tag_cb));
-const bool pack_tiles = LEAF_ARG(BUILD_RT_TILE_BASE) != 0;
-scales[0] = groups | (pack_tiles ? rebuild_tiles : 0);
-cb_reserve_back(mean_cb, groups);
-const uint32_t means = get_write_ptr(mean_cb);
-const uint32_t sums = get_read_ptr(sum_cb);
-for (uint32_t group = 0; group < groups; ++group) {
-    // Copy all four means as raw bits to the UInt32 UNPACK stream.
-    noc_async_read(get_noc_addr(sums + group*8192), means + group*4096, 4096);
-    const auto norms = reinterpret_cast<const volatile tt_l1_ptr float*>(
-        sums + group*8192 + 4096);
-    for (uint32_t f = 0; f < 4; ++f) {
-        FloatWord inv;
-        inv.f = invnorm(norms[16*f], 1e-12f);
-        scales[1 + 4*group+f] = inv.u;
-    }
-}
-noc_async_read_barrier();
-cb_push_back(mean_cb, groups);
-cb_push_back(tag_cb, 1);
+// The terminator also tells all TRISCs whether to rebuild this tile.
+const bool pack_tiles = groups && LEAF_ARG(BUILD_RT_TILE_BASE) != 0;
+send(pack_tiles ? rebuild_tiles : 0);
+if (!groups) return;
 cb_wait_front(out_cb, groups);
 // One SFPU face is already one packed 512-byte BF16 row. Rebuild the
 // tile block from live rows and unchanged rows without scalar face edits.
@@ -165,7 +139,6 @@ if (pack_tiles) {
     noc_async_write_barrier();
     cb_pop_front(tiles_cb, SKV4_TILES);
 }
-cb_pop_front(sum_cb, 2*groups);
 """
 )
 

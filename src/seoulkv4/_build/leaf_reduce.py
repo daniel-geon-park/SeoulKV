@@ -9,35 +9,26 @@ from .dm import BuildCB
 class StreamCB(IntEnum):
     READER_KEYS = 2
     READER_TAGS = 3
-    READER_SUMS = 4
+    READER_OUTPUT = 4
     WRITER_KEYS = 5
     WRITER_TAGS = 6
-    WRITER_SUMS = 7
-    READER_MEANS = 8
-    WRITER_MEANS = 9
-    READER_OUTPUT = 10
-    WRITER_OUTPUT = 11
-    READER_ROWS = 12
-    READER_TILES = 13
-    WRITER_ROWS = 14
-    WRITER_TILES = 15
+    WRITER_OUTPUT = 7
+    READER_ROWS = 8
+    READER_TILES = 9
+    WRITER_ROWS = 10
+    WRITER_TILES = 11
 
 
 def buffers(tt, paired, dim=256):
     # A RISC submits all eight quartets before waiting for results.
     # Provision all output pages to avoid a circular wait.
     cb = StreamCB
-    for keys, tags, sums, means, out, rows, tiles in (
-        (cb.READER_KEYS, cb.READER_TAGS, cb.READER_SUMS, cb.READER_MEANS, cb.READER_OUTPUT,
-         cb.READER_ROWS, cb.READER_TILES),
-        (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_SUMS, cb.WRITER_MEANS, cb.WRITER_OUTPUT,
-         cb.WRITER_ROWS, cb.WRITER_TILES),
+    for keys, tags, out, rows, tiles in (
+        (cb.READER_KEYS, cb.READER_TAGS, cb.READER_OUTPUT, cb.READER_ROWS, cb.READER_TILES),
+        (cb.WRITER_KEYS, cb.WRITER_TAGS, cb.WRITER_OUTPUT, cb.WRITER_ROWS, cb.WRITER_TILES),
     ):
         yield keys, tt.bfloat16, 2048, 4
         yield tags, tt.uint32, 4096, 4
-        yield sums, tt.float32, 4096, 16
-        # Preserve all FP32 mean bits across UNPACK.
-        yield means, tt.uint32, 4096, 8
         yield out, tt.bfloat16, 2048, 8
         yield rows, tt.bfloat16, 2048, dim // 32
         yield tiles, tt.bfloat16, 2048, dim // 32
@@ -61,8 +52,6 @@ constexpr bool writer = BUILD_SCRATCH == {int(BuildCB.WRITER_SCRATCH)};
     + r"""
 constexpr uint32_t input_cb = writer ? SKV4_CB_WRITER_KEYS : SKV4_CB_READER_KEYS;
 constexpr uint32_t tag_cb = writer ? SKV4_CB_WRITER_TAGS : SKV4_CB_READER_TAGS;
-constexpr uint32_t sum_cb = writer ? SKV4_CB_WRITER_SUMS : SKV4_CB_READER_SUMS;
-constexpr uint32_t mean_cb = writer ? SKV4_CB_WRITER_MEANS : SKV4_CB_READER_MEANS;
 constexpr uint32_t out_cb = writer ? SKV4_CB_WRITER_OUTPUT : SKV4_CB_READER_OUTPUT;
 constexpr uint32_t rows_cb = writer ? SKV4_CB_WRITER_ROWS : SKV4_CB_READER_ROWS;
 constexpr uint32_t tiles_cb = writer ? SKV4_CB_WRITER_TILES : SKV4_CB_READER_TILES;
@@ -80,7 +69,6 @@ COMPUTE = r"""
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
-#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tilize.h"
 #include "api/compute/reg_api.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
@@ -162,18 +150,42 @@ inline void scatter(uint32_t codes, uint32_t reset,
     }
 }
 
-inline void normalize_rows(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
-    uint32_t scales[] = {v0, v1, v2, v3};
+// Only lane zero of each subvector has the ordered norm of its center.
+// Broadcast within each subvector, then transpose four copies to obtain
+// one scale per vector. Nothing in L4..L7 lives across the transpose.
+[[gnu::noinline, gnu::noclone]] void normalize_rows() {
+    const sfpi::vFloat norm = sfpi::dst_reg[32];
+    const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(norm);
+    sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(0x5f3759dfu) - sfpi::shft(bits, -1));
+    for (uint32_t i = 0; i < 4; ++i) scale = scale * (1.5f - 0.5f * norm * scale * scale);
+    v_if (norm < 1e-12f * 1e-12f) { scale = 1.f / 1e-12f; }
+    v_elseif (bits >= 0x7f800000u) { scale = 0.f; } v_endif;
+    v_if ((sfpi::vConstTileId & 15) != 0) { scale = 0.f; } v_endif;
+    sfpi::vFloat next = scale;
+    #pragma GCC unroll 7
+    for (uint32_t i = 0; i < 7; ++i) {
+        next = sfpi::subvec_shflror1(next);
+        scale = scale + next;
+    }
+    #pragma GCC unroll 4
+    for (uint32_t f = 0; f < 4; ++f) sfpi::dst_reg[32+f] = scale;
+    sfpi::vFloat a = sfpi::dst_reg[32], b = sfpi::dst_reg[33];
+    sfpi::vFloat c = sfpi::dst_reg[34], d = sfpi::dst_reg[35];
+    sfpi::subvec_transp(a, b, c, d);
+    sfpi::dst_reg[32] = a;
+    sfpi::dst_reg[33] = b;
+    sfpi::dst_reg[34] = c;
+    sfpi::dst_reg[35] = d;
     for (uint32_t f = 0; f < 4; ++f) {
-        sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(scales[f]));
+        sfpi::vFloat factor = sfpi::dst_reg[32+f];
         #pragma GCC unroll 8
         for (uint32_t j = 0; j < SKV4_TILES; ++j) {
-            sfpi::vFloat x = sfpi::dst_reg[8*f+j];
+            sfpi::vFloat x = sfpi::dst_reg[64+8*f+j];
             // Round once using the same nearest-even rule as to_bf16.
             // Give PACK an exactly BF16-representable FP32 input.
-            sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x * scale);
+            sfpi::vUInt u = sfpi::as<sfpi::vUInt>(x * factor);
             u = u + 0x7fffu + (sfpi::shft(u, -16) & 1u);
-            sfpi::dst_reg[8*f+j].mode<sfpi::DataLayout::U32>() = u & 0xffff0000u;
+            sfpi::dst_reg[64+8*f+j].mode<sfpi::DataLayout::U32>() = u & 0xffff0000u;
         }
     }
 }
@@ -181,14 +193,14 @@ inline void normalize_rows(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
 #endif
 
 template<uint32_t input, uint32_t tags, uint32_t output>
-inline void consume() {
+inline bool consume() {
     copy_tile_to_dst_init_short(input);
     for (;;) {
         cb_wait_front(tags, 1);
         uint32_t word = read_tile_value(tags, 0, 0);
-        if (!word) {
+        if (!word || word == rebuild_tiles) {
             cb_pop_front(tags, 1);
-            return;
+            return word == rebuild_tiles;
         }
         tile_regs_acquire();
         [[maybe_unused]] uint32_t reset = 1;
@@ -211,48 +223,21 @@ inline void consume() {
             cb_wait_front(tags, 1);
             word = read_tile_value(tags, 0, 0);
         }
-        tile_regs_commit();
-        cb_reserve_back(output, 2);
-        tile_regs_wait();
-        pack_tile(2, output);
-        pack_tile(1, output);
-        tile_regs_release();
-        cb_push_back(output, 2);
-    }
-}
-
-template<uint32_t input, uint32_t tags, uint32_t output>
-inline bool rescale() {
-    cb_wait_front(tags, 1);
-    const uint32_t command = read_tile_value(tags, 0, 0);
-    const uint32_t groups = command & 0xffffu;
-    for (uint32_t i = 0; i < groups; ++i) {
-        // read_tile_value uses mailboxes shared by all three TRISCs.
-        [[maybe_unused]] const uint32_t a = read_tile_value(tags, 0, 4*i+1);
-        [[maybe_unused]] const uint32_t b = read_tile_value(tags, 0, 4*i+2);
-        [[maybe_unused]] const uint32_t c = read_tile_value(tags, 0, 4*i+3);
-        [[maybe_unused]] const uint32_t d = read_tile_value(tags, 0, 4*i+4);
-        cb_wait_front(input, 1);
-        tile_regs_acquire();
-        copy_tile(input, 0, 0);
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
-            normalize_rows, 0, VectorMode::None, a, b, c, d));
+            normalize_rows, 0, VectorMode::None));
         tile_regs_commit();
-        cb_pop_front(input, 1);
         cb_reserve_back(output, 1);
         tile_regs_wait();
-        pack_tile(0, output);
+        pack_tile(2, output);
         tile_regs_release();
         cb_push_back(output, 1);
     }
-    cb_pop_front(tags, 1);
-    return command & rebuild_tiles;
 }
 
 template <uint32_t rows, uint32_t tiles>
 inline void tile_centers() {
     constexpr uint32_t width = SKV4_TILES;
-    tilize_init_short_with_dt(SKV4_CB_READER_MEANS, rows, width, tiles);
+    tilize_init_short_with_dt(SKV4_CB_READER_KEYS, rows, width, tiles);
     cb_wait_front(rows, width);
     cb_reserve_back(tiles, width);
     tilize_block(rows, width, tiles);
@@ -262,17 +247,11 @@ inline void tile_centers() {
 }
 
 void kernel_main() {
-    compute_kernel_hw_startup(SKV4_CB_READER_KEYS, SKV4_CB_READER_KEYS, SKV4_CB_READER_SUMS);
+    compute_kernel_hw_startup(SKV4_CB_READER_KEYS, SKV4_CB_READER_KEYS, SKV4_CB_READER_OUTPUT);
     MATH(SFPU_UNARY_INIT(unused));
-    consume<SKV4_CB_READER_KEYS, SKV4_CB_READER_TAGS, SKV4_CB_READER_SUMS>();
+    const bool reader_tiles = consume<SKV4_CB_READER_KEYS, SKV4_CB_READER_TAGS, SKV4_CB_READER_OUTPUT>();
 #if LEAF_PAIRED
-    consume<SKV4_CB_WRITER_KEYS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_SUMS>();
-#endif
-    copy_tile_to_dst_init_short_with_dt(SKV4_CB_READER_KEYS, SKV4_CB_READER_MEANS);
-    pack_reconfig_data_format(SKV4_CB_READER_OUTPUT);
-    const bool reader_tiles = rescale<SKV4_CB_READER_MEANS, SKV4_CB_READER_TAGS, SKV4_CB_READER_OUTPUT>();
-#if LEAF_PAIRED
-    const bool writer_tiles = rescale<SKV4_CB_WRITER_MEANS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_OUTPUT>();
+    const bool writer_tiles = consume<SKV4_CB_WRITER_KEYS, SKV4_CB_WRITER_TAGS, SKV4_CB_WRITER_OUTPUT>();
 #endif
     if (reader_tiles) tile_centers<SKV4_CB_READER_ROWS, SKV4_CB_READER_TILES>();
 #if LEAF_PAIRED
