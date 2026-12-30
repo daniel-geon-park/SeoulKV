@@ -690,13 +690,40 @@ void kernel_main() {
 #if SKV4_CODEGEN_DYNAMIC
     noc_async_write_barrier();
 #endif
+#if SKV4_PROFILE_PACKED_CLOCKS
+    skv_sum_FP_R_TABLE_COMPACT+=skv_tick()-tp_FP_R_TABLE_COMPACT;
+    const uint32_t query_issue=skv_tick();
+#endif
+    // Gather Q while the reader builds the per-candidate scale operand.
+    cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
+    for (uint32_t t = 0; t < SKV4_TILES; ++t) {
+        const uint64_t src = query.get_noc_addr(t);
+        const uint32_t dst = get_write_ptr(SKV4_CB_QUERY) + t * 256;
+        noc_async_read(src, dst, 128);
+        noc_async_read(src + 512, dst + 128, 128);
+    }
+#if SKV4_PROFILE_PACKED_CLOCKS
+    skv_sum_FP_R_QUERY+=skv_tick()-query_issue;
+    tp_FP_R_TABLE_COMPACT=skv_tick();
+#endif
     auto table_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     auto cached_pages = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         meta + CACHE_OFF);
 #if SKV4_CODEGEN_DYNAMIC
-    #pragma GCC unroll 4
-    for (uint32_t key = 0; key < LIVE; ++key)
-        table_words[key] = cached_pages[((selected[key] & 0x0fffffffu) >> 5) - first_scale * 16];
+    auto scale_slot = [first_scale](uint32_t tag) {
+        return ((tag & 0x0fffffffu) >> 5) - first_scale * 16;
+    };
+    uint32_t dst_scale = 0;
+    for (; dst_scale+4 <= LIVE; dst_scale+=4) {
+        const uint32_t a = selected[dst_scale], b = selected[dst_scale+1];
+        const uint32_t c = selected[dst_scale+2], d = selected[dst_scale+3];
+        const uint32_t x = cached_pages[scale_slot(a)], y = cached_pages[scale_slot(b)];
+        const uint32_t z = cached_pages[scale_slot(c)], w = cached_pages[scale_slot(d)];
+        table_words[dst_scale] = x; table_words[dst_scale+1] = y;
+        table_words[dst_scale+2] = z; table_words[dst_scale+3] = w;
+    }
+    for (; dst_scale < LIVE; ++dst_scale)
+        table_words[dst_scale] = cached_pages[scale_slot(selected[dst_scale])];
 #else
     for (uint32_t key = 0; key < LIVE; ++key)
         table_words[key] = cached_pages[page_index[key]];
@@ -739,13 +766,6 @@ void kernel_main() {
     skv_sum_FP_R_TABLE_COMPACT+=skv_tick()-tp_FP_R_TABLE_COMPACT;
     uint32_t tp_FP_R_QUERY=skv_tick();
 #endif
-    cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
-    for (uint32_t t = 0; t < SKV4_TILES; ++t) {
-        const uint64_t src = query.get_noc_addr(t);
-        const uint32_t dst = get_write_ptr(SKV4_CB_QUERY) + t * 256;
-        noc_async_read(src, dst, 128);
-        noc_async_read(src + 512, dst + 128, 128);
-    }
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_DUAL_RISC
