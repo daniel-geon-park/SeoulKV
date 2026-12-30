@@ -24,7 +24,7 @@ def compute_source(n, workers, debug_snapshots=False, *, head_dim=256):
     from seoulkv4._kernels.stage15.abi import STAGE15_COMPUTE_CT
 
     return source_codegen.compute(
-        n=n, profile=native_profile_enabled(), head_dim=head_dim
+        n=n, profile=native_profile_enabled(), head_dim=head_dim, debug=debug_snapshots
     ), STAGE15_COMPUTE_CT.pack(None, tensors={}, n=n, phase=2, k=2048, workers=workers)
 
 
@@ -177,7 +177,10 @@ def build_direct(
             )
         )
 
-    cb(CB.QUERY, tt.bfloat16, 2048, dim // 32)
+    cb(
+        CB.QUERY, tt.bfloat16, 256, dim // 32,
+        tile=tt.TileDescriptor(height=4, width=32),
+    )
     cb(CB.DECODED_KEYS, tt.bfloat16, 2048, dim // 32)
     from seoulkv4._kernels.stage15.stage15_overlap import gather_batch
 

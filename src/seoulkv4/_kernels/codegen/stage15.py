@@ -34,6 +34,48 @@ inline void copy_prefix_runs(const volatile tt_l1_ptr uint32_t* selected,
 """
 
 
+ID_REQUESTS = r"""    // Borrow the empty prefix pages until both RISCs have their IDs.
+    // At most 12 leading and 12 trailing bytes per source are unused.
+    static_assert(32 * SKV4_PREFIX_BYTES >= 32 * 4 + 24 * NW);
+    uint32_t tmp = direct_base, copies = 0, start_id = 0;
+    for (uint32_t w = 0; w < NW && active && start_id < hi_out; ++w) {
+        const uint32_t end_id = counts[w * 8 + 2];
+        const uint32_t a = lo > start_id ? lo : start_id;
+        const uint32_t b = hi_out < end_id ? hi_out : end_id;
+        if (a < b) {
+            const uint32_t off = split ? HALF_IDS - counts[w * 8 + 3] : 0;
+            const uint32_t from = off + a - start_id;
+            const uint32_t dest = a - lo, take = b - a;
+            const uint64_t src = ip_peer(w, pool + from * 4);
+            if (((from ^ dest) & 3) == 0) {
+                noc_async_read(src, own_idp + dest * 4, take * 4);
+            } else {
+                const uint32_t out = tmp + (from * 4 & 15u);
+                noc_async_read(src, out, take * 4);
+                tmp = (out + take * 4 + 15) & ~15u;
+                // Reuse consumed records. Diagnostic fields 4..7 stay live.
+                counts[copies * 8] = out;
+                counts[copies * 8 + 1] = dest;
+                counts[copies * 8 + 2] = take;
+                ++copies;
+            }
+        }
+        start_id = end_id;
+    }
+"""
+
+
+ID_COMPACTION = r"""    noc_async_read_barrier();
+    for (uint32_t i = 0; i < copies; ++i) {
+        const auto in = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(counts[i * 8]);
+        const uint32_t dest = counts[i * 8 + 1], take = counts[i * 8 + 2];
+        #pragma GCC unroll 8
+        for (uint32_t j = 0; j < take; ++j)
+            own_ids[dest + j] = in[j];
+    }
+"""
+
+
 # Prefetch independent IDs, but update each bitmap word in order. Several
 # consecutive IDs can set different bits in the same word.
 BITMAP_FILL = r"""
@@ -53,6 +95,31 @@ inline void fill_bitmap(volatile tt_l1_ptr uint32_t* bitmap,
         const uint32_t p = ids[i];
         if (p < domain) bitmap[p >> 5] |= 1u << (p & 31u);
     }
+}
+
+// In a compact pool each 6,144-bit bitmap fits inside one UInt32 face.
+// Roots use the otherwise idle local input-ready word. Helpers use the
+// otherwise idle parts-ready word. Neither word has remote writers here.
+template<bool root>
+inline auto bitmap_sync() {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(
+        root ? SKV4_SEM_BITMAP_INPUT_READY : SKV4_SEM_BITMAP_PARTS_READY));
+}
+template<bool root>
+inline void bitmap_second(uint32_t base, uint32_t ids, uint32_t count) {
+    auto other = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 1024);
+    #pragma GCC unroll 8
+    for (uint32_t i = 0; i < 6 * 32; ++i) other[i] = 0;
+    noc_semaphore_wait(bitmap_sync<root>(), 1);
+    auto positions = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids);
+    fill_bitmap(other, positions + count / 2, count - count / 2, 6 * 1024);
+    __sync_synchronize();
+    noc_semaphore_set(bitmap_sync<root>(), 2);
+}
+template<bool root>
+inline void bitmap_finish() {
+    noc_semaphore_wait(bitmap_sync<root>(), 2);
+    noc_semaphore_set(bitmap_sync<root>(), 0);
 }
 """
 
@@ -457,7 +524,6 @@ __attribute__((noinline)) uint32_t gather_prefixes(
     for (uint32_t c = 0; c < chunks; ++c) {
         const uint32_t begin = c * TILE_ROWS;
         const uint32_t n = active - begin < TILE_ROWS ? active - begin : TILE_ROWS;
-        cb_reserve_back(SKV4_CB_PACKED_PREFIX, 1);
         const uint32_t out = get_write_ptr(SKV4_CB_PACKED_PREFIX);
         uint32_t row_addr[TILE_ROWS];
         for (uint32_t i = 0; i < n; ++i) {
@@ -691,8 +757,8 @@ __attribute__((noinline)) void run() {
         root_wait(2);
         uint32_t sum = 0, err = 0;
         for (uint32_t w = 0; w < NW; ++w) {
-            counts[w * 8 + 2] = sum;
             sum += counts[w * 8];
+            counts[w * 8 + 2] = sum;
             err |= counts[w * 8 + 1];
         }
         if (!err) {
@@ -701,12 +767,9 @@ __attribute__((noinline)) void run() {
             else if (sum < MINIMUM)
                 err = 5;
         }
-        for (uint32_t w = 0; w < NW; ++w) {
-            // Keep the starting position with the existing 32-byte record.
-            // All error codes fit in one byte, head is at most HALF_IDS.
-            counts[w * 8 + 1] = err | (counts[w * 8 + 3] << 8);
-            counts[w * 8 + 3] = sum;
-        }
+        // The final inclusive end is the global count. Share one status
+        // word and keep all 24 local head offsets in their original lanes.
+        counts[1] = err;
         __sync_synchronize();
         for (uint32_t w = 1; w < NW; ++w)
             noc_async_write(cp, ip_peer(w, cp), COUNT_BYTES);
@@ -714,8 +777,8 @@ __attribute__((noinline)) void run() {
         publish();
     }
     await_phase(2);
-    error = counts[worker * 8 + 1] & 255u;
-    const uint32_t unique = counts[worker * 8 + 3];
+    error = counts[1];
+    const uint32_t unique = counts[(NW - 1) * 8 + 2];
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_DI_COUNTS_E", 0);
     DeviceTimestampedData("SKV_DI_GATHER_B", 0);
@@ -737,12 +800,15 @@ __attribute__((noinline)) void run() {
     const uint32_t publish_chunks = active ? (active + 31) / 32 : 1;
     // Reserve the full live span before either RISC writes, including the
     // few rows that can cross from one RISC's page into the next.
-    if (publish_chunks > 1) cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
+    cb_reserve_back(SKV4_CB_PACKED_PREFIX, publish_chunks);
     const uint32_t direct_base = get_write_ptr(SKV4_CB_PACKED_PREFIX);
     // Each page is written once. The CB retains all rows for union delivery.
     static_assert(WORKER_CAP == N);
     f[2] = direct_base;
-    publish_peer_query(worker);
+
+"""
+            + ID_REQUESTS
+            + r"""    publish_peer_query(worker);
     cb_reserve_back(SKV4_CB_COMPUTE_CONTROL, 1);
     cb_reserve_back(SKV4_CB_WRITER_CONTROL, 1);
     auto live_compute = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(
@@ -763,26 +829,9 @@ __attribute__((noinline)) void run() {
     live_writer[8] = 0;  // BRISC request count in diagnostics
     __sync_synchronize();
     cb_push_back(SKV4_CB_COMPUTE_CONTROL, 1);
-    if (!error)
-        for (uint32_t w = 0; w < NW; ++w) {
-            const uint32_t src_start = counts[w * 8 + 2];
-            const uint32_t src_end = src_start + counts[w * 8];
-            const uint32_t a = lo > src_start ? lo : src_start;
-            const uint32_t b = hi_out < src_end ? hi_out : src_end;
-            if (a >= b)
-                continue;
-            const uint32_t off = split ? HALF_IDS - (counts[w * 8 + 1] >> 8) : 0;
-            const uint32_t from = off + a - src_start, take = b - a,
-                           dest = a - lo, skip = (from * 4) & 15u;
-            // Fetch only the contiguous span of IDs owned by this scorer.
-            noc_async_read(ip_peer(w, pool + (from * 4 & ~15u)), tp,
-                           ((skip + take * 4 + 15) / 16) * 16);
-            noc_async_read_barrier();
-            auto in = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(tp + skip);
-            for (uint32_t k = 0; k < take; ++k)
-                own_ids[dest + k] = in[k];
-        }
-    __sync_synchronize();
+"""
+            + ID_COMPACTION
+            + r"""    __sync_synchronize();
     cb_push_back(SKV4_CB_TOKEN_IDS, 1);
     // CB6 is also the release for the immutable ID buffer and the reset.
     cb_push_back(SKV4_CB_WRITER_CONTROL, 1);
@@ -921,9 +970,12 @@ void kernel_main() {
     const uint32_t query_ptr=get_write_ptr(SKV4_CB_QUERY);
     if(query_worker) notify(SKV4_SEM_QUERY_DESTINATIONS_READY,0);
     if(query_worker==0) {
-        for(uint32_t t=0;t<SKV4_TILES;++t)
-            noc_async_read(query_early.get_noc_addr(query_slot*8+t),
-                           query_ptr+t*2048,2048);
+        for(uint32_t t=0;t<SKV4_TILES;++t) {
+            const uint64_t src=query_early.get_noc_addr(query_slot*8+t);
+            const uint32_t dst=query_ptr+t*256;
+            noc_async_read(src,dst,128);
+            noc_async_read(src+512,dst+128,128);
+        }
         noc_async_read_barrier();
         cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
     }
@@ -1034,6 +1086,10 @@ void kernel_main() {
         cb_push_back(SKV4_CB_PEER_VALUES,receives*2);
         cb_push_back(SKV4_CB_PEER_INDICES,receives*2);
     }
+    if (worker < G && UNIQUE <= 6 * 1024) {
+        bitmap_second<true>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE),
+            get_read_ptr(SKV4_CB_MERGED_INDICES), bitmap_begin(1));
+    }
     if(worker>=G && worker<G*BM_PARTS) {
         // Private helper bitmap has no dependency on the incoming IDs.
         const uint32_t active_bitmap_bytes=
@@ -1052,13 +1108,22 @@ void kernel_main() {
         const uint32_t part=worker/G,head=worker%G,bp=get_write_ptr(SKV4_CB_UNION_BITMAP);
         auto bm=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
-        fill_bitmap(bm,ids,bitmap_begin(part+1)-bitmap_begin(part),BITMAP_DOMAIN);
+        const uint32_t count = bitmap_begin(part+1) - bitmap_begin(part);
+        if (UNIQUE <= 6 * 1024) {
+            __sync_synchronize();
+            noc_semaphore_set(bitmap_sync<false>(), 1);
+            fill_bitmap(bm, ids, count / 2, 6 * 1024);
+            bitmap_finish<false>();
+        } else {
+            fill_bitmap(bm, ids, count, BITMAP_DOMAIN);
+        }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_HELP_FILL_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_B", 0);
 #endif
         __sync_synchronize();
-        noc_async_write(bp,peer(head,get_write_ptr(SKV4_CB_BITMAP_EXCHANGE)+part*4096),active_bitmap_bytes);
+        noc_async_write(bp,peer(head,get_write_ptr(SKV4_CB_BITMAP_EXCHANGE)+part*4096),
+                        active_bitmap_bytes + (UNIQUE <= 6 * 1024 ? 1024 : 0));
         noc_async_write_barrier(); notify(SKV4_SEM_BITMAP_PARTS_READY,head);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_HELP_SEND_E", 0);
@@ -1276,7 +1341,7 @@ inline void copy_prefix_to_dst() {
 """
 
 
-def compute(*, profile, n, head_dim=256):
+def compute(*, profile, n, head_dim=256, debug=False):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
@@ -1284,7 +1349,7 @@ def compute(*, profile, n, head_dim=256):
         + TilePlan(head_dim).defines()
         + COMPACT_PLANE
         + stage15_defines("compute")
-        + profile_defines(profile=profile)
+        + profile_defines(profile=profile, debug=debug)
         + (
             r"""#if SKV4_PROFILE
 #include "tools/profiler/kernel_profiler.hpp"
@@ -1313,25 +1378,28 @@ inline void clear_score() {
     for(uint32_t i=0;i<32;++i)
         sfpi::dst_reg[i].mode<sfpi::DataLayout::F32>()=sfpi::vFloat(0.0f);
 }
-template <uint32_t FIRST>
-inline void expand_four_planes() {
+inline void expand_prefix_planes() {
+    // The packed source occupies vectors 0..15 in Dst0. At D256 the
+    // last output reuses that tile. Read vectors 8..15 first so writing
+    // the top-right face can no longer overwrite an unread input.
     #pragma GCC unroll 2
-    for(uint32_t face_row=0;face_row<2;++face_row) {
+    for(uint32_t face=0;face<2;++face) {
+        const uint32_t face_row=1-face;
         #pragma GCC unroll 8
         for(uint32_t v=0;v<8;++v) {
             sfpi::vUInt packed=sfpi::dst_reg[face_row*8+v]
                 .mode<sfpi::DataLayout::U32>();
             packed = compact_plane(packed);
-            #pragma GCC unroll 6
-            for(uint32_t plane=0;plane<SKV4_EXPAND_TILES;++plane) {
+            #pragma GCC unroll 8
+            for(uint32_t plane=0;plane<SKV4_TILES;++plane) {
             #pragma GCC unroll 2
             for(uint32_t half=0;half<2;++half) {
-                sfpi::vUInt code=sfpi::shft(packed,-int(4*(FIRST+plane)+2*half)) & 3u;
-                sfpi::vInt centered=sfpi::vInt(code+code)-3;
-                sfpi::vFloat val=sfpi::convert<sfpi::vFloat>(
-                    sfpi::convert<sfpi::vSMag>(centered),
-                    sfpi::RoundMode::Nearest);
-                sfpi::dst_reg[(plane+1)*32+face_row*16+half*8+v]
+                // 0x42000000 encodes 32. Bits 19 and 20 add 2*c,
+                // giving the exact levels -3, -1, 1, 3 after subtracting 35.
+                const sfpi::vUInt bits =
+                    sfpi::shft(packed, 19-int(4*plane+2*half)) & 0x00180000u;
+                const sfpi::vFloat val = sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 35.0f;
+                sfpi::dst_reg[((plane+1)&7u)*32+face_row*16+half*8+v]
                     .mode<sfpi::DataLayout::F32>()=val;
             }
             }
@@ -1340,18 +1408,17 @@ inline void expand_four_planes() {
 }
 }
 #endif
-template <uint32_t FIRST>
-inline void expand_four() {
-    constexpr uint32_t live = SKV4_EXPAND_TILES;
+inline void expand_prefix() {
+    constexpr uint32_t live = SKV4_TILES;
     cb_reserve_back(SKV4_CB_DECODED_KEYS,live);
     tile_regs_acquire();
     copy_prefix_to_dst();
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,expand_four_planes,
-        (FIRST),0,VectorMode::None));
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+        expand_prefix_planes,0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
-    #pragma GCC unroll 6
-    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,SKV4_CB_DECODED_KEYS);
+    #pragma GCC unroll 8
+    for (uint32_t i = 0; i < live; ++i) pack_tile((1+i)&7u,SKV4_CB_DECODED_KEYS);
     tile_regs_release();
     cb_push_back(SKV4_CB_DECODED_KEYS,live);
 }
@@ -1374,8 +1441,7 @@ __attribute__((noinline)) void s15_compute_0() {
 #endif
             copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODED_KEYS,SKV4_CB_PACKED_PREFIX);
             pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
-            expand_four<0>();
-            if constexpr (SKV4_TILES > SKV4_EXPAND_TILES) expand_four<SKV4_EXPAND_TILES>();
+            expand_prefix();
             cb_pop_front(SKV4_CB_PACKED_PREFIX,1);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_C_DECODE_E", 0);
@@ -1443,7 +1509,9 @@ inline void split_pair_frontier(uint32_t unused) {
             (sfpi::shft(bits, -6) & 15u) | sfpi::shft(bits & 15u, 4) |
             sfpi::shft(bits & 1024u, -2) | sfpi::shft(bits & 48u, 5);
         sfpi::dst_reg[64 + i].mode<sfpi::DataLayout::U32>() = pos;
+#if SKV4_CODEGEN_DEBUG
         sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = bits & 0xffff0000u;
+#endif
     }
 }
 inline void source_remap_large(
@@ -1506,18 +1574,16 @@ __attribute__((noinline)) void s15_compute_1() {
     MATH(SFPU_UNARY_INIT(unused));
     if(compact_pair) {
         const uint32_t global_chunks=(unique+31)/32;
+        // The four workers in each shard own consecutive chunk runs.
+        // Clip the two endpoints once, including empty and partial shards.
         uint32_t pair_live[2];
-        for(uint32_t side=0;side<2;++side) {
-            uint32_t total=0;
-            const uint32_t pair_shard=shard+side;
-            for(uint32_t q=0;q<4;++q) {
-                const uint32_t w=pair_shard*4+q;
-                const uint32_t lo=(global_chunks*w/24)*32;
-                const uint32_t hi0=(global_chunks*(w+1)/24)*32;
-                const uint32_t hi=hi0<unique?hi0:unique;
-                if(hi>lo) total+=hi-lo;
-            }
-            pair_live[side]=total;
+        #pragma GCC unroll 2
+        for (uint32_t side = 0; side < 2; ++side) {
+            const uint32_t s = shard + side;
+            const uint32_t lo = (global_chunks * s / 6) * 32;
+            const uint32_t end = (global_chunks * (s + 1) / 6) * 32;
+            const uint32_t hi = end < unique ? end : unique;
+            pair_live[side] = hi > lo ? hi - lo : 0;
         }
         in.wait_front(1);
         topk_xl_copy_tile_init(SKV4_CB_LOCAL_SCORE_TILES);
@@ -1534,6 +1600,11 @@ __attribute__((noinline)) void s15_compute_1() {
         else topk_xl_add_lsb_indices<2048,2>(0);
         topk_xl_init<2048,true>();
         topk_xl_local_sort<2048>(0,shard!=0);
+#if !SKV4_CODEGEN_DEBUG
+        // The compact root carries Dst0:1 into s15_compute_2. Only the
+        // two peer runs cross a core boundary. Debug exports every run.
+        if (shard == 0) return;
+#endif
     } else {
         topk_xl_separate_indices_row_major_init_static<0,0>();
         chunk_large(in,0,chunks==1?tail:2048,false);
@@ -1591,11 +1662,13 @@ __attribute__((noinline)) void s15_compute_2() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_C_MERGE_B", 0);
 #endif
-    tile_regs_acquire();
     if (compact_pair) {
+#if SKV4_CODEGEN_DEBUG
+        tile_regs_acquire();
         own_id.wait_front(TILES);
         topk_xl_copy_tile_init(SKV4_CB_FRONTIER_INDICES);
         topk_xl_copy_tile<K>(SKV4_CB_FRONTIER_INDICES, 0, 0, K);
+#endif
         for (uint32_t edge = 0; edge < incoming; ++edge) {
             id_cb.wait_front(TILES);
             topk_xl_copy_tile_init(SKV4_CB_PEER_INDICES);
@@ -1609,6 +1682,7 @@ __attribute__((noinline)) void s15_compute_2() {
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
             split_pair_frontier,0,VectorMode::None,0));
     } else {
+        tile_regs_acquire();
         local_ready.wait_front(1);
         own_score.wait_front(TILES);
         topk_xl_copy_tile_init(SKV4_CB_FRONTIER_VALUES);
@@ -1637,9 +1711,12 @@ __attribute__((noinline)) void s15_compute_2() {
         }
     }
     tile_regs_commit(); tile_regs_wait();
-    out_score.reserve_back(1);
-    pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_VALUES,1,0,SURV_VALUES);
-    out_score.push_back(1);
+    // Only intermediate large-pool nodes and diagnostic outputs need scores.
+    if (shard != 0 || SKV4_CODEGEN_DEBUG) {
+        out_score.reserve_back(1);
+        pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_VALUES,1,0,SURV_VALUES);
+        out_score.push_back(1);
+    }
     pack_untilize_dest_init<TILES,TILES>(SKV4_CB_MERGED_INDICES);
     out_id.reserve_back(1);
     pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_INDICES,1,0,SURV_IDS);
@@ -1660,6 +1737,13 @@ inline void bitmap_join(uint32_t vectors) {
         for (uint32_t j = 1; j < 6; ++j) {
             sfpi::vUInt other = sfpi::dst_reg[j*32+i].mode<sfpi::DataLayout::U32>();
             bits = bits | other;
+        }
+        if (vectors == 8) {
+            #pragma GCC unroll 6
+            for (uint32_t j = 0; j < 6; ++j) {
+                sfpi::vUInt other = sfpi::dst_reg[j*32+8+i].mode<sfpi::DataLayout::U32>();
+                bits = bits | other;
+            }
         }
         sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>() = bits;
     }
@@ -1697,8 +1781,8 @@ void kernel_main() {
     if((s15_compact_pair && s15_shard==0) ||
        (!s15_compact_pair && (s15_shard&1u)==0)) s15_compute_2();
     cb_pop_front(SKV4_CB_QUERY_READY,1);
-    // Six 1024-bit ranges use 768 bytes in the compact case. One
-    // complete 16x16 face covers that prefix without crossing a face.
+    // Compact pools use the first two faces of each tile. Fold
+    // the two RISCs into face zero before publishing the union.
     if (s15_shard == 0) merge_bitmap_tiles(s15_compact_pair ? 8 : 32);
 }"""
         )
@@ -1830,7 +1914,7 @@ void kernel_main() {
             const uint64_t dst=noc_index==0?get_noc_multicast_addr(x0,y0,x1,y1,qp)
                                            :get_noc_multicast_addr(x1,y1,x0,y0,qp);
             noc_async_write_multicast(qp,dst,
-                                      SKV4_TILES*2048,G-(shard==0));
+                                      SKV4_TILES*256,G-(shard==0));
         }
         noc_async_write_barrier();
         // One notification per worker, never per tile/key. Destination CB
@@ -1997,9 +2081,11 @@ void kernel_main() {
         noc_async_write_barrier();
     }
 #endif
+    const bool exports_indices = !compact_pair ||
+        ((shard & 1u) == 0 && (shard != 0 || DEBUG));
     if(!compact_pair || (shard&1u)==0) {
         if (!compact_pair) cb_wait_front(SKV4_CB_FRONTIER_VALUES,2);
-        cb_wait_front(SKV4_CB_FRONTIER_INDICES,2);
+        if (exports_indices) cb_wait_front(SKV4_CB_FRONTIER_INDICES,2);
 #if SKV4_PROFILE
         DeviceTimestampedData("SKV_S15D_K1024_EXPAND_B", 0);
 #endif
@@ -2078,8 +2164,13 @@ void kernel_main() {
             auto zero=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
             for(uint32_t i=0;i<active_bitmap_bytes/4;++i) zero[i]=0;
         }
-        cb_wait_front(SKV4_CB_MERGED_VALUES,1); cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+        cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+        if (compact_pair) {
+            __sync_synchronize();
+            noc_semaphore_set(bitmap_sync<true>(), 1);
+        }
 #if SKV4_CODEGEN_DEBUG
+        cb_wait_front(SKV4_CB_MERGED_VALUES,1);
         if constexpr(DEBUG) {
             const auto ds=TensorAccessor(dhs,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_SCORES),K*2);
             const auto di=TensorAccessor(dhi,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_INDICES),K*4);
@@ -2087,8 +2178,8 @@ void kernel_main() {
             noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),di.get_noc_addr(slot*G+worker),K*4);
             noc_async_write_barrier();
         }
-#endif
         cb_pop_front(SKV4_CB_MERGED_VALUES,1);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BITMAP_BUILD_B", 0);
     DeviceTimestampedData("SKV_S15D_BM_ID_BULK_B", 0);
@@ -2109,7 +2200,12 @@ void kernel_main() {
         const uint32_t bp=get_write_ptr(SKV4_CB_BITMAP_EXCHANGE);
         auto bitmap=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
         auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idp);
-        fill_bitmap(bitmap,ids,bitmap_begin(1),BITMAP_DOMAIN);
+        if (compact_pair) {
+            fill_bitmap(bitmap, ids, bitmap_begin(1) / 2, 6 * 1024);
+            bitmap_finish<true>();
+        } else {
+            fill_bitmap(bitmap, ids, bitmap_begin(1), BITMAP_DOMAIN);
+        }
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BM_ROOT_BUILD_E", 0);
     DeviceTimestampedData("SKV_S15D_BM_JOIN_B", 0);
@@ -2133,6 +2229,11 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BITMAP_BUILD_E", 0);
 #endif
         notify(SKV4_SEM_EPOCH_JOIN,0);
+    }
+    if (worker >= G && worker < G * BM_PARTS && compact_pair) {
+        const uint32_t part = worker / G;
+        bitmap_second<false>(get_write_ptr(SKV4_CB_UNION_BITMAP),
+            get_write_ptr(SKV4_CB_BITMAP_EXCHANGE), bitmap_begin(part+1)-bitmap_begin(part));
     }
     await_epoch(2); // every merge has consumed the retained native frontiers
     auto compact_sync=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
@@ -2196,7 +2297,7 @@ void kernel_main() {
     noc_semaphore_set(compact_sync,2);
 #endif
     if (!compact_pair) cb_pop_front(SKV4_CB_FRONTIER_VALUES,2);
-    if (!compact_pair || !(shard&1u)) cb_pop_front(SKV4_CB_FRONTIER_INDICES,2);
+    if (exports_indices) cb_pop_front(SKV4_CB_FRONTIER_INDICES,2);
 }
 """
         )
