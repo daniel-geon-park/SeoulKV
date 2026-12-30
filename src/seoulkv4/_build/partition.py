@@ -79,27 +79,51 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
 }
 """
 
-EMIT_ROWS = r"""
+EMIT_BATCH = 32
+
+
+def emit_scratch(dim):
+    # One slot holds either a label/token pair or a BF16 centroid row.
+    return EMIT_BATCH * max(128, 2 * dim)
+
+
+EMIT_ROWS = f"constexpr uint32_t batch = {EMIT_BATCH};\n" + r"""
 #ifdef BUILD_RT_KEY_ROW
 const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
 const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
 #else
 constexpr uint32_t key_row = 0, center_row = 0;
 #endif
-const uint32_t offset=LEAF_ARG(BUILD_RT_OFFSET),leaf=LEAF_ARG(BUILD_RT_LEAF);
-const uint32_t r0=get_compile_time_arg_val(BUILD_CT_R0);
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto label=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto token=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base+64);
-for(uint32_t r=LEAF_ARG(BUILD_RT_FIRST);r<LEAF_ARG(BUILD_RT_LAST);++r) {
-    noc_async_read(source_labels.get_noc_addr(key_row+r),base,64);
-    noc_async_read(tokens.get_noc_addr(offset+r),base+64,64);noc_async_read_barrier();
-    label[0]+=leaf;label[1]+=leaf;
-    noc_async_write(base,memberships.get_noc_addr(token[0]-r0),64);noc_async_write_barrier();
+const uint32_t offset = LEAF_ARG(BUILD_RT_OFFSET), leaf = LEAF_ARG(BUILD_RT_LEAF);
+constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0), bytes = 2*SKV4_DIM;
+const uint32_t base = get_write_ptr(BUILD_SCRATCH), ids = base + batch*64;
+auto label = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+const auto token = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids);
+const uint32_t last = LEAF_ARG(BUILD_RT_LAST), clast = LEAF_ARG(BUILD_RT_CLAST);
+for (uint32_t r = LEAF_ARG(BUILD_RT_FIRST); r < last; r += batch) {
+    const uint32_t size = last - r < batch ? last - r : batch;
+    for (uint32_t i = 0; i < size; ++i) {
+        noc_async_read(source_labels.get_noc_addr(key_row+r+i), base+64*i, 64);
+        noc_async_read(tokens.get_noc_addr(offset+r+i), ids+64*i, 64);
+    }
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t dst = token[16*i] - r0;
+        label[16*i] = label[16*i] + leaf;
+        label[16*i+1] = label[16*i+1] + leaf;
+        noc_async_write<64>(base+64*i, memberships.get_noc_addr(dst), 64);
+    }
+    noc_async_write_barrier();
 }
-for(uint32_t c=LEAF_ARG(BUILD_RT_CFIRST);c<LEAF_ARG(BUILD_RT_CLAST);++c) {
-    noc_async_read(source_centroids.get_noc_addr(center_row+c),base+128,2*SKV4_DIM);noc_async_read_barrier();
-    noc_async_write(base+128,centroids.get_noc_addr(leaf+c),2*SKV4_DIM);noc_async_write_barrier();
+// All membership writes have drained. Reuse the same area for center rows.
+for (uint32_t c = LEAF_ARG(BUILD_RT_CFIRST); c < clast; c += batch) {
+    const uint32_t size = clast - c < batch ? clast - c : batch;
+    for (uint32_t i = 0; i < size; ++i)
+        noc_async_read(source_centroids.get_noc_addr(center_row+c+i), base+bytes*i, bytes);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < size; ++i)
+        noc_async_write<bytes>(base+bytes*i, centroids.get_noc_addr(leaf+c+i), bytes);
+    noc_async_write_barrier();
 }
 """
 
@@ -184,6 +208,7 @@ def emit(tt, device, c, labels, tokens, output, memberships, *, offset, leaf, nc
             labels=64, tokens=64, local_centroids=2 * dim, centroids=2 * dim, memberships=64
         ),
         scalars=dict(r0=r0),
+        scratch=emit_scratch(dim),
         jobs=[
             dict(
                 j,
@@ -235,6 +260,6 @@ def emit_buckets(
         ),
         scalars=dict(r0=r0),
         jobs=jobs,
-        scratch=640,
+        scratch=emit_scratch(dim),
         defer_sync=defer_sync,
     )

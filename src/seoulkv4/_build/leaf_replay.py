@@ -155,7 +155,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             memberships=x["memberships"],
         ),
         (64, 64, row_bytes, row_bytes, 64),
-        640,
+        partition.emit_scratch(head_dim),
     )
     return (copy, gather, tile) + iterations * (one, update) + (two, emit)
 
