@@ -70,9 +70,9 @@ struct RandomRows {
 )
 
 # The first two 64B packets stage permutation pages, the third is the append
-# buffer. Large randperm inputs use a reusable paged GDDR permutation; small
-# buckets use the same forward shuffle in L1. The consumed position never
-# needs updating once its selected row has been emitted.
+# buffer. Short prefixes of large permutations use only swap history.
+# Larger shuffles can use a paged GDDR permutation. Consumed positions
+# never need updating once their selected rows have been emitted.
 COMMON = r"""
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto page = reinterpret_cast<uint32_t*>(base);
@@ -104,6 +104,19 @@ auto shuffle = [&](uint32_t n, uint32_t k, uint32_t local_seed) {
         return;
     }
     fallback->reset(local_seed);
+    if (k <= 128 && n > capacity) {
+        // randperm consumes positions in increasing order. Undo the earlier
+        // swaps to recover the original row at j. Before undoing swap t the
+        // position is always > t, so only its partner can match.
+        for (uint32_t i = 0; i < k; ++i) {
+            uint32_t row = i + fallback->draw() % (n-i);
+            storage[i] = row;
+            for (uint32_t t = i; t > 0; --t)
+                if (storage[t-1] == row) row = t-1;
+            append(row);
+        }
+        return;
+    }
     if (n <= capacity) {
         for (uint32_t i = 0; i < n; ++i) storage[i] = i;
         for (uint32_t i = 0; i < k; ++i) {
@@ -218,7 +231,9 @@ def seed_workers(device, plan):
 
 def seed_program(tt, device, *, keys, leaves, seed, plan=None, worker_offset=0):
     ids = allocate(tt, device, (leaves + 15) // 16, 16, tt.uint32)
-    permutation = allocate(tt, device, (keys + 15) // 16, 16, tt.uint32)
+    # Only long shuffles with more than 128 draws use the GDDR table.
+    perm_rows = (keys + 15) // 16 if keys > 32768 and leaves > 128 else 1
+    permutation = allocate(tt, device, perm_rows, 16, tt.uint32)
     tensors = dict(indices=ids, scratch_perm=permutation)
     pages = dict(indices=64, scratch_perm=64)
     # Torch's CPU MT19937 initializes its state from the seed's low word.
