@@ -77,6 +77,8 @@ class SeoulKV4:
                 or tuple(q.shape) != (1, 1, 16, head_dim)
             ):
                 raise ValueError("expected CPU BF16 Q [1,1,16,D]")
+            if not torch.isfinite(q).all():
+                raise ValueError("CPU BF16 Q must be finite")
             return
         from seoulkv4._kernels.query_prepare.host import validate_device_query
 
@@ -192,10 +194,12 @@ class SeoulKV4:
     def run(self, q: torch.Tensor | ttnn.Tensor) -> DecodeResult:
         """Build on the first invocation, then bind Q and enqueue without readback."""
         self._require_open()
-        self._validate_query(
-            q, device=self._device, head_dim=self._index._spec.head_dim
-        )
         if self._state is None:
+            # Reject invalid input before allocating anything. On a warm
+            # workspace _bind_query already performs the full input check.
+            self._validate_query(
+                q, device=self._device, head_dim=self._index._spec.head_dim
+            )
             self._tt = _runtime._ttnn()
             self._state = _runtime.initialize(
                 self._tt, self._device, q, self._index, self._args
