@@ -9,9 +9,9 @@ from seoulkv4._kernels.common.selection_abi import (
     SCORE_COMPUTE_CT,
 )
 
-# Decode up to 12 chunks before switching back to matmul and interval PACK.
+# Decode up to 24 chunks before switching back to matmul and interval PACK.
 # Each chunk occupies D/32 transient BFP4 tiles. The packed index is unchanged.
-OPERAND_BATCH = 12
+OPERAND_BATCH = 24
 # One full UInt32 tile aliases 2048 adjacent packed BF16 values.
 MASK_SCORES = 2048
 

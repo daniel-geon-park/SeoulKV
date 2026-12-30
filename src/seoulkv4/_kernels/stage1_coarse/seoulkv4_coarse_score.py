@@ -147,7 +147,7 @@ def build_cell(
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 256, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat4_b, 576, plan.tiles * OPERAND_BATCH),
-        (CB.PACKED_UPPER, tt.uint32, 2048, 2),
+        (CB.PACKED_UPPER, tt.uint32, 2048, 4),
         (CB.METADATA, tt.uint8, (max_chunks + 1) * 64, 1),
         (CB.NORMS, tt.bfloat16, 2048, (max_chunks + 23) // 24),
     ]

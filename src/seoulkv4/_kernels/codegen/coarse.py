@@ -112,9 +112,46 @@ void kernel_main() {
     // Raw UInt32 row PACK overwrites only native mantissas. All batched BFP4
     // ring headers are constant, including across trace replay.
     auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
-    for (uint32_t tile = 0; tile < SKV4_TILES * SKV4_COARSE_OPERAND_BATCH; ++tile)
+    // Begin BFP4 expansion while query preparation is still running.
+    // Only the first operand batch can be consumed before Q is ready.
+    constexpr uint32_t group = 2;
+    static_assert(SKV4_COARSE_OPERAND_BATCH % group == 0);
+    auto stream_upper = [&](uint32_t begin, uint32_t end) {
+        for (uint32_t chunk = begin; chunk < end; chunk += group) {
+            const uint32_t span = chunk + group <= end ? group : 1;
+            cb_reserve_back(SKV4_CB_PACKED_UPPER, span);
+            const uint32_t ptr = get_write_ptr(SKV4_CB_PACKED_UPPER);
+            for (uint32_t t = 0; t < span; ++t) {
+                const uint32_t global = first_chunk + chunk + t;
+                noc_async_read(upper.get_noc_addr(global >> 1)
+                                   + (global & 1u) * 8 * SKV4_DIM,
+                               ptr + t * 2048, 8 * SKV4_DIM);
+            }
+            noc_async_read_barrier();
+            cb_push_back(SKV4_CB_PACKED_UPPER, span);
+        }
+    };
+    const uint32_t early = CHUNKS < SKV4_COARSE_OPERAND_BATCH
+        ? CHUNKS : SKV4_COARSE_OPERAND_BATCH;
+    // Publish up to four packed pages without waiting for ring space.
+    // PACK never writes a header. The query join gates the first unpack.
+    const uint32_t lead = early < 4 ? early : 4;
+#if SKV4_CODEGEN_SELECT
+#if SKV4_PROFILE
+    const uint32_t lead_start = skv_tick();
+#endif
+#endif
+    stream_upper(0, lead);
+#if SKV4_CODEGEN_SELECT
+#if SKV4_PROFILE
+    skv_sum_CO_R_UPPER_STREAM += skv_tick() - lead_start;
+#endif
+#endif
+    for (uint32_t tile = 0; tile < SKV4_TILES * SKV4_COARSE_OPERAND_BATCH; ++tile) {
+        #pragma GCC unroll 16
         for (uint32_t word = 0; word < 16; ++word)
             operand[tile * 144 + word] = 0x80808080u;
+    }
     __sync_synchronize();
     // Scale-sorted physical chunks share one FP32 scale.  One aligned page per
     // chunk avoids per-column scale selection in MATH.  Residual norms remain
@@ -126,7 +163,7 @@ void kernel_main() {
 #endif
     cb_reserve_back(SKV4_CB_METADATA, 1);
     const uint32_t table = get_write_ptr(SKV4_CB_METADATA);
-    // Two 12-chunk batches per tile. A 64B norm page fills two face rows.
+    // One 24-chunk batch per tile. A 64B norm page fills two face rows.
     const uint32_t pages = (CHUNKS + 23) / 24;
     cb_reserve_back(SKV4_CB_NORMS, pages);
     const uint32_t norms = get_write_ptr(SKV4_CB_NORMS);
@@ -136,6 +173,19 @@ void kernel_main() {
         noc_async_read(residual.get_noc_addr(first_chunk + chunk),
                        norms + (chunk / 24) * 2048 + (chunk % 24) * 64, 64);
     }
+#if SKV4_CODEGEN_SELECT
+#if SKV4_PROFILE
+    const uint32_t prefetch_start = skv_tick();
+#endif
+#endif
+    stream_upper(lead, early);
+#if SKV4_CODEGEN_SELECT
+#if SKV4_PROFILE
+    const uint32_t prefetch_time = skv_tick() - prefetch_start;
+    skv_sum_CO_R_UPPER_STREAM += prefetch_time;
+    tp_CO_R_METADATA += prefetch_time;
+#endif
+#endif
 #if SKV4_CODEGEN_WAIT_QUERY
     // The producer publishes both disjoint Q halves and norm/sum before
     // this signal. Never issue a read against last replay's operands.
@@ -170,17 +220,7 @@ void kernel_main() {
     uint32_t tp_CO_R_UPPER_STREAM=skv_tick();
 #endif
 #endif
-    // A physical T1 page contains 64 records.  Each scorer iteration
-    // reads one 32-centroid half in one bulk NoC transaction.
-    for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
-        cb_reserve_back(SKV4_CB_PACKED_UPPER, 1);
-        const uint32_t global = first_chunk + chunk;
-        noc_async_read(upper.get_noc_addr(global >> 1)
-                           + (global & 1u) * 8 * SKV4_DIM,
-                       get_write_ptr(SKV4_CB_PACKED_UPPER), 8 * SKV4_DIM);
-        noc_async_read_barrier();
-        cb_push_back(SKV4_CB_PACKED_UPPER, 1);
-    }
+    stream_upper(early, CHUNKS);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_end_CO_R_UPPER_STREAM=skv_tick(); skv_valid_CO_R_UPPER_STREAM=true;
@@ -472,7 +512,7 @@ inline void expand_native_tile() {
 }
 
 inline void coarse_scale_interval(
-    uint32_t scale_address, uint32_t row, uint32_t qnorm_address) {
+    uint32_t scale_address, uint32_t row, uint32_t qnorm_address, uint32_t span) {
     const auto scale_words = reinterpret_cast<const uint32_t*>(scale_address);
     // Dst4 holds a BF16 tile in face order. Each parity vector covers
     // two chunks, each with two 16-centroid faces. Replicate those four
@@ -498,30 +538,35 @@ inline void coarse_scale_interval(
         return sfpi::as<sfpi::vFloat>(a);
     };
     // Keep query vectors in Dst5 beyond the four norm pairs. Only
-    // the last PACK in each 12-chunk batch clears this half of Dst.
+    // the last PACK in each 24-chunk batch clears this half of Dst.
     // Each SFPTRANSP also transposes the other quartet of LREGs.
-    if (row == 0 || row == 12) {
+    if (row == 0) {
         sfpi::dst_reg[168] = load_heads(qnorms);
         sfpi::dst_reg[169] = load_heads(qnorms + SKV4_QUERY_SUM_WORD_OFFSET) * 3.0f;
     }
     const sfpi::vFloat qn = sfpi::dst_reg[168];
     const sfpi::vFloat correction = sfpi::dst_reg[169];
-    const sfpi::vFloat scale =
-        sfpi::as<sfpi::vFloat>(sfpi::vUInt(scale_words[0]));
-    // Only these four upper-row vectors are consumed by the selector.  The
-    // remaining 28 rows are deliberately left stale instead of spending one
-    // SFPU pass clearing data that never crosses the compute/writer ABI.
+    // Dst0/Dst1 and Dst2/Dst3 are two consecutive lower/upper pairs.
     #pragma GCC unroll 2
-    for (uint32_t face = 0; face < 2; ++face) {
+    for (uint32_t step = 0; step < 2; ++step) {
+        if (step == span) break;
+        const sfpi::vFloat scale =
+            sfpi::as<sfpi::vFloat>(sfpi::vUInt(scale_words[step * 16]));
+        // Only these four upper-row vectors are consumed by the selector.  The
+        // remaining 28 rows are deliberately left stale instead of spending one
+        // SFPU pass clearing data that never crosses the compute/writer ABI.
         #pragma GCC unroll 2
-        for (uint32_t parity = 0; parity < 2; ++parity) {
-            sfpi::vFloat norm = sfpi::dst_reg[160 + 4 * (row & 1u) + 2 * face + parity];
-            sfpi::vFloat margin = qn * norm;
-            sfpi::vFloat centered =
-                sfpi::dst_reg[face * 8 + parity] * 2.0f - correction;
-            sfpi::vFloat value = centered * scale;
-            sfpi::dst_reg[face * 8 + parity] = value - margin;
-            sfpi::dst_reg[32 + face * 8 + parity] = value + margin;
+        for (uint32_t face = 0; face < 2; ++face) {
+            #pragma GCC unroll 2
+            for (uint32_t parity = 0; parity < 2; ++parity) {
+                sfpi::vFloat norm = sfpi::dst_reg[160 + 4 * ((row + step) & 1u) + 2 * face + parity];
+                sfpi::vFloat margin = qn * norm;
+                sfpi::vFloat centered =
+                    sfpi::dst_reg[64 * step + face * 8 + parity] * 2.0f - correction;
+                sfpi::vFloat value = centered * scale;
+                sfpi::dst_reg[64 * step + face * 8 + parity] = value - margin;
+                sfpi::dst_reg[64 * step + 32 + face * 8 + parity] = value + margin;
+            }
         }
     }
 }
@@ -597,12 +642,6 @@ void kernel_main() {
     constexpr uint32_t PHASE = get_compile_time_arg_val(SKV4_ARG_CT_PHASE);
     compute_kernel_hw_startup(SKV4_CB_PACKED_UPPER,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
     uint32_t table_base = 0;
-    cb_wait_front(SKV4_CB_METADATA,1);
-    cb_wait_front(SKV4_CB_NORMS, (N / 32 + 23) / 24);
-    UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
-        get_local_cb_interface(SKV4_CB_METADATA).fifo_rd_ptr << 4));
-    MATH(table_base = mailbox_read(ckernel::ThreadId::UnpackThreadId));
-    cb_wait_front(SKV4_CB_QUERY, SKV4_TILES);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     uint32_t tp_CO_C_SCORE=skv_tick();
@@ -638,9 +677,18 @@ void kernel_main() {
             skv_sum_CO_C_DECODE+=skv_tick()-tp_CO_C_DECODE;
 #endif
 #endif
+            // All reads of query-dependent data are below this join.
+            if (first == 0) {
+                cb_wait_front(SKV4_CB_METADATA,1);
+                cb_wait_front(SKV4_CB_NORMS, (N / 32 + 23) / 24);
+                UNPACK(mailbox_write(ckernel::ThreadId::MathThreadId,
+                    get_local_cb_interface(SKV4_CB_METADATA).fifo_rd_ptr << 4));
+                MATH(table_base = mailbox_read(ckernel::ThreadId::UnpackThreadId));
+                cb_wait_front(SKV4_CB_QUERY, SKV4_TILES);
+            }
             if constexpr(PHASE!=3) {
                 if constexpr(PHASE==2) {
-                    static_assert(SKV4_COARSE_OPERAND_BATCH == 12);
+                    static_assert(SKV4_COARSE_OPERAND_BATCH == 24);
                     tile_regs_acquire();
                     copy_tile_to_dst_init_short_with_dt(SKV4_CB_PACKED_UPPER, SKV4_CB_NORMS);
                     copy_tile(SKV4_CB_NORMS, first / 24, 4);
@@ -654,14 +702,16 @@ void kernel_main() {
                     pack_init(SKV4_CB_LOWER_SCORE_TILES);
 #endif
                 }
-                for(uint32_t local=0;local<count;++local) {
+                constexpr uint32_t width = 2;
+                for(uint32_t local=0;local<count;local+=width) {
+                    const uint32_t span = local+width <= count ? width : 1;
                     const uint32_t chunk=first+local;
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                     uint32_t tp_CO_C_OPERAND_WAIT=skv_tick();
 #endif
 #endif
-                    cb_wait_front(SKV4_CB_DECODED_KEYS, SKV4_TILES);
+                    cb_wait_front(SKV4_CB_DECODED_KEYS, span * SKV4_TILES);
                     if constexpr(PHASE==2) {
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -669,14 +719,17 @@ void kernel_main() {
 #endif
 #endif
 #if !SKV4_CODEGEN_SELECT
-                        cb_reserve_back(SKV4_CB_LOWER_SCORE_TILES,1);
-                        cb_reserve_back(SKV4_CB_UPPER_SCORE_TILES,1);
+                        cb_reserve_back(SKV4_CB_LOWER_SCORE_TILES,span);
+                        cb_reserve_back(SKV4_CB_UPPER_SCORE_TILES,span);
 #endif
                         if(local != 0) tile_regs_acquire();
                         if(chunk==0) {
                             // TopK-XL's first FPU output needs explicit clearing.
                             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                                 DST_ACCUM_MODE,clear_score,0,VectorMode::None));
+                            if (span == 2)
+                                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
+                                    DST_ACCUM_MODE,clear_score,2,VectorMode::None));
                             reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                         }
 #if SKV4_CODEGEN_SELECT
@@ -685,6 +738,9 @@ void kernel_main() {
 #endif
 #endif
                         for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+                        if (span == 2)
+                            for(uint32_t kt=0;kt<SKV4_TILES;++kt)
+                                matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,SKV4_TILES+kt,2);
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_MATMUL+=skv_tick()-tp_CO_C_MATMUL;
@@ -694,7 +750,7 @@ void kernel_main() {
                         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                             DST_ACCUM_MODE,coarse_scale_interval,0,VectorMode::None,
                             table_base + chunk * 64,
-                            chunk % 24, table_base + N * 2));
+                            chunk % 24, table_base + N * 2, span));
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_INTERVAL+=skv_tick()-tp_CO_C_INTERVAL;
@@ -705,11 +761,21 @@ void kernel_main() {
 #if SKV4_CODEGEN_SELECT
                         pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk, 0);
                         pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk, 1);
-                        release_interval(local+1==count);
+                        if (span == 2) {
+                            pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk+1, 2);
+                            pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk+1, 3);
+                        }
+                        release_interval(local+span==count);
 #else
                         pack_tile(0,SKV4_CB_LOWER_SCORE_TILES);
                         pack_tile(1,SKV4_CB_UPPER_SCORE_TILES);
-                        release_interval(local+1==count); cb_push_back(SKV4_CB_LOWER_SCORE_TILES,1); cb_push_back(SKV4_CB_UPPER_SCORE_TILES,1);
+                        if (span == 2) {
+                            pack_tile(2,SKV4_CB_LOWER_SCORE_TILES);
+                            pack_tile(3,SKV4_CB_UPPER_SCORE_TILES);
+                        }
+                        release_interval(local+span==count);
+                        cb_push_back(SKV4_CB_LOWER_SCORE_TILES,span);
+                        cb_push_back(SKV4_CB_UPPER_SCORE_TILES,span);
 #endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
@@ -717,7 +783,7 @@ void kernel_main() {
 #endif
 #endif
                     }
-                    cb_pop_front(SKV4_CB_DECODED_KEYS, SKV4_TILES);
+                    cb_pop_front(SKV4_CB_DECODED_KEYS, span * SKV4_TILES);
                 }
 #if SKV4_CODEGEN_SELECT
                 pack_untilize_uninit(SKV4_CB_LOWER_INTERVALS);
