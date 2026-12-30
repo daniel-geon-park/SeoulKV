@@ -17,12 +17,19 @@ struct SeedRng {
         next = 624;
     }
     void twist() {
-        for (uint32_t i = 0; i < 624; ++i) {
-            uint32_t y = (state[i] & 0x80000000u) |
-                         (state[i == 623 ? 0 : i+1] & 0x7fffffffu);
-            state[i] = state[i < 227 ? i+397 : i-227] ^ (y >> 1) ^
-                       ((y & 1) ? 0x9908b0dfu : 0u);
-        }
+        // Keep the in-place MT19937 recurrence. In the second range the
+        // offset word has already been updated, including state[0] at wrap.
+        auto mix = [](uint32_t high, uint32_t low, uint32_t offset) {
+            const uint32_t y = (high & 0x80000000u) | (low & 0x7fffffffu);
+            return offset ^ (y >> 1) ^ ((0u - (low & 1u)) & 0x9908b0dfu);
+        };
+        #pragma GCC unroll 4
+        for (uint32_t i = 0; i < 227; ++i)
+            state[i] = mix(state[i], state[i+1], state[i+397]);
+        #pragma GCC unroll 4
+        for (uint32_t i = 227; i < 623; ++i)
+            state[i] = mix(state[i], state[i+1], state[i-227]);
+        state[623] = mix(state[623], state[0], state[396]);
         next = 0;
     }
     // Skip previous batches without tempering unused values. Each worker
