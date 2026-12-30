@@ -418,6 +418,133 @@ inline void transpose_N_faces<2, true, 256, false>() {
     transpose_coarse_bf16<0>();
     transpose_coarse_bf16<16>();
 }
+// Each fused K512 run fits two 16x16 faces. Use the 32-instruction
+// replay RAM for the repeated exchanges, keeping the Dst base fixed.
+inline void coarse_columns(bool asc) {
+    // Eight loads plus the 22-op Blackhole v0.77 length-32 bitonic pass.
+    load_replay_buf<Exec>(0, 30, [asc] {
+        load16_rows_x2<16>();
+        bitonic_sort_len_32(asc);
+    });
+    store16_rows_x2<16, 0>();
+    TTI_INCRWC(0, 2, 0, 0);
+    lltt::replay(0, 30);
+    store16_rows_x2<16, 0>();
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+template <int span>
+inline void coarse_cross(bool asc) {
+    static_assert(span == 2 || span == 4 || span == 8);
+    constexpr int length = 16 + (span == 2 ? 4 : span == 4 ? 10 : 14);
+    load_replay_buf<Exec>(0, length, [asc] {
+        load16_rows_x2<2>();
+        if constexpr (span == 2) {
+            bitonic_sort_len_k(asc);
+        } else if constexpr (span == 4) {
+            TTI_SFPTRANSP(0, 0, 0, 0);
+            bitonic_sort_len_4(asc);
+        } else {
+            bitonic_sort_len_8(asc);
+        }
+        store16_rows_x2<2, 16>();
+    });
+    lltt::replay(0, length);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+// A fused 512-score rebuild has just two 256-score halves. Replay the
+// second half directly without reprogramming the MOP for a single iteration.
+template <bool in_transpose>
+inline void coarse_rebuild(bool asc) {
+    if constexpr (!in_transpose) {
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+        enter_transpose_cfg_block();
+    }
+    transpose_N_faces<2, true, 256, false>();
+    load_replay_buf<Exec>(0, 16, [asc] {
+        load16_rows_x2<2>();
+        bitonic_sort_len_16_alt_swaps(asc);
+    });
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    load_replay_buf<Exec>(16, 8, [asc] { bitonic_sort_len_16_alt_swaps(asc); });
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    load_replay_buf<Exec>(24, 8, [] { store16_rows_x2<2, 16>(); });
+    lltt::replay(0, 16);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    lltt::replay(16, 8);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    lltt::replay(24, 8);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    transpose_N_faces<2, true, 256, false>();
+    leave_transpose_cfg_block();
+    coarse_columns(asc);
+    // Release the source banks used by the face transposes before unpack.
+    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
+}
+inline void coarse_sort(bool asc) {
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    load16_rows_x2<16>();
+    bitonic_sort_len_2();
+    bitonic_sort_len_4(asc);
+    load_replay_buf<Exec>(0, 32, [asc] {
+        bitonic_sort_len_8(asc);
+        bitonic_sort_len_16();
+    });
+    bitonic_sort_len_32(asc);
+    store16_rows_x2<16, 0>();
+    TTI_INCRWC(0, 2, 0, 0);
+    load16_rows_x2<16>();
+    bitonic_sort_len_2();
+    bitonic_sort_len_4(asc);
+    lltt::replay(0, 32);
+    bitonic_sort_len_32(!asc);
+    store16_rows_x2<16, 0>();
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0x0100);
+    TTI_SFPCONFIG(0x4444, 0xF, 8);
+    coarse_cross<2>(asc);
+    coarse_columns(asc);
+    TTI_SFPCONFIG(0x0000, 0xF, 1);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+    enter_transpose_cfg_block();
+    transpose_N_faces<2, true, 256, false>();
+    coarse_cross<4>(asc);
+    transpose_N_faces<2, true, 256, false>();
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0x0100);
+    TTI_SFPCONFIG(0x5050, 0xF, 8);
+    coarse_columns(asc);
+    TTI_SFPCONFIG(0x0000, 0xF, 1);
+    transpose_N_faces<2, true, 256, false>();
+    coarse_cross<8>(asc);
+    transpose_N_faces<2, true, 256, false>();
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0x0100);
+    TTI_SFPCONFIG(0x5500, 0xF, 8);
+    coarse_columns(asc);
+    TTI_SFPCONFIG(0x0000, 0xF, 1);
+    coarse_rebuild<true>(asc);
+}
+// The same merge replay processes both 2-row column stripes. Offset
+// the second stripe locally without changing the Dst tile's base register.
+inline void coarse_merge() {
+    load_replay_buf<Exec>(0, 16, [] {
+        load16_rows_x2<64>();
+        bitonic_sort_len_k(false);
+        store4_rows_top_only<16>();
+    });
+    lltt::replay(0, 16);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    TTI_INCRWC(0, 2, 0, 0);
+    lltt::replay(0, 16);
+    lltt::replay(0, 16);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+// Keep a single SFPU Dst binding across the fresh run and its merge.
+inline void coarse_fold_math(bool fresh, bool merge, bool asc) {
+    if (fresh) coarse_sort(!merge && asc);
+    if (merge) {
+        coarse_merge();
+        coarse_rebuild<false>(asc);
+    }
+}
 #endif
 // Compare the exact BF16 bits, including signed zeros, using the same
 // monotone unsigned ordering as the selector. The bias makes bit 16 the
@@ -460,6 +587,15 @@ inline void global_positions(uint32_t base) {
         sfpi::dst_reg[32 + i].mode<sfpi::DataLayout::U32>() = pos + base;
     }
 }
+}
+#endif
+#if !SKV4_CODEGEN_DEBUG_HEADS
+inline void coarse_fold(uint32_t dst, bool fresh, bool merge, bool asc) {
+    // The local sort and rebuild each consume one SRCB valid/clear pair.
+    if (fresh) { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
+    if (merge) { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::coarse_fold_math, dst, VectorMode::RC_custom, fresh, merge, asc)));
 }
 #endif
 inline void fine_sort_chunk(uint32_t dst, uint32_t active, bool ascending) {
@@ -876,12 +1012,7 @@ void kernel_main() {
         #pragma GCC unroll 1
         for (uint32_t i = last + 1; i != 0; --i) {
             const uint32_t dst = i - 1;
-            if (dst >= start)
-                topk_xl_local_sort<512>(dst, dst == last && (dst != 0 || send));
-            if (dst != last) {
-                topk_xl_merge<512, true>(dst);
-                topk_xl_rebuild<512, true>(dst, dst != 0 || send);
-            }
+            coarse_fold(dst, dst >= start, dst != last, dst != 0 || send);
         }
         first += count;
     }
@@ -918,8 +1049,7 @@ void kernel_main() {
         // A non-root parent sends after this step if it cannot receive
         // another child at twice the current stride.
         const bool send = cohort && ((cohort & (2 * stride)) || cohort + 2 * stride >= cohorts);
-        topk_xl_merge<512, true>(0);
-        topk_xl_rebuild<512, true>(0, send);
+        coarse_fold(0, false, true, send);
 #endif
     }
 #if SKV4_PROFILE
