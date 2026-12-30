@@ -67,6 +67,7 @@ def prepare(tt, device, cell, padded, points, shards, *, debug_heads=False):
         (CB.LOWER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.UPPER_INTERVALS, tt.bfloat16, pitch * 8, 1),
         (CB.CONTROL, tt.uint8, 64, 1),
+        (CB.HEADER_READY, tt.uint8, 64, 1),
         (CB.MASK_WORDS, tt.uint8, MASK_SCORES // 2, mask_tiles),
         *frontier_specs,
     ]

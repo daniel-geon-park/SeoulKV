@@ -15,6 +15,14 @@ from seoulkv4._kernels.common.query_metadata import (
 )
 
 
+# Each native BFP4 page has 16 exponent words before 128 mantissa words.
+# Only the score-only path initializes its ring on the reader.
+BFP4_HEADERS = r"""        #pragma GCC unroll 16
+        for (uint32_t word = 0; word < 16; ++word)
+            operand[tile * 144 + word] = 0x80808080u;
+"""
+
+
 # SFPU forms one byte per pair of adjacent four-head masks. UInt8 PACK
 # joins four consecutive lanes into the exact eight-centroid word Fine reads.
 # Both data movers count disjoint 32-centroid blocks in the PACK buffer.
@@ -109,9 +117,9 @@ void kernel_main() {
     const auto qnorm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_RT_QNORM), 64);
     const auto query = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_RT_QUERY), 2048);
     const uint32_t first_chunk = get_arg_val<uint32_t>(SKV4_ARG_RT_FIRST_CHUNK);
-    // Raw UInt32 row PACK overwrites only native mantissas. All batched BFP4
-    // ring headers are constant, including across trace replay.
+#if !SKV4_CODEGEN_SELECT
     auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
+#endif
     // Begin BFP4 expansion while query preparation is still running.
     // Only the first operand batch can be consumed before Q is ready.
     constexpr uint32_t group = 2;
@@ -147,12 +155,13 @@ void kernel_main() {
     skv_sum_CO_R_UPPER_STREAM += skv_tick() - lead_start;
 #endif
 #endif
+#if !SKV4_CODEGEN_SELECT
     for (uint32_t tile = 0; tile < SKV4_TILES * SKV4_COARSE_OPERAND_BATCH; ++tile) {
-        #pragma GCC unroll 16
-        for (uint32_t word = 0; word < 16; ++word)
-            operand[tile * 144 + word] = 0x80808080u;
-    }
+"""
+            + BFP4_HEADERS
+            + r"""    }
     __sync_synchronize();
+#endif
     // Scale-sorted physical chunks share one FP32 scale.  One aligned page per
     // chunk avoids per-column scale selection in MATH.  Residual norms remain
     // per centroid so the certified conservative interval is unchanged.
@@ -210,6 +219,10 @@ void kernel_main() {
         noc_async_read(src + 512, dst + 128, 128);
     }
     noc_async_read_barrier();
+#if SKV4_CODEGEN_SELECT
+    cb_wait_front(SKV4_CB_HEADER_READY, 1);
+    cb_pop_front(SKV4_CB_HEADER_READY, 1);
+#endif
     cb_push_back(SKV4_CB_NORMS, pages);
     cb_push_back(SKV4_CB_METADATA, 1);
     cb_push_back(SKV4_CB_QUERY, SKV4_TILES);
@@ -1011,6 +1024,17 @@ uint32_t skv_sum_CO_W_REPLAY_CLEANUP; uint32_t skv_end_CO_W_REPLAY_CLEANUP; bool
             + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
+    // The BRISC runs independently of the early packed reads. Every
+    // 576B BFP4 page has a constant 64B header disjoint from row PACK.
+    cb_reserve_back(SKV4_CB_HEADER_READY, 1);
+    auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
+    const uint32_t pages = get_local_cb_interface(SKV4_CB_DECODED_KEYS).fifo_num_pages;
+    for (uint32_t tile = 0; tile < pages; ++tile) {
+"""
+            + BFP4_HEADERS
+            + r"""    }
+    __sync_synchronize();
+    cb_push_back(SKV4_CB_HEADER_READY, 1);
 #if SKV4_PROFILE
     skv_sum_CO_W_INTERVAL_COPY=0;skv_sum_CO_W_SCORE_ROUTE=0;skv_sum_CO_W_FRONTIER=0;skv_sum_CO_W_THRESHOLD=0;skv_sum_CO_W_MASK=0;skv_sum_CO_W_PREFIX=0;skv_sum_CO_W_EXPORT=0;skv_sum_CO_W_REPLAY_CLEANUP=0;skv_valid_CO_W_INTERVAL_COPY=false;skv_valid_CO_W_SCORE_ROUTE=false;skv_valid_CO_W_FRONTIER=false;skv_valid_CO_W_THRESHOLD=false;skv_valid_CO_W_MASK=false;skv_valid_CO_W_PREFIX=false;skv_valid_CO_W_EXPORT=false;skv_valid_CO_W_REPLAY_CLEANUP=false;
 #endif

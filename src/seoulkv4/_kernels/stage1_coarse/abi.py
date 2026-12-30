@@ -25,6 +25,7 @@ class CoarseCB(IntEnum):
     NORMS = 4
     PACKED_UPPER = 5
     METADATA = 6
+    HEADER_READY = 7
     LOWER_SCORE_TILES = 16
     UPPER_SCORE_TILES = 17
     LOCAL_SCORE_TILES = 19
