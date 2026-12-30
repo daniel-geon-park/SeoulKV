@@ -32,7 +32,14 @@ ARGS = layout(
     "center_row",
     "route_page",
 )
-HEADER = cpp_defines(CB) + ARGS.cpp_defines("LEAF")
+# A fixed schedule restores this value on ADVANCE. The first UPDATE
+# changes it to 1 after every score writer has published its labels.
+FRESH_HISTORY = 2
+HEADER = (
+    cpp_defines(CB)
+    + ARGS.cpp_defines("LEAF")
+    + f"#define LEAF_FRESH_HISTORY {FRESH_HISTORY}\n"
+)
 READER = r"""
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
@@ -319,7 +326,8 @@ void kernel_main() {
 #endif
     const uint32_t base = get_write_ptr(SKV4_CB_LABELS);
     auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-    const bool track = LEAF_ARG(LEAF_TRACK_CHANGES);
+    const uint32_t history = LEAF_ARG(LEAF_TRACK_CHANGES);
+    const bool track = history != 0;
 #if !COARSE_PACKED_IDS
     uint32_t moved = 0;
 #endif
@@ -328,7 +336,7 @@ void kernel_main() {
     for (uint32_t w = 0; w < words; ++w) labels[w] = 0;
     for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
-        if (track) {
+        if (track && history != LEAF_FRESH_HISTORY) {
             for (uint32_t r = 0; r < count; ++r)
                 noc_async_read(output.get_noc_addr(key_row+b*rows+r), base+(rows+r)*page, page);
             noc_async_read_barrier();
@@ -350,7 +358,8 @@ void kernel_main() {
             labels[r*16+1] = live > 1 ? tile[row+1] & 0xffffu : 0;
 #endif
             if (track) {
-                const uint32_t old = labels[(rows+r)*16];
+                const uint32_t old = history == LEAF_FRESH_HISTORY
+                    ? 0xffffffffu : labels[(rows+r)*16];
                 labels[r*16+2] = old;
                 moved |= labels[r*16] ^ old;
             }

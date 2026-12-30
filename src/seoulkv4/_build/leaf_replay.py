@@ -25,6 +25,7 @@ _CONVERGENCE_HEADER = (
 #if BUILD_SCRATCH == {int(dm.BuildCB.SCRATCH)}
 #define CHECK_SCORE_CONVERGENCE 1
 constexpr uint32_t score_distance = {(Op.READER - Op.ONE) * WORDS};
+constexpr uint32_t fresh_history = {leaf_scoring.FRESH_HISTORY};
 constexpr uint32_t score_parts = {FIELDS[Op.ONE].index('parts')};
 #endif
 """
@@ -35,7 +36,11 @@ _CONVERGENCE = r"""
 {
     auto* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_arg_val<uint32_t>(LEAF_PACKET_JOB)) - score_distance;
-    if (one[LEAF_LAST]) {
+    if (one[LEAF_TRACK_CHANGES] == fresh_history) {
+        // The first assignment synthesized UINT32_MAX for every old ID.
+        // It cannot be stable. The next pass must read the new IDs.
+        one[LEAF_TRACK_CHANGES] = 1;
+    } else if (one[LEAF_LAST]) {
         const uint32_t tasks = one[score_parts];
         const uint32_t blocks = (one[LEAF_ROWS]+31)/32;
         const uint32_t groups = (one[LEAF_LEAVES]+31)/32;
@@ -82,24 +87,17 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             **options,
         )
 
-    copy = flow(
-        Op.COPY,
-        leaf_batches.COPY_ROWS,
-        dict(keys=x["source"], output=x["keys"], label_rows=x["labels"]),
-        (row_bytes, row_bytes, 64),
-        16 * 512 + 64,
-    )
     gather = flow(
         Op.GATHER,
         leaf_batches.GATHER_BUCKETS,
-        dict(keys=x["keys"], indices=x["seeds"], centroids=x["centers"]),
+        dict(keys=x["source"], indices=x["seeds"], centroids=x["centers"]),
         (row_bytes, 64, row_bytes),
         kmeans.gather_scratch(head_dim),
     )
     tile = flow(
         Op.TILE,
         tiling.TILE_OPERANDS,
-        dict(rows=x["keys"], tiles=x["key_tiles"]),
+        dict(rows=x["source"], tiles=x["key_tiles"]),
         (row_bytes, 2048),
         64,
         compute=tiling.COMPUTE,
@@ -131,7 +129,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
         Op.READER,
         _CONVERGENCE + leaf_batches.UPDATE,
         dict(
-            keys=x["keys"],
+            keys=x["source"],
             routes=x["routes"],
             tiles=x["center_tiles"],
             output=x["centers"],
@@ -158,7 +156,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
         (64, 64, row_bytes, row_bytes, 64),
         partition.emit_scratch(head_dim),
     )
-    return (copy, gather, tile) + iterations * (one, update) + (two, emit)
+    return (gather, tile) + iterations * (one, update) + (two, emit)
 
 
 def can_trace(tt, device):
@@ -208,7 +206,7 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
     """Advance the same fixed set of programs across every batch and head."""
     from .leaf_work import local_packets, generate
 
-    buffers = leaf_batches.arena(tt, device, parts[0].head_dim)
+    buffers = leaf_batches.arena(tt, device, parts[0].head_dim, direct=True)
     local = local_packets(tt, device)
     heads, tables = [], []
     for part, seeds in zip(parts, initial, strict=True):

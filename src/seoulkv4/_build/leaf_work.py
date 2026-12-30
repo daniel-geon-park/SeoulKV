@@ -1,28 +1,26 @@
-"""Materialize a trace-independent packet of eight Leaf jobs on each worker."""
+"""Materialize a trace-independent packet of seven Leaf jobs on each worker."""
 
 from dataclasses import dataclass
 from enum import IntEnum
 
 from . import dm, leaf_schedule as s
-from .leaf_scoring import ARGS as SCORE
+from .leaf_scoring import ARGS as SCORE, FRESH_HISTORY
 
 
 class Op(IntEnum):
-    COPY = 0
-    GATHER = 1
-    TILE = 2
-    ONE = 3
-    READER = 4
-    WRITER = 5
-    TWO = 6
-    EMIT = 7
+    GATHER = 0
+    TILE = 1
+    ONE = 2
+    READER = 3
+    WRITER = 4
+    TWO = 5
+    EMIT = 6
 
 
 # The wire layout is also the named ABI of the eager kernel. The first
 # words bind TensorAccessors. Page offsets select a range inside an arena.
-COPY = "keys output label_rows first last label_base offset dest key_row"
 GATHER = "keys indices centroids first last live id_offset key_base cent_base key_row center_row"
-TILE = "rows tiles first last src dst rows_count row_base"
+TILE = "rows tiles first last src dst rows_count row_base source_row"
 UPDATE = (
     "keys routes tiles output key_base route_base tile_base out_base rows "
     "shards cfirst groups key_row center_row route_page"
@@ -36,7 +34,7 @@ ASSIGN = " ".join(field.name for field in SCORE.fields)
 # the extra top-1 word, the number of writers in this bucket.
 FIELDS = [
     x.split()
-    for x in (COPY, GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, ASSIGN, EMIT)
+    for x in (GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, ASSIGN, EMIT)
 ]
 WORDS = 16
 PACKET = len(Op) * WORDS
@@ -46,7 +44,6 @@ PAGES = dict(
     tokens=64,
     result=512,
     memberships=64,
-    keys=512,
     centers=512,
     labels=64,
     routes=64,
@@ -69,6 +66,7 @@ def _header():
         s.HEADER
         + "\n".join(fields)
         + f"\nconstexpr uint32_t packet_bytes = {4 * PACKET};\n"
+        + f"constexpr uint32_t fresh_history = {FRESH_HISTORY};\n"
     )
 
 
@@ -85,7 +83,9 @@ auto* data = reinterpret_cast<uint32_t*>(start);
 for (uint32_t j = 0; j < worker_count*16; ++j) data[j] = 0;
 noc_async_read_barrier();
 
-const uint32_t x = get_arg_val<uint32_t>(BUILD_RT_KEYS);
+// GATHER, TILE and UPDATE read the stable partition directly. The
+// original row and the padded arena destination may differ.
+const uint32_t x = get_arg_val<uint32_t>(BUILD_RT_SOURCE);
 const uint32_t c = get_arg_val<uint32_t>(BUILD_RT_CENTERS);
 const uint32_t lab = get_arg_val<uint32_t>(BUILD_RT_LABELS);
 const uint32_t route = get_arg_val<uint32_t>(BUILD_RT_ROUTES);
@@ -104,7 +104,7 @@ if (stage == op_READER || stage == op_WRITER) {
         for (uint32_t j=0; j<b.groups(); ++j, ++cursor) {
             if (cursor < shift || cursor >= shift+worker_count) continue;
             out[cursor-shift] = {x, route, ct, c, x, route, ct, c, b.rows, (b.rows+255)/256,
-                                  j*32, b.groups(), b.key_row, b.center_row, b.route_page};
+                                  j*32, b.groups(), b.offset, b.center_row, b.route_page};
         }
     }
 } else if (stage == op_ONE || stage == op_TWO) {
@@ -135,7 +135,7 @@ if (stage == op_READER || stage == op_WRITER) {
         const uint32_t tasks = parts(b, low);
         for (uint32_t j=0; j<tasks; ++j) {
             out[cursor++] = {xt, ct, lab, b.keys()*j/tasks, b.keys()*(j+1)/tasks,
-                             b.rows, b.leaves, uint32_t(top_one), top_one ? route : 0,
+                             b.rows, b.leaves, top_one ? fresh_history : 0u, top_one ? route : 0,
                              b.key_row, b.center_row, b.route_page, top_one ? tasks : 0};
         }
     }
@@ -155,18 +155,15 @@ if (stage == op_READER || stage == op_WRITER) {
         const uint32_t n = size(i);
         for (uint32_t first=0; first<n; first+=chunk, ++cursor) {
             const uint32_t last = first+chunk < n ? first+chunk : n;
-            if (stage == op_COPY) {
-                reinterpret_cast<COPYRecord*>(start)[cursor] = {
-                    get_arg_val<uint32_t>(BUILD_RT_SOURCE), x, lab, first, last,
-                    lab, b.offset, x, b.key_row};
-            } else if (stage == op_GATHER) {
+            if (stage == op_GATHER) {
                 reinterpret_cast<GATHERRecord*>(start)[cursor] = {
                     x, get_arg_val<uint32_t>(BUILD_RT_SEEDS), c, first, last, b.leaves,
-                    b.leaf, x, c, b.key_row, b.center_row};
+                    b.leaf, x, c, b.offset, b.center_row};
             } else if (tile) {
                 reinterpret_cast<TILERecord*>(start)[cursor] = {
                     x, xt, first, last, (i&1) ? c : x, (i&1) ? ct : xt,
-                    (i&1) ? 32*b.groups() : b.rows, (i&1) ? b.center_row : b.key_row};
+                    (i&1) ? 32*b.groups() : b.rows, (i&1) ? b.center_row : b.key_row,
+                    (i&1) ? b.center_row : b.offset};
             } else {
                 reinterpret_cast<EMITRecord*>(start)[cursor] = {
                     lab, get_arg_val<uint32_t>(BUILD_RT_TOKENS), c,
@@ -197,7 +194,7 @@ def local_packets(tt, device, words=PACKET):
 
 def generate(tt, device, placement, operands, *, queue=None):
     row_bytes = 2 * int(operands["source"].shape[-1])
-    pages = dict(PAGES, source=row_bytes, result=row_bytes, keys=row_bytes, centers=row_bytes)
+    pages = dict(PAGES, source=row_bytes, result=row_bytes, centers=row_bytes)
     work = dm.allocate(tt, device, s.BATCHES * s.WORKERS, PACKET, tt.uint32)
     dm.launch(
         tt,

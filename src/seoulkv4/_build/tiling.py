@@ -33,13 +33,20 @@ const uint32_t row_base = LEAF_ARG(BUILD_RT_ROW_BASE);
 #else
 constexpr uint32_t row_base = 0;
 #endif
+#if BUILD_SCRATCH == TILE_READER
+#ifdef BUILD_RT_SOURCE_ROW
+const uint32_t source_row = LEAF_ARG(BUILD_RT_SOURCE_ROW);
+#else
+const uint32_t source_row = row_base;
+#endif
+#endif
 for (uint32_t b = LEAF_ARG(BUILD_RT_FIRST); b < LEAF_ARG(BUILD_RT_LAST); ++b) {
 #if BUILD_SCRATCH == TILE_READER
     cb_reserve_back(SKV4_CB_ROWS, width);
     const uint32_t base = get_write_ptr(SKV4_CB_ROWS);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t row = b * 32 + r;
-        const uint64_t addr = row < n ? src.get_noc_addr(row_base + row) : get_noc_addr(MEM_ZEROS_BASE);
+        const uint64_t addr = row < n ? src.get_noc_addr(source_row + row) : get_noc_addr(MEM_ZEROS_BASE);
         noc_async_read(addr, base + r * row_bytes, row_bytes);
     }
     noc_async_read_barrier();

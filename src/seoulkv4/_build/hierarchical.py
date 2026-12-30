@@ -101,7 +101,7 @@ def fit_cell(tt, device, part, initial, nc, *, r0, local_iters=10, pool=None):
         if pool is None:
             pool = {}
         if "arena" not in pool:
-            pool["arena"] = leaf_batches.arena(tt, device, part.head_dim)
+            pool["arena"] = leaf_batches.arena(tt, device, part.head_dim, direct=True)
             pool["local"] = leaf_work.local_packets(tt, device)
         operands = dict(
             source=bucketed,
