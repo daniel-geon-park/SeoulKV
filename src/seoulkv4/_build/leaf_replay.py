@@ -4,6 +4,7 @@ import os
 
 from . import (
     dm,
+    kmeans,
     leaf_batches,
     leaf_reduce,
     leaf_routes,
@@ -93,7 +94,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
         leaf_batches.GATHER_BUCKETS,
         dict(keys=x["keys"], indices=x["seeds"], centroids=x["centers"]),
         (row_bytes, 64, row_bytes),
-        576,
+        kmeans.gather_scratch(head_dim),
     )
     tile = flow(
         Op.TILE,

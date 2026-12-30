@@ -592,7 +592,7 @@ def gather_seeds(tt, device, initial, buckets, *, defer_sync=False):
         pages=dict(keys=2 * dim, indices=64, centroids=2 * dim),
         scalars={},
         jobs=jobs,
-        scratch=576,
+        scratch=kmeans.gather_scratch(dim),
         defer_sync=defer_sync,
     )
 

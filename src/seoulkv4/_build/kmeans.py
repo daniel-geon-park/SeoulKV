@@ -8,10 +8,19 @@ from .dm import allocate, dataflow_program, launch, repeat_rounds
 from . import tiling
 from .tiling import TILE_OPERANDS
 
-GATHER_ROWS = r"""
-const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-auto ids=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto row=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base+64);
+GATHER_BATCH = 32
+
+
+def gather_scratch(dim):
+    # An unaligned group of 32 IDs may touch three 64-byte pages.
+    return (GATHER_BATCH // 16 + 1) * 64 + GATHER_BATCH * 2 * dim
+
+
+GATHER_ROWS = f"constexpr uint32_t batch = {GATHER_BATCH};\n" + r"""
+constexpr uint32_t bytes = 2*SKV4_DIM, pages = batch/16 + 1;
+static_assert(MEM_ZEROS_SIZE >= bytes);
+const uint32_t base = get_write_ptr(BUILD_SCRATCH), data = base + pages*64;
+const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base);
 const uint32_t live=LEAF_ARG(BUILD_RT_LIVE);
 const uint32_t first=LEAF_ARG(BUILD_RT_FIRST),last=LEAF_ARG(BUILD_RT_LAST);
 #ifdef BUILD_RT_KEY_ROW
@@ -20,14 +29,25 @@ const uint32_t center_row = LEAF_ARG(BUILD_RT_CENTER_ROW);
 #else
 constexpr uint32_t key_row = 0, center_row = 0;
 #endif
-uint32_t cached=0xffffffffu;
-for(uint32_t i=first;i<last;++i) {
-    if(i<live) {
-        const uint32_t pos = LEAF_ARG(BUILD_RT_ID_OFFSET) + i;
-        if(pos/16!=cached) {noc_async_read(indices.get_noc_addr(pos/16),base,64);noc_async_read_barrier();cached=pos/16;}
-        noc_async_read(source.get_noc_addr(key_row+ids[pos%16]),base+64,2*SKV4_DIM);noc_async_read_barrier();
-    } else for(uint32_t d=0;d<SKV4_DIM;++d) row[d]=0;
-    noc_async_write(base+64,dest.get_noc_addr(center_row+i),2*SKV4_DIM);noc_async_write_barrier();
+const uint32_t offset = LEAF_ARG(BUILD_RT_ID_OFFSET);
+for (uint32_t r = first; r < last; r += batch) {
+    const uint32_t size = last - r < batch ? last - r : batch;
+    const uint32_t count = r >= live ? 0 : (live - r < size ? live - r : size);
+    const uint32_t pos = offset + r, skip = pos % 16;
+    if (count) {
+        for (uint32_t p = 0; p*16 < skip + count; ++p)
+            noc_async_read(indices.get_noc_addr(pos/16+p), base+64*p, 64);
+        noc_async_read_barrier();
+    }
+    for (uint32_t i = 0; i < size; ++i) {
+        const auto addr = i < count ? source.get_noc_addr(key_row+ids[skip+i])
+                                    : get_noc_addr(MEM_ZEROS_BASE);
+        noc_async_read(addr, data+bytes*i, bytes);
+    }
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < size; ++i)
+        noc_async_write<bytes>(data+bytes*i, dest.get_noc_addr(center_row+r+i), bytes);
+    noc_async_write_barrier();
 }
 """
 
@@ -83,6 +103,7 @@ def gather(tt, device, x, indices, nc, *, offset=0, queue=None):
         head_dim=dim,
         pages=dict(keys=2 * dim, indices=64, centroids=2 * dim),
         scalars={},
+        scratch=gather_scratch(dim),
         jobs=jobs(device, padded, extra=lambda _: dict(live=nc, id_offset=offset)),
     )
     return centroids
