@@ -17,6 +17,7 @@ HISTOGRAM_BATCH = 16
 HISTO = r"""
 const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 constexpr uint32_t batch = get_compile_time_arg_val(BUILD_CT_BATCH);
+static_assert(batch % 8 == 0);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t lut = base + batch*64, counters = lut + batch*128;
 auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
@@ -50,11 +51,16 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t a = inv[32*i + ids[16*i]%16];
         uint32_t b = inv[32*i + 16 + ids[16*i+1]%16];
-        ids[16*i] = a;
-        ids[16*i+1] = b;
+        // Compact only the consumed row. Each output page holds eight
+        // token pairs and belongs to exactly one histogram worker.
+        ids[2*i] = a;
+        ids[2*i+1] = b;
         ++count[a];
         ++count[b];
-        noc_async_write(base + 64*i, remapped.get_noc_addr(r+i), 64);
+    }
+    for (uint32_t i = 0; i < n; i += 8) {
+        const uint32_t size = n-i < 8 ? n-i : 8;
+        noc_async_write<64>(base + 8*i, remapped.get_noc_addr((r+i)/8), size*8);
     }
     noc_async_write_barrier();
 }
@@ -150,14 +156,15 @@ if (overflow && !error) {
     for (uint32_t w = 0; w < nw && !error; ++w) {
         noc_async_write(offsets_addr, cursors.get_noc_addr(w), nc*4);
         noc_async_write_barrier();
-        const uint32_t end = n * (w + 1) / nw;
-        for (uint32_t r = n * w / nw; r < end && !error; r += batch) {
+        // Match _token_jobs, including the partial final page.
+        const uint32_t end = w+1 == nw ? n : (n*(w+1)/nw) & ~7u;
+        for (uint32_t r = (n*w/nw) & ~7u; r < end && !error; r += batch) {
             const uint32_t rows = end - r < batch ? end - r : batch;
-            for (uint32_t i = 0; i < rows; ++i)
-                noc_async_read(remapped.get_noc_addr(r+i), base + 64*i, 64);
+            for (uint32_t i = 0; i < rows; i += 8)
+                noc_async_read<64>(remapped.get_noc_addr((r+i)/8), base + 8*i, 64);
             noc_async_read_barrier();
             for (uint32_t i = 0; i < rows && !error; ++i) {
-                auto pair = pairs + i * 16;
+                auto pair = pairs + i * 2;
                 const uint32_t first = pair[0] > pair[1];
                 bool changed = false;
                 for (uint32_t j = 0; j < 2; ++j) {
@@ -180,7 +187,7 @@ if (overflow && !error) {
                     ++off[cid];
                 }
                 if (changed)
-                    noc_async_write(base + 64*i, remapped.get_noc_addr(r+i), 64);
+                    noc_async_write<8>(base + 8*i, remapped.get_noc_addr((r+i)/8) + (i%8)*8, 8);
             }
             noc_async_write_barrier();
         }
@@ -265,7 +272,7 @@ constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
 constexpr uint32_t batch = 32;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t labels = base + nc * 8, packets = labels + batch * 64;
+const uint32_t labels = base + nc * 8, packets = labels + batch * 8;
 auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 const auto start = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base + nc * 4);
 const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(labels);
@@ -284,13 +291,13 @@ for (uint32_t j = 0; j < stripes; ++j) {
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t count = last - r < batch ? last - r : batch;
-    for (uint32_t i = 0; i < count; ++i)
-        noc_async_read(remapped.get_noc_addr(r+i), labels + i*64, 64);
+    for (uint32_t i = 0; i < count; i += 8)
+        noc_async_read<64>(remapped.get_noc_addr((r+i)/8), labels + i*8, 64);
     noc_async_read_barrier();
     for (uint32_t i = 0; i < count; ++i) {
         // Worker prefixes give disjoint slots even within a shared line.
         // Match both addresses modulo 64 and retain each packet until ACK.
-        const uint32_t a = ids[i*16], b = ids[i*16+1];
+        const uint32_t a = ids[i*2], b = ids[i*2+1];
         for (uint32_t side = 0; side < 2; ++side) {
             const uint32_t cid = side ? b : a;
             const uint32_t slot = cursor[cid];
@@ -362,19 +369,30 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < last; b += batch) {
 
 @dataclass(frozen=True)
 class Histogram:
+    rows: int
     partials: object
     errors: object
     remapped: object
 
 
+def _token_jobs(device, n):
+    """Whole eight-token pages, with the short final page on the last worker."""
+    work = jobs(device, n)
+    for job in work:
+        job["first"] &= ~7
+        if job["last"] != n:
+            job["last"] &= ~7
+    return work
+
+
 def histogram_program(tt, device, memberships, inverse, nc):
     """Prepare BRISC histogram work that can run alongside NCRISC centroid packing."""
     n = int(memberships.shape[-2])
-    work = jobs(device, n)
+    work = _token_jobs(device, n)
     nw = len(work)
     partials = allocate(tt, device, nw, nc, tt.uint32)
     errors = allocate(tt, device, nw, 16, tt.uint32)
-    remapped = allocate(tt, device, n, 16, tt.uint32)
+    remapped = allocate(tt, device, (n + 7) // 8, 16, tt.uint32)
     program = dataflow_program(
         tt,
         device,
@@ -394,7 +412,7 @@ def histogram_program(tt, device, memberships, inverse, nc):
         scratch=HISTOGRAM_BATCH * 3 * 64 + nc * 4,
         writer_only=True,
     )
-    return Histogram(partials, errors, remapped), program
+    return Histogram(n, partials, errors, remapped), program
 
 
 def build(
@@ -424,6 +442,7 @@ def build(
 
 @dataclass(frozen=True)
 class PostingPlan:
+    rows: int
     remapped: object
     cursors: object
     offsets: object
@@ -436,7 +455,7 @@ def _prepare(tt, device, histogram, nc, worker, queue):
     partials = histogram.partials
     remapped = histogram.remapped
     errors = histogram.errors
-    n = int(remapped.shape[-2])
+    n = histogram.rows
     nw = len(jobs(device, n))
     cursors = allocate(tt, device, nw, nc, tt.uint32)
     totals = allocate(tt, device, 1, nc, tt.uint32)
@@ -490,7 +509,7 @@ def _prepare(tt, device, histogram, nc, worker, queue):
         jobs=[dict(first=0, last=nc)],
         scratch=786432,
     )
-    plan = PostingPlan(remapped, cursors, offsets, descriptors, bounds, status)
+    plan = PostingPlan(n, remapped, cursors, offsets, descriptors, bounds, status)
     return plan, program
 
 
@@ -516,8 +535,8 @@ def build_heads(
 
 
 def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
-    n = int(plan.remapped.shape[-2])
-    work = jobs(device, n)
+    n = plan.rows
+    work = _token_jobs(device, n)
     grid = device.compute_with_storage_grid_size()
     status = plan.status
     if queue is None:
