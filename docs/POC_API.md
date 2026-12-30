@@ -343,8 +343,8 @@ class DecodeResult:
 
 `device_tensors` returns four native output tensors, one per KV group. Each
 has shape `[1, 32, 4, D]`. For a query head with group-local index `h`,
-its result is at `tensor[0, h, h]`. The library does not assemble these
-outputs into a single device tensor.
+its result is at `tensor[0, h, h]`. The other 31 rows for that head are
+zero-filled. The four groups remain separate on the device.
 
 `to_torch()` waits for execution and reads the head diagonals into a CPU BF16
 tensor of shape `[1, 1, 16, D]`. The CPU tensor can be kept independently.

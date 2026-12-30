@@ -54,11 +54,10 @@ void kernel_main() {
     for(uint32_t chunk=0;chunk<=chunks;++chunk) {
         const bool retrieve=chunk==chunks;
         const uint32_t logits=retrieve ? supplied : scores;
-        if(retrieve)
-            compute_kernel_lib::tilize<T,SKV4_CB_PACKED_MIDDLE,v>(4,128);
-        else
+        if(!retrieve) {
             compute_kernel_lib::tilize<T,input,v>(4,128);
-        cb_wait_front(v,4*T);
+            cb_wait_front(v,4*T);
+        }
         cur_sum.reserve_back(1);
         cur_out.reserve_back(T);
         if(!retrieve) {
@@ -115,7 +114,15 @@ void kernel_main() {
         cur_max.push_back(1);
         sub_exp_block_bcast_cols<false,rate>(logits,cur_max.get_cb_id(),cur_sum.get_cb_id(),4,0,0,1,4);
         pack_to_unpack_sync();
-        reconfig_data_format(v,logits);
+        if(retrieve) {
+            // Let max, exp and the partial sum run while both RISCs gather V.
+            compute_kernel_lib::tilize<T,SKV4_CB_PACKED_MIDDLE,v>(4,128);
+            cb_wait_front(v,4*T);
+            reconfig_full_operand(v,logits);
+            pack_reconfig_data_format(cur_out.get_cb_id());
+        } else {
+            reconfig_data_format(v,logits);
+        }
         mm_no_mop_init_short(logits,v,false,1,1,4);
         configure_row_pack_width(cur_out.get_cb_id(),1);
         for(uint32_t i=0;i<T;++i)
@@ -150,7 +157,6 @@ void kernel_main() {
             old_sum.get_cb_id(),old_out.get_cb_id(),1);
     old_max.pop_front(1);
     cb_pop_front(q,T);
-    compute_kernel_lib::untilize<T,SKV4_CB_ATTENTION_OUT_INTERMEDIATE,SKV4_CB_ATTENTION_OUT_ROW>(1);
 }
 """
 COMMON = r"""
@@ -300,13 +306,14 @@ void kernel_main() {
     req[MSG_IDS_L1]=scratch;
     req[MSG_ROWS_L1]=dst;
     cb_push_back(READY,1);
-    gather_values<0>(values,slot,N,scratch,dst);
     // Eight contiguous 16-score faces go into this GQA head's logical row.
     const uint32_t row=get_write_ptr(supplied)+head*32;
     for(uint32_t face=0;face<8;++face)
         noc_async_read(get_noc_addr(scratch+512+face*32),row+(face/2)*2048+(face%2)*512,32);
     noc_async_read_barrier();
     cb_push_back(supplied,4);
+    gather_values<0>(values,slot,N,scratch,dst);
+    noc_async_read_barrier();
     cb_wait_front(ACK,1);
     cb_pop_front(ACK,1);
     cb_push_back(RETRIEVED,128);
@@ -338,6 +345,13 @@ void kernel_main() {
     cb_pop_front(length,1);
     dense_chunks<v,false>(values,slot,N,count);
 #endif
+    // Only [0, head, head] is a query result. Clear all padding before
+    // the ID handoff so the native tensor has no uninitialized rows.
+    static_assert(2 * D <= MEM_ZEROS_SIZE);
+    for (uint32_t row = 0; row < 32; ++row)
+        if (row != head)
+            noc_async_write(MEM_ZEROS_BASE, out.get_noc_addr(row * 4 + head), 2 * D);
+    noc_async_write_barrier();
     cb_wait_front(READY,1);
     auto req=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(READY));
     gather_values<50>(values,slot,N,req[MSG_IDS_L1],req[MSG_ROWS_L1]);
@@ -345,10 +359,16 @@ void kernel_main() {
     cb_pop_front(READY,1);
     cb_reserve_back(ACK,1);
     cb_push_back(ACK,1);
-    constexpr uint32_t output=SKV4_CB_ATTENTION_OUT_ROW;
+    // Consume the final BF16 tiles in face order. Each top face has
+    // one useful 16-element row for this worker's query head.
+    constexpr uint32_t output=SKV4_CB_ATTENTION_OUT_INTERMEDIATE;
     cb_wait_front(output,SKV4_TILES);
-    for(uint32_t row=0;row<32;++row)
-        noc_async_write(get_read_ptr(output)+row*D*2,out.get_noc_addr(row*4+head),D*2);
+    const uint32_t source = get_read_ptr(output) + head * 32;
+    const uint64_t row = out.get_noc_addr(head * 4 + head);
+    for (uint32_t t = 0; t < SKV4_TILES; ++t) {
+        noc_async_write(source + t * 2048, row + t * 64, 32);
+        noc_async_write(source + t * 2048 + 512, row + t * 64 + 32, 32);
+    }
     noc_async_write_barrier();
     cb_pop_front(output,SKV4_TILES);
 }
@@ -461,7 +481,7 @@ def descriptors(
     cbs = []
     for old in desc.cbs:
         index = old.format_descriptors[0].buffer_index
-        if CB.ATTENTION_SCALE <= index <= CB.ATTENTION_OUT_ROW or index in (
+        if CB.ATTENTION_SCALE <= index < CB.ATTENTION_OUT_ROW or index in (
             CB.ATTENTION_COLUMN_IDENTITY,
             CB.ATTENTION_RECIPROCAL,
         ):
