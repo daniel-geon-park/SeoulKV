@@ -8,6 +8,7 @@ from dataclasses import replace
 import torch
 
 from seoulkv4 import _runtime
+from seoulkv4._spec import validate_context
 from seoulkv4._build.suffix import write_record
 from seoulkv4.config import SeoulKV4Config, _KernelOptions
 from seoulkv4.index import SeoulKV4Index
@@ -37,10 +38,7 @@ class SeoulKV4:
         if device is None:
             raise ValueError("supply a caller-owned TTNN MeshDevice")
         context = index._zones.context
-        if not 6400 <= context <= 524288 or context % 4:
-            raise ValueError(
-                "unsupported context for the fixed SeoulKV4 candidate/tag profile"
-            )
+        validate_context(context)
         if visible_length is not None:
             index._zones.visible(visible_length)
         if append_capacity is not None and (

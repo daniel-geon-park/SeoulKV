@@ -11,6 +11,17 @@ MIDDLE_BLOCK_ROWS = 4
 _FP32_MAX = float.fromhex("0x1.fffffep+127")
 
 
+def validate_context(context):
+    if type(context) is not int or not 6400 <= context <= 524288 or context % 4:
+        raise ValueError("index context must be a multiple of 4 in [6400, 524288]")
+
+
+def validate_centroid_count(nc):
+    # Fine packs a position in 16 bits. Coarse consumes full groups of 32.
+    if type(nc) is not int or not 32 <= nc <= 65536 or nc % 32:
+        raise ValueError("centroid count must be a multiple of 32 in [32, 65536]")
+
+
 def validate_probe_count(p, nc):
     limit = min(512, nc)
     if type(p) is not int or not 16 <= p <= limit or p % 16:
@@ -126,6 +137,9 @@ class IndexSpec:
 
     def __post_init__(self):
         validate_dim(self.head_dim)
+        for cell in self.cells:
+            validate_context(cell.context)
+            validate_centroid_count(cell.ncentroids)
 
     @classmethod
     def from_host(cls, cells, payload):

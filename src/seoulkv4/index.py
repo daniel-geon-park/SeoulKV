@@ -10,7 +10,14 @@ import torch
 
 from seoulkv4 import _payload
 from seoulkv4._postings import bound_cell
-from seoulkv4._spec import HEAD_DIMS, IndexSpec, validate_lam, validate_probe_count
+from seoulkv4._spec import (
+    HEAD_DIMS,
+    IndexSpec,
+    validate_centroid_count,
+    validate_context,
+    validate_lam,
+    validate_probe_count,
+)
 from seoulkv4._codecs import complete, native
 from seoulkv4._codecs.index import (
     QUERY_FIELDS,
@@ -40,8 +47,7 @@ def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
 
 
 def _build_options(context, sink, local, nprobe, lam, seed):
-    if not 6400 <= context <= 524288 or context % 4:
-        raise ValueError("unsupported context for the fixed SeoulKV4 profile")
+    validate_context(context)
     if type(sink) is not int or type(local) is not int:
         raise ValueError("sink and local must be integer token counts")
     zones = AttentionZones(context, sink, local)
@@ -52,8 +58,7 @@ def _build_options(context, sink, local, nprobe, lam, seed):
             "for the fixed Stage-1.5 profile"
         )
     nc = centroid_count(retrieval_tokens)
-    if nc > 65536:
-        raise ValueError("centroid count exceeds the Fine selector's 16-bit positions")
+    validate_centroid_count(nc)
     probes = _probe_counts(nprobe, nc)
     validate_lam(lam)
     if type(seed) is not int or not 0 <= seed <= 2**63 - 1:
@@ -191,9 +196,11 @@ class SeoulKV4Index:
         cls._validate_kv(k, v)
         cells, metadata = load_index(path)
         complete.require_grouped_version(metadata["version"])
+        validate_context(k.shape[1])
         if len(cells) != 4 or any(c["context"] != k.shape[1] for c in cells):
             raise ValueError("legacy index and K/V context mismatch")
         for head, cell in enumerate(cells):
+            validate_centroid_count(len(cell["centroids"]))
             if fingerprint(k[head]) != cell.get("key_hash"):
                 raise ValueError(f"Stage-I index K fingerprint mismatch at cell {head}")
         if nprobe is not None:

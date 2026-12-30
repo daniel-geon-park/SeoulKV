@@ -46,8 +46,6 @@ def validate(spec, payload, *, legacy=False, wide=False):
         for n in (cell.context, cell.r0, cell.r1)
     ):
         raise ValueError("expected integer native context and bounds")
-    if not 6400 <= first.context <= 524288 or first.context % 4:
-        raise ValueError("invalid native context")
     required = {
         "coarse",
         "fine",
@@ -109,8 +107,6 @@ def validate(spec, payload, *, legacy=False, wide=False):
             or info.r1 - info.r0 < 2048
         ):
             raise ValueError("invalid native zones")
-        if type(nc) is not int or not 32 <= nc <= 65536 or nc % 32:
-            raise ValueError("invalid native centroid count")
         validate_probe_count(info.p, nc)
         validate_lam(info.lam)
         padded = (nc + 63) // 64 * 64
