@@ -38,6 +38,9 @@ FIELDS = [
 ]
 WORDS = 16
 PACKET = len(Op) * WORDS
+# One private uint16 ID per row. A score worker only handles a contiguous
+# subset of a single bucket. ADVANCE replaces the seven records alone.
+LOCAL_WORDS = PACKET + s.MAX_ROWS // 2
 PAGES = dict(
     source=512,
     seeds=64,
@@ -180,7 +183,7 @@ noc_async_write_barrier();
 """
 
 
-def local_packets(tt, device, words=PACKET):
+def local_packets(tt, device, words=LOCAL_WORDS):
     grid = device.compute_with_storage_grid_size()
     _, cores = dm.worker_layout(tt, grid.x, grid.y, 0, s.WORKERS)
     spec = tt.ShardSpec(cores, [1, words], tt.ShardOrientation.ROW_MAJOR)
@@ -225,6 +228,14 @@ class Packet:
     @property
     def paired(self):
         return self.op in (Op.TILE, Op.READER)
+
+    @property
+    def history_offset(self):
+        if self.op != Op.ONE:
+            return 0
+        if int(self.local.shape[-1]) < LOCAL_WORDS:
+            raise ValueError("Leaf score packet has no room for winner history")
+        return (PACKET - self.op * WORDS) * 4
 
     def address(self, writer=0):
         # TILE has one range shared by reader, TRISCs and writer. UPDATE

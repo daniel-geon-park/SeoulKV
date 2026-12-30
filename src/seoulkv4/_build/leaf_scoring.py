@@ -319,8 +319,13 @@ WRITER = (
 void kernel_main() {
     constexpr uint32_t rows = 32, page = 64;
     constexpr auto oa = TensorAccessorArgs<0>();
+#if LEAF_LOCAL_HISTORY
+    auto prior = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+        get_arg_val<uint32_t>(LEAF_PACKET_JOB) + LEAF_LOCAL_HISTORY);
+#else
     const auto output = TensorAccessor(oa, LEAF_ARG(LEAF_OUTPUT), page);
-    const uint32_t key_row = LEAF_ARG(LEAF_KEY_ROW);
+    [[maybe_unused]] const uint32_t key_row = LEAF_ARG(LEAF_KEY_ROW);
+#endif
     const uint32_t n = LEAF_ARG(LEAF_ROWS);
 #if !COARSE_PACKED_IDS
     const uint32_t route_page = LEAF_ARG(LEAF_ROUTE_PAGE);
@@ -336,16 +341,23 @@ void kernel_main() {
 #if !COARSE_PACKED_IDS
     uint32_t moved = 0;
 #endif
+#if !LEAF_LOCAL_HISTORY
     // Use a separate scratch page for old IDs. Zero padding once per worker.
     constexpr uint32_t words = COARSE_PACKED_IDS ? page / sizeof(uint32_t) : rows*16;
     for (uint32_t w = 0; w < words; ++w) labels[w] = 0;
-    for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
+#endif
+    const uint32_t first = LEAF_ARG(LEAF_FIRST);
+    for (uint32_t b = first; b < LEAF_ARG(LEAF_LAST); ++b) {
         const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
+#if LEAF_LOCAL_HISTORY
+        auto ids = prior + (b-first)*rows;
+#else
         if (track && history != LEAF_FRESH_HISTORY) {
             for (uint32_t r = 0; r < count; ++r)
                 noc_async_read(output.get_noc_addr(key_row+b*rows+r), base+(rows+r)*page, page);
             noc_async_read_barrier();
         }
+#endif
         cb_wait_front(SKV4_CB_SCORE, 1);
         auto tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
 #if COARSE_PACKED_IDS
@@ -363,8 +375,13 @@ void kernel_main() {
             labels[r*16+1] = live > 1 ? tile[row+1] & 0xffffu : 0;
 #endif
             if (track) {
+#if LEAF_LOCAL_HISTORY
+                const uint32_t old = history == LEAF_FRESH_HISTORY ? 0xffffffffu : ids[r];
+                ids[r] = labels[r*16];
+#else
                 const uint32_t old = history == LEAF_FRESH_HISTORY
                     ? 0xffffffffu : labels[(rows+r)*16];
+#endif
                 labels[r*16+2] = old;
                 moved |= labels[r*16] ^ old;
             }
@@ -377,8 +394,10 @@ void kernel_main() {
             for (uint32_t g = 0; g < groups; ++g)
                 noc_async_write(addr+g*page, routes.get_noc_addr(route_page+b*groups+g), page);
         }
+#if !LEAF_LOCAL_HISTORY
         for (uint32_t r = 0; r < count; ++r)
             noc_async_write(base+r*page, output.get_noc_addr(key_row+b*rows+r), page);
+#endif
 #endif
         noc_async_write_barrier();
     }
@@ -497,7 +516,11 @@ def score_program(
             ),
             (),
         ),
-        kernel(WRITER, tt.WriterConfigDescriptor(), (first.labels,)),
+        kernel(
+            f"#define LEAF_LOCAL_HISTORY {packet.history_offset if packet else 0}\n" + WRITER,
+            tt.WriterConfigDescriptor(),
+            (first.labels,),
+        ),
     ]
     max_groups = max(
         ((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1

@@ -16,6 +16,7 @@ class LayerSequence:
         self.commands = []
         self.packets = []
         self.manifests = []
+        self.address_owners = []
         self.trace = None
 
     def postings(self, status, nc, total, dim=256, *, r0):
@@ -100,6 +101,10 @@ class LayerSequence:
         self.commands.append(op)
         return op()
 
+    def retain(self, *tensors):
+        """Hold allocations referenced only by address in runtime packets."""
+        self.address_owners.extend(tensors)
+
     def submit(self, program):
         self.add(self.tt.generic_op, *program)
 
@@ -140,6 +145,7 @@ class LayerSequence:
         self.commands.clear()
         self.packets.clear()
         self.manifests.clear()
+        self.address_owners.clear()
         self.report = None
 
     def tiles(self, rows):

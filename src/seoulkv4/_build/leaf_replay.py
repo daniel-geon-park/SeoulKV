@@ -236,6 +236,9 @@ def fit_layer(tt, device, parts, initial, nc, r0, *, queue=None):
     programs = body(tt, device, local, operands, r0, 10, head_dim=parts[0].head_dim)
     if queue is not None:
         cursor = local_packets(tt, device, words=16)
+        # These sharded L1 addresses appear only as runtime words.
+        # Keep their storage live between preparation and the last replay.
+        queue.retain(local, cursor)
         first = advance(tt, device, local, tables, cursor, True)
         rest = advance(tt, device, local, tables, cursor, False)
         for batch in range(len(tables) * s.BATCHES):
