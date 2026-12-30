@@ -368,7 +368,9 @@ def bind(tt, state, q):
         ):
             raise ValueError("expected CPU BF16 Q [1,1,16,D]")
         host = tt.from_torch(
-            q.reshape(1, 1, 4, 4 * head_dim).contiguous(),
+            # The TTNN host bridge reads backing bytes, including for a
+            # contiguous Torch view with an outstanding negation.
+            q.resolve_neg().reshape(1, 1, 4, 4 * head_dim).contiguous(),
             dtype=tt.bfloat16,
             layout=tt.ROW_MAJOR_LAYOUT,
         )

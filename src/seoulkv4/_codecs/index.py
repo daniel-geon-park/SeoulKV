@@ -21,7 +21,7 @@ QUERY_FIELDS = frozenset({"q", "query_hash", "coarse_ids", "head_mask"})
 
 def fingerprint(t):
     return hashlib.sha256(
-        t.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        t.resolve_neg().contiguous().view(torch.uint8).cpu().numpy().tobytes()
     ).hexdigest()
 
 
