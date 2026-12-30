@@ -678,17 +678,21 @@ WRITER_UNION = r"""        // One prefix length per source shard. The owner hand
     // Diagnostic only: carry the original pre-TopK BF16 score independently
     // in the unused upper half of each local key. Never use it to rank.
     auto raw=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(score_page);
+    auto cursor_key = [&](uint32_t key, uint32_t rank) {
+        if constexpr(DEBUG) return key;
+        return (key << 16) | (0xffffu - (shard * 200 + 2 * rank));
+    };
     if (total <= 512) {
         const uint32_t live_ranks = total < 100 ? total : 100;
         #pragma GCC unroll 4
         for (uint32_t rank = 0; rank < live_ranks; ++rank) {
             const uint32_t entry = indices[(rank >> 5) + ((rank & 31u) << 4)];
-            packet[2*rank] = entry >> 16;
+            packet[2*rank] = cursor_key(entry >> 16, rank);
             if constexpr(DEBUG) packet[2*rank] |= uint32_t(raw[entry & 0xffffu]) << 16;
             packet[2*rank+1] = tags[1 + (entry & 0xffffu)] & ID_MASK;
         }
         for (uint32_t rank = live_ranks; rank < 100; ++rank) {
-            packet[2*rank] = ordered(0xff80u);
+            packet[2*rank] = cursor_key(ordered(0xff80u), rank);
             packet[2*rank+1] = 0xffffffffu;
         }
     } else {
@@ -699,7 +703,7 @@ WRITER_UNION = r"""        // One prefix length per source shard. The owner hand
             const bool second = c1 < total - 512 && (w1 >> 16) > (w0 >> 16);
             const uint32_t pos = second ? 512 + (w1 & 0xffffu) : (w0 & 0xffffu);
             if (second) ++c1; else ++c0;
-            packet[2*rank] = (second ? w1 : w0) >> 16;
+            packet[2*rank] = cursor_key((second ? w1 : w0) >> 16, rank);
             if constexpr(DEBUG) packet[2*rank] |= uint32_t(raw[pos]) << 16;
             packet[2*rank+1] = tags[1+pos] & ID_MASK;
         }
@@ -721,7 +725,8 @@ FINAL_MERGE = r"""
         // Each shard owns 200 consecutive words, so the inverted word
         // offset breaks ties and also identifies the cursor to advance.
         auto ranked_cursor = [&](uint32_t pos) {
-            return (p[pos] << 16) | (pos ^ 0xffffu);
+            if constexpr(DEBUG) return (p[pos] << 16) | (pos ^ 0xffffu);
+            return uint32_t(p[pos]);
         };
         uint32_t a = ranked_cursor(0), b = ranked_cursor(200);
         uint32_t c = ranked_cursor(400), d = ranked_cursor(600);
@@ -733,26 +738,30 @@ FINAL_MERGE = r"""
         auto logits=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(final_ids+512);
         for(uint32_t j=100;j<128;++j) { final[j]=0xffffffffu; logits[j]=0xff80u; }
         if constexpr(DEBUG) final[100]=total;
-        for(uint32_t rank=0;rank<100;++rank) {
-            const bool right = c > a;
-            const uint32_t best = right ? c : a;
-            const uint32_t pos = (~best) & 0xffffu;
+        // Feed the next key to the comparison while storing this result.
+        auto emit = [&](uint32_t rank, uint32_t best, uint32_t pos) {
             final[rank] = p[pos+1];
-            // Undo the BF16 sortable encoding of exactly the winning lane.
             const uint32_t key = best >> 16;
-            logits[rank]=uint16_t(key ^ ((key & 0x8000u) ? 0x8000u : 0xffffu));
+            const uint32_t mask = 0x8000u | ((key >> 15) - 1u);
+            logits[rank] = uint16_t(key ^ mask);
             if constexpr(DEBUG) mismatches += logits[rank] != (p[pos] >> 16);
-            if (rank + 1 == 100) break;
-            // Only the winning pair needs another comparison.
+        };
+        for (uint32_t rank=0; rank<99; ++rank) {
+            const uint32_t best = c > a ? c : a;
+            const uint32_t pos = (~best) & 0xffffu;
             const uint32_t next = ranked_cursor(pos + 2);
-            if (right) {
-                if (next > d) c = next;
-                else { c = d; d = next; }
+            emit(rank, best, pos);
+            if (c > a) {
+                c = next > d ? next : d;
+                d = next < d ? next : d;
             } else {
-                if (next > b) a = next;
-                else { a = b; b = next; }
+                a = next > b ? next : b;
+                b = next < b ? next : b;
             }
         }
+        // The last valid cursor has no successor in this shard.
+        const uint32_t last = c > a ? c : a;
+        emit(99, last, (~last) & 0xffffu);
         if constexpr(DEBUG) final[101]=mismatches;"""
 
 WRITER_HANDOFF = r"""
