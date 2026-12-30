@@ -196,15 +196,20 @@ def arena(tt, device, head_dim=256, *, direct=False):
     """The fixed schedule reads the partition in place, keeping just its tiles."""
     rows = leaf_schedule.KEYS * 32
     key_rows = {} if direct else dict(keys=allocate(tt, device, rows, head_dim, tt.bfloat16))
-    key_tiles = tt.allocate_tensor_on_device(
-        tt.Shape((rows, head_dim)), tt.bfloat16, tt.TILE_LAYOUT, device, tt.DRAM_MEMORY_CONFIG
-    )
+    # TILE uses one accessor for both outputs. The fixed arena is
+    # reused across all heads, batches and Lloyd iterations.
+    def tiles(count):
+        return tt.allocate_tensor_on_device(
+            tt.Shape((count * 32, head_dim)), tt.bfloat16, tt.TILE_LAYOUT, device,
+            tt.L1_MEMORY_CONFIG if direct else tt.DRAM_MEMORY_CONFIG,
+        )
+
     centers = allocate(tt, device, leaf_schedule.CENTERS * 32, head_dim, tt.bfloat16)
     return dict(
         **key_rows,
         centers=centers,
-        key_tiles=key_tiles,
-        center_tiles=_tiles(tt, device, centers),
+        key_tiles=tiles(leaf_schedule.KEYS),
+        center_tiles=tiles(leaf_schedule.CENTERS),
         labels=allocate(tt, device, rows, 16, tt.uint32),
         routes=allocate(tt, device, leaf_schedule.ROUTES, 16, tt.uint32),
     )

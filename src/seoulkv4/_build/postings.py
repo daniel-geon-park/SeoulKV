@@ -512,7 +512,9 @@ def _prepare(tt, device, histogram, nc, worker, queue):
             page_bytes=PAGE_BYTES, stripe=OFFSET_BYTES,
         ),
         jobs=[dict(first=0, last=nc)],
-        scratch=786432,
+        # Header and overflow scratch, counts, offsets, frequency bins,
+        # then the padded 528-word bound table.
+        scratch=65536 + nc * 8 + ((POSTING_LIMIT + 16) // 16 + 33) * 64,
     )
     plan = PostingPlan(n, remapped, cursors, offsets, descriptors, bounds, status)
     return plan, program
@@ -587,7 +589,8 @@ def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
         queue=queue,
         scalars=dict(nc=nc, r0=r0, page_bytes=page_bytes, stripe=OFFSET_BYTES, **limits),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        scratch=786432,
+        # Two uint32 tables, two IDs and two private lines per token.
+        scratch=nc * 8 + 32 * (8 + 2 * 64),
     )
     blocks = (r0 % PREFIX_BLOCK_ROWS + n + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
     row_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
