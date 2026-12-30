@@ -91,12 +91,13 @@ class LayerDecodeCache:
         SeoulKV4._validate_query(
             q, device=self.device, head_dim=self._index._spec.head_dim
         )
+        previous_length = self.length
         self.append(k, v, position=position)
         try:
             return self.run(q)
         except Exception:
             # A failed wire call does not acknowledge or consume this position.
-            self._engine._discard_failed_run(position)
+            self._engine._discard_failed_run(previous_length)
             raise
 
     def close(self):
