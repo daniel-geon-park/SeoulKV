@@ -108,7 +108,7 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     const uint32_t size = last - r < batch ? last - r : batch;
     read_labels(r, size, buffer);
     for (uint32_t i = 0; i < size; ++i)
-        noc_async_read(keys.get_noc_addr(r+i), input+i*bytes, bytes);
+        noc_async_read<bytes>(keys.get_noc_addr(r+i), input+i*bytes, bytes);
     noc_async_read_barrier();
     // Compute ranks in token order. Keys and token packets keep distinct
     // slots until every write in this batch has completed.
@@ -191,16 +191,23 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
     width = (k0 + 15) // 16 * 16
     n = int(x.shape[-2])
     work = jobs(device, n)
+    cores = len(work)
     packed = int(labels.shape[-2]) != n
     if packed:
         blocks = (n + 31) // 32
         if int(labels.shape[-2]) != blocks or k0 > 128:
             raise ValueError("unexpected packed Coarse label shape")
+        # Each RISC owns whole label pages, a private prefix and
+        # disjoint output positions. Number both halves in input order.
+        parts = 2 * cores if blocks >= 2 * cores else cores
         work = [
             dict(first=32 * job["first"], last=min(n, 32 * job["last"]))
-            for job in jobs(device, blocks, workers=len(work))
+            for job in jobs(device, blocks, workers=parts)
         ]
     workers = len(work)
+    tasks = [dict(j, worker=w) for w, j in enumerate(work)]
+    reader = tasks[:cores]
+    writer = tasks[cores:] or None
     partials = allocate(tt, device, workers, width, tt.uint32)
     cursors = allocate(tt, device, workers, width, tt.uint32)
     counts = allocate(tt, device, 1, width, tt.uint32)
@@ -212,7 +219,8 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         queue=queue,
         pages=dict(labels=64, partials=width * 4),
         scalars=dict(width=width, packed=int(packed)),
-        jobs=[dict(j, worker=w) for w, j in enumerate(work)],
+        jobs=reader,
+        writer_jobs=writer,
     )
     launch(
         tt,
@@ -222,7 +230,7 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         queue=queue,
         pages=dict(partials=width * 4, cursors=width * 4, counts=width * 4),
         scalars=dict(workers=workers),
-        jobs=jobs(device, width // 16, workers=workers),
+        jobs=jobs(device, width // 16, workers=cores),
         scratch=workers * 128 + 64,
     )
     dim = int(x.shape[-1])
@@ -237,7 +245,8 @@ def partition(tt, device, x, labels, *, k0, r0, queue=None):
         head_dim=dim,
         pages=dict(keys=2 * dim, labels=64, cursors=width * 4, output=2 * dim, tokens=64),
         scalars=dict(width=width, r0=r0, packed=int(packed)),
-        jobs=[dict(j, worker=w) for w, j in enumerate(work)],
+        jobs=reader,
+        writer_jobs=writer,
     )
     return output, tokens, counts
 
