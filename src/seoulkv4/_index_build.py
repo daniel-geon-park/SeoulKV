@@ -32,14 +32,16 @@ def build_stage1_cell(
     if not torch.isfinite(x).all():
         raise ValueError("retrieval keys must be finite")
     x = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-9)
-    centroids, vals, off, _, _, stats = _refined_hierarchical_ivf(
-        x,
-        nc,
-        2,
-        seed,
-        coarse_clusters=min(coarse_clusters, max(2, nc // 2)),
-        local_iters=iters,
-    )
+    # Keep FP32 assignment scores independent of surrounding model autocast.
+    with torch.autocast(x.device.type, enabled=False):
+        centroids, vals, off, _, _, stats = _refined_hierarchical_ivf(
+            x,
+            nc,
+            2,
+            seed,
+            coarse_clusters=min(coarse_clusters, max(2, nc // 2)),
+            local_iters=iters,
+        )
     cell, _ = encode_group_scale_cell(
         dict(
             centroids=_midrise(centroids, 4).half().cpu(),

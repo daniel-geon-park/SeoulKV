@@ -65,7 +65,9 @@ def build(cells, k, v):
     # Store canonical E4M3 bytes, without retaining original BF16 K/V. Clamp
     # explicitly to match TT-Metal's saturating finite float8 conversion.
     lo, hi = cells[0]["r0"], cells[0]["r1"]
-    dense = pack_dense(fp8_bytes(torch.cat((k[:, :lo], k[:, hi:]), 1)))
+    # CPU FP16 autocast rejects even a homogeneous BF16 concatenation.
+    with torch.autocast("cpu", enabled=False):
+        dense = pack_dense(fp8_bytes(torch.cat((k[:, :lo], k[:, hi:]), 1)))
     records = torch.empty_like(v, dtype=torch.uint8, memory_format=torch.contiguous_format)
     for h in range(4):
         for start in range(0, k.shape[1], 4096):
