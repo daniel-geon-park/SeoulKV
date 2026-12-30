@@ -618,47 +618,22 @@ __attribute__((noinline)) void run() {
                     error = 3;
         }
     const uint32_t count = error ? 0 : last - first;
-    uint32_t cursor = 0, hi = error ? 0 : n;
-    while (cursor < hi) {
-        const uint32_t mid = (cursor + hi) / 2;
-        if ((f[16 + mid] >> 5) < worker * MW)
-            cursor = mid + 1;
-        else
-            hi = mid;
-    }
-    for (uint32_t off = 0; off < MW*4; off += MEM_ZEROS_SIZE) {
-        const uint32_t left = MW*4 - off;
-        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), bp + worker*MW*4 + off,
-                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
-    }
-    noc_async_read_barrier();
-    while (!error && cursor < n) {
-        const uint32_t word = f[16+cursor] >> 5;
-        if (word >= (worker+1)*MW) break;
-        uint32_t bits = 0;
-        do {
-            bits |= 1u << (f[16+cursor] & 31);
-            ++cursor;
-        } while (cursor < n && (f[16+cursor] >> 5) == word);
-        bitmap[word] = bits;
-    }
+    // BRISC builds the membership table while NCRISC reads descriptors
+    // and postings. Both see the same immutable ordered Fine list.
+    cb_reserve_back(SKV4_CB_QUERY_CONTROL, 1);
+    auto membership = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_write_ptr(SKV4_CB_QUERY_CONTROL));
+    membership[0] = base;
+    membership[1] = bp;
+    membership[2] = MW;
+    membership[3] = error ? 0 : n;
     __sync_synchronize();
-    if (worker)
-        noc_async_write(bp + worker * MW * 4, ip_peer(0, bp + worker * MW * 4), MW * 4);
-    noc_async_write_barrier();
-    arrive();
+    cb_push_back(SKV4_CB_QUERY_CONTROL, 1);
     // Posting addresses depend on the Fine IDs only. Keep the first
     // batch of descriptor reads in flight through the bitmap fanout.
     const uint32_t prefetch = count < BATCH ? count : BATCH;
     for (uint32_t i = 0; i < prefetch; ++i)
         noc_async_read(descriptors.get_noc_addr(f[16 + first + i] / 16), dp + i * 64, 64);
-    if (!worker) {
-        root_wait(1);
-        for (uint32_t w = 1; w < NW; ++w)
-            noc_async_write(bp, ip_peer(w, bp), MW * NW * 4);
-        noc_async_write_barrier();
-        publish();
-    }
 #if SKV4_PROFILE
     // Keep SETUP_E off line 379 in v0.77 generated code (SDPA S_CORR_FUSED hash).
     DeviceTimestampedData("SKV_DI_SETUP_E", 0);
@@ -1887,6 +1862,56 @@ inline void slot_barrier(uint32_t expected,uint32_t epoch) {
 #endif
     }
 }
+
+inline void build_membership(uint32_t worker) {
+    cb_wait_front(SKV4_CB_QUERY_CONTROL, 1);
+    const auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_read_ptr(SKV4_CB_QUERY_CONTROL));
+    const auto f = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(job[0]);
+    const uint32_t bp = job[1], words = job[2], n = job[3];
+    cb_pop_front(SKV4_CB_QUERY_CONTROL, 1);
+    const uint32_t offset = worker * words;
+    auto bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bp);
+    for (uint32_t off = 0; off < words * 4; off += MEM_ZEROS_SIZE) {
+        const uint32_t left = words * 4 - off;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), bp + offset * 4 + off,
+                       left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+    uint32_t cursor = 0, hi = n;
+    while (cursor < hi) {
+        const uint32_t mid = (cursor + hi) / 2;
+        if ((f[16 + mid] >> 5) < offset) cursor = mid + 1;
+        else hi = mid;
+    }
+    noc_async_read_barrier();
+    while (cursor < n) {
+        const uint32_t word = f[16 + cursor] >> 5;
+        if (word - offset >= words) break;
+        uint32_t bits = 0;
+        do {
+            bits |= 1u << (f[16 + cursor] & 31);
+            ++cursor;
+        } while (cursor < n && (f[16 + cursor] >> 5) == word);
+        bitmap[word] = bits;
+    }
+    __sync_synchronize();
+    if (worker) {
+        noc_async_write(bp + offset * 4, peer(0, bp + offset * 4), words * 4);
+        noc_async_write_barrier();
+    }
+    // No reader can enter phase 2 until this phase's writes have landed.
+    notify(SKV4_SEM_INGEST_JOIN, 0);
+    if (!worker) {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_semaphore(SKV4_SEM_INGEST_JOIN)), SW);
+        for (uint32_t w = 1; w < SW; ++w)
+            noc_async_write(bp, peer(w, bp), words * SW * 4);
+        noc_async_write_barrier();
+        for (uint32_t w = 0; w < SW; ++w)
+            noc_semaphore_inc(peer(w, get_semaphore(SKV4_SEM_INGEST_RELEASE)), 1);
+        noc_async_atomic_barrier();
+    }
+}
 void kernel_main() {
     const uint32_t worker=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_WORKER),slot=get_arg_val<uint32_t>(SKV4_ARG_S15_RT_SLOT);
     const uint32_t shard=worker/G,quarter=worker%G;
@@ -1919,11 +1944,14 @@ void kernel_main() {
         noc_async_write_barrier();
         // One notification per worker, never per tile/key. Destination CB
         // addresses and readiness were established before the bulk writes.
-        for(uint32_t w=1;w<SW;++w) notify(SKV4_SEM_QUERY_DATA_READY,w);
+        for(uint32_t w=1;w<SW;++w)
+            noc_semaphore_inc(peer(w,get_semaphore(SKV4_SEM_QUERY_DATA_READY)),1);
+        noc_async_atomic_barrier();
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_QUERY_FANOUT_E", 0);
 #endif
     }
+    build_membership(worker);
     // The reader has fenced both the posting reads and the membership bitmap.
     cb_wait_front(SKV4_CB_QUERY_CONTROL, 1);
     auto job = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_QUERY_CONTROL));
