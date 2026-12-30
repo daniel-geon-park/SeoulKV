@@ -7,6 +7,7 @@ CB24 holds exact BF16 4-bit keys, CB23 the first eight union-query tiles.
 Four bulk score writes per worker transpose candidate ownership to head ownership.
 """
 
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PAIR
 from seoulkv4._kernels.codegen.refinement_planes import DENSE_UNPACK
 from seoulkv4._kernels.common.refinement_abi import RefinementSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -21,7 +22,7 @@ def tile_partition(chunks, part):
 
 def native_helpers():
     """Independently declared kernel fragment; no source adaptation."""
-    return DENSE_UNPACK + r"""#ifdef TRISC_MATH
+    return COMPACT_PAIR + DENSE_UNPACK + r"""#ifdef TRISC_MATH
 namespace ckernel::sfpu {
 inline void s16_clear_score() {
     #pragma GCC unroll 32
@@ -39,8 +40,7 @@ inline void s16_expand_four_planes() {
                 .mode<sfpi::DataLayout::U32>();
             sfpi::vUInt packed_upper=sfpi::dst_reg[face_row*16+8+v]
                 .mode<sfpi::DataLayout::U32>();
-            packed = compact_plane(packed);
-            packed_upper = compact_plane(packed_upper);
+            compact_planes(packed, packed_upper);
             // Combine retained upper and fetched middle planes into two nibble streams.
             const sfpi::vUInt fields = 0x33333333u;
             const sfpi::vUInt even = sfpi::shft(packed_upper & fields, 2) | (packed & fields);

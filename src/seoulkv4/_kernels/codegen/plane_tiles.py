@@ -55,3 +55,39 @@ inline sfpi::vUInt compact_plane(sfpi::vUInt word) {
 }
 #endif
 """
+
+COMPACT_PAIR = r"""
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Compact the two 2-bit planes with a single set of lane rotations.
+// Only the low 4*SKV4_TILES bits of either result enter the decoder.
+inline void compact_planes(sfpi::vUInt& lo, sfpi::vUInt& hi) {
+#if SKV4_TILES < 8
+#if SKV4_TILES == 4
+    sfpi::vUInt moved = sfpi::shft(lo, -16) | (hi & 0xffff0000u);
+    #pragma GCC unroll 4
+    for (int j = 0; j < 4; ++j) moved = sfpi::subvec_shflror1(moved);
+    const sfpi::vUInt low = moved;
+    const sfpi::vUInt high = sfpi::shft(moved, -16);
+#else
+    static_assert(SKV4_TILES == 6);
+    // On each parity, lanes 6 and 7 receive the top bytes of lanes
+    // 0/2/4 and 1/3/5 respectively, from least to most significant.
+    // Keep the two planes in separate 16-bit halves until the last byte.
+    const sfpi::vUInt moved = sfpi::shft(lo, -24) | (sfpi::shft(hi, -8) & 0xff0000u);
+    const sfpi::vUInt a = sfpi::subvec_shflror1(sfpi::subvec_shflror1(moved));
+    const sfpi::vUInt b = sfpi::subvec_shflror1(sfpi::subvec_shflror1(a));
+    const sfpi::vUInt c = sfpi::subvec_shflror1(sfpi::subvec_shflror1(b));
+    const sfpi::vUInt ab = sfpi::shft(a, 8) | b;
+    const sfpi::vUInt low = sfpi::shft(ab, 8) | (c & 255u);
+    const sfpi::vUInt high = sfpi::shft(sfpi::shft(ab, -16), 8) | sfpi::shft(c, -16);
+#endif
+    v_if ((sfpi::vConstTileId & 15) >= 2 * SKV4_TILES) {
+        lo = low;
+        hi = high;
+    } v_endif;
+#endif
+}
+}
+#endif
+"""

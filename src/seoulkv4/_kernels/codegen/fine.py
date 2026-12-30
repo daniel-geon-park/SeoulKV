@@ -3,7 +3,7 @@
 from seoulkv4._spec import FINE_BLOCK_ROWS, kernel_layout
 from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
 from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
-from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PAIR, COMPACT_PLANE
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -1257,6 +1257,7 @@ def compute(
         + cpp_defines(i for i in CB if i != CB.SCORE_ROUTE)
         + semaphore_defines(SEM)
         + COMPACT_PLANE
+        + COMPACT_PAIR
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
             profile=profile,
@@ -1347,10 +1348,9 @@ __attribute__((noinline,noclone)) void expand_eight_planes() {
     #pragma GCC unroll 1
     for (uint32_t source = 0; source < 16; ++source) {
         const uint32_t face = source / 8, v = source % 8;
-        const sfpi::vUInt lo = compact_plane(sfpi::dst_reg[face * 16 + v]
-            .mode<sfpi::DataLayout::U32>());
-        const sfpi::vUInt hi = compact_plane(sfpi::dst_reg[face * 16 + 8 + v]
-            .mode<sfpi::DataLayout::U32>());
+        sfpi::vUInt lo = sfpi::dst_reg[face * 16 + v].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt hi = sfpi::dst_reg[face * 16 + 8 + v].mode<sfpi::DataLayout::U32>();
+        compact_planes(lo, hi);
         // Merge the 2-bit planes once per vector. The two interleaved
         // nibble streams use the same exact float construction as Stage 1.6.
         const sfpi::vUInt mask = 0x33333333u;
