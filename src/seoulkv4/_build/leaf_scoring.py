@@ -596,6 +596,9 @@ def score_program(
         raise ValueError("Fixed Leaf spill needs both center tables")
     reader = packet.emit_header + READER if publish else READER
     history_offset = packet.history_offset if packet else 0
+    # The fixed top-one writer keeps its IDs locally. Its only external
+    # writes use the route table, whose memory type may differ from labels.
+    writer_table = first.routes if history_offset else first.labels
     writer = (
         f"#define LEAF_SINK {int(sink)}u\n"
         f"#define LEAF_PACKED_SPILL {int(packed_spill)}\n" + SPILL_WRITER
@@ -615,7 +618,7 @@ def score_program(
             ),
             (),
         ),
-        kernel(writer, tt.WriterConfigDescriptor(), (first.labels,)),
+        kernel(writer, tt.WriterConfigDescriptor(), (writer_table,)),
     ]
     max_groups = max(
         ((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1
@@ -632,7 +635,7 @@ def score_program(
             (CB.ROUTES, tt.uint32, 64, max_groups),
         ),
     )
-    inputs = [first.key_tiles, first.center_tiles, first.labels, *publish]
+    inputs = [first.key_tiles, first.center_tiles, writer_table, *publish]
     program = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     return inputs, program
 

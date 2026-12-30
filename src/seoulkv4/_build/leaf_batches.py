@@ -211,7 +211,9 @@ def arena(tt, device, head_dim=256, *, direct=False):
         key_tiles=tiles(leaf_schedule.KEYS),
         center_tiles=tiles(leaf_schedule.CENTERS),
         labels=allocate(tt, device, rows, 16, tt.uint32),
-        routes=allocate(tt, device, leaf_schedule.ROUTES, 16, tt.uint32),
+        # The score writer and both UPDATE readers reuse these owner
+        # pages on every Lloyd step. The copied arena uses DRAM labels.
+        routes=allocate(tt, device, leaf_schedule.ROUTES, 16, tt.uint32, l1=direct),
     )
 
 
