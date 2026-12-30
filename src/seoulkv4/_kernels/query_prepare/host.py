@@ -362,6 +362,20 @@ def validate_device_query(tt, q, *, device=None, head_dim=256):
         raise ValueError("TTNN Q must use row-major or tile layout")
 
 
+def _host_query_buffer(tt, head_dim):
+    # Own one unpinned TTNN host tensor per engine. Its single BF16 shard
+    # consists of the four raw pages, without alignment or tile padding.
+    with torch.inference_mode(False):
+        host = tt.from_torch(
+            torch.zeros((1, 1, 4, 4 * head_dim), dtype=torch.bfloat16, device="cpu"),
+            dtype=tt.bfloat16,
+            layout=tt.ROW_MAJOR_LAYOUT,
+        )
+        shard = host.host_buffer().get_shard(tt.MeshCoordinate([0, 0]))
+        words = torch.from_dlpack(shard).view(torch.bfloat16)
+        return host, words.view(1, 1, 16, head_dim)
+
+
 def bind(tt, state, q):
     head_dim = int(state["raw"].shape[-1]) // 4
     if isinstance(q, torch.Tensor):
@@ -371,13 +385,13 @@ def bind(tt, state, q):
             or q.device.type != "cpu"
         ):
             raise ValueError("expected CPU BF16 Q [1,1,16,D]")
-        host = tt.from_torch(
-            # The TTNN host bridge reads backing bytes, including for a
-            # contiguous Torch view with an outstanding negation.
-            q.resolve_neg().reshape(1, 1, 4, 4 * head_dim).contiguous(),
-            dtype=tt.bfloat16,
-            layout=tt.ROW_MAJOR_LAYOUT,
-        )
+        if "host_query" not in state:
+            state["host_query"] = _host_query_buffer(tt, head_dim)
+        host, rows = state["host_query"]
+        # copy_ reads logical values, including strided and lazy negative Q.
+        # TT-Metal 0.77 copies unpinned 4-8 KiB writes into the command queue
+        # before returning, so the next bind can reuse this storage.
+        rows.copy_(q.detach())
         tt.copy_host_to_device_tensor(host, state["raw"])
         state["binding_source"] = "host"
         state.pop("device_query_buffers", None)
