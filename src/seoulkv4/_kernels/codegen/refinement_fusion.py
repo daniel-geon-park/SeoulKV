@@ -168,8 +168,18 @@ void kernel_main() {
         const uint32_t begin=(first+c)*32;
         const uint32_t rows = live-begin < 32 ? live-begin : 32;
         if(c>=hits) {
-            for (uint32_t row = 0; row < rows; ++row) {
-                const uint32_t key = slot * context + tokens[begin + row];
+            uint32_t row = 0;
+            const uint32_t base = slot * context;
+            for (; row + 4 <= rows; row += 4) {
+                const auto ids = tokens + begin + row;
+                const uint32_t a = ids[0], b = ids[1], c = ids[2], d = ids[3];
+                mid_rows.issue(r2, base+a, row);
+                mid_rows.issue(r2, base+b, row+1);
+                mid_rows.issue(r2, base+c, row+2);
+                mid_rows.issue(r2, base+d, row+3);
+            }
+            for (; row < rows; ++row) {
+                const uint32_t key = base + tokens[begin + row];
                 mid_rows.issue(r2, key, row);
             }
         }
@@ -237,12 +247,22 @@ void kernel_main() {
         const uint32_t rows = total - begin < 32 ? total - begin : 32;
         cb_reserve_back(SKV4_CB_PACKED_CANDIDATES, 2);
         const uint32_t tile = get_write_ptr(SKV4_CB_PACKED_CANDIDATES);
-        for (uint32_t row = 0; row < rows; ++row) {
-            const uint32_t tag = tags[1 + begin + row];
+        auto fetch_low = [&](uint32_t row, uint32_t tag) {
             const uint32_t key = slot * context + (tag & ID_MASK);
             const uint64_t low = r4.get_noc_addr(key / SKV4_ROWS4) + key % SKV4_ROWS4 * (2 * SKV4_PLANE);
             low_rows.issue(low, row, tile + PAGE);
+        };
+        uint32_t low_row = 0;
+        for (; low_row + 4 <= rows; low_row += 4) {
+            const auto words = tags + 1 + begin + low_row;
+            const uint32_t a = words[0], b = words[1], c = words[2], d = words[3];
+            fetch_low(low_row, a);
+            fetch_low(low_row+1, b);
+            fetch_low(low_row+2, c);
+            fetch_low(low_row+3, d);
         }
+        for (; low_row < rows; ++low_row)
+            fetch_low(low_row, tags[1+begin+low_row]);
         // The upper half of a full UInt32 tile holds the four live rows.
         // Even at D128 the first page holds both faces at their native stride.
         // The unused bottom half can overlap the adjacent low input page.

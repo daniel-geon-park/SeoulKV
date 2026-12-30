@@ -123,10 +123,14 @@ void kernel_main() {
         } else {
             reconfig_data_format(v,logits);
         }
-        mm_no_mop_init_short(logits,v,false,1,1,4);
-        configure_row_pack_width(cur_out.get_cb_id(),1);
-        for(uint32_t i=0;i<T;++i)
-            blocked_matmul_and_pack<false,T,T>(logits,v,cur_out.get_cb_id(),0,i,0,i,1,1,4,4,true);
+        // Reuse each probability tile across adjacent columns of V. Keep
+        // the four depth contributions in their original accumulation order.
+        constexpr uint32_t width = T <= dst ? T : T / 2;
+        static_assert(width <= dst && T % width == 0);
+        mm_no_mop_init_short(logits,v,false,width,1,4);
+        configure_row_pack_width(cur_out.get_cb_id(),width);
+        for(uint32_t i=0;i<T;i+=width)
+            blocked_matmul_and_pack<false,T,T>(logits,v,cur_out.get_cb_id(),0,i,0,i,width,1,4,4,true);
         pack_to_unpack_sync();
         reconfig_data_format_srca(logits);
         if(chunk) {
