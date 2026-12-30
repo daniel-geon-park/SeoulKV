@@ -25,6 +25,7 @@ class AttentionSemaphore(IntEnum):
 @unique
 class FusionCB(IntEnum):
     DECODED_KEYS = 1
+    PARTIAL_CACHE = 6
     TOPK_SECOND_INPUT = 4
     COPY_WITNESS = 5
     UNION_META = 14

@@ -44,17 +44,27 @@ def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_
         )
 
     cbs = [
-        cb(CB.DECODED_KEYS, tt.bfloat16, 2048, 2 * tiles),
+        cb(CB.DECODED_KEYS, tt.bfloat16, 2048, tiles),
+        cb(
+            CB.PARTIAL_CACHE, tt.uint32, 512, 4 * quarter,
+            tile=tt.TileDescriptor(height=4, width=32),
+        ),
         cb(CB.TOPK_SECOND_INPUT, tt.bfloat16, 2048),
         cb(CB.COPY_WITNESS, tt.bfloat16, 2048, 2),
         cb(CB.UNION_META, tt.uint32, ((STAGE2_UNION_MAX + 16) // 16) * 64),
-        cb(CB.STAGE2_QUERY, tt.bfloat16, 2048, 2 * tiles),
+        cb(
+            CB.STAGE2_QUERY, tt.bfloat16, 256, tiles,
+            tile=tt.TileDescriptor(height=4, width=32),
+        ),
         cb(CB.STAGE2_FRONTIER, tt.uint32, 4096, 2),
         cb(CB.STAGE16_FRONTIER, tt.float32, 4096, 2),
         cb(CB.LIVE_CONTROL, tt.bfloat16, 16, 2),
         cb(CB.STAGE16_MERGE, tt.uint32, STAGE16_PER_SHARD * 16),
         cb(CB.STAGE16_THRESHOLD, tt.uint32, 4096),
-        cb(CB.MATRIX_QUERY, tt.bfloat16, 2048, tiles),
+        cb(
+            CB.MATRIX_QUERY, tt.bfloat16, 256, tiles,
+            tile=tt.TileDescriptor(height=4, width=32),
+        ),
         cb(CB.DECODE_SCRATCH, tt.bfloat16, 2048, tiles),
         cb(CB.PACKED_CANDIDATES, tt.uint32, 16 * head_dim, 4),
         cb(CB.PACKED_MIDDLE, tt.uint32, 16 * head_dim, quarter),
@@ -71,11 +81,9 @@ def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_
         # The Stage II exchange reuses the first packet after all gathers.
         cb(CB.WRITER_SCRATCH, tt.uint8, 4 * FRONTIER_PACKET_BYTES + 768),
     ]
-    if head_dim != 256:
-        # The append path also reads the two retained planes from GDDR.
-        # Each live gather needs an independent 32 x 128-byte staging area.
-        scratch = 4096 * (3 if retained_dram else 1)
-        cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, scratch))
+    if head_dim == 192:
+        # Only 96-byte low rows may require a separate aligned GDDR read.
+        cbs.append(cb(CB.ROW_SCRATCH, tt.uint32, 4096))
     kernels = []
     for kind, donor in zip(
         ("reader", "compute", "writer"), (old[0], old[1], b["descriptor"].kernels[2])
