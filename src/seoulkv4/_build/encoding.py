@@ -2,6 +2,7 @@
 
 from seoulkv4._spec import dense_pages, middle_page_bytes, page_bytes
 from seoulkv4._build import vector_codec
+from seoulkv4._build.coordinate_max import partial_maxima as _coordinate_max
 from seoulkv4._build.dm import allocate, launch, read_control
 from seoulkv4._build.kmeans import jobs as parallel_jobs
 from seoulkv4._kernels.query_prepare import abi as query_abi
@@ -44,21 +45,6 @@ def row_storage(tt, device, source):
         jobs=parallel_jobs(device, 4 * ((context + 31) // 32)),
     )
     return out
-
-
-def _coordinate_max(tt, keys, context, *, retain=None):
-    """BF16 height reduction uses Blackhole GMPOOL for exact magnitudes."""
-    # Each width tile is independent. Four splits per head expose 128 work
-    # items at 128K. Avoid splitting across head boundaries for ragged inputs.
-    splits = 4 if context >= 128 and context % 128 == 0 else 1
-    rows = tt.reshape(keys, (4, splits, context // splits, keys.shape[-1]))
-    tiles = tt.to_layout(rows, tt.TILE_LAYOUT, pad_value=0)
-    absolute = tt.abs(tiles)
-    maxima = tt.max(absolute, dim=-2, keepdim=True)
-    flat = tt.to_layout(maxima, tt.ROW_MAJOR_LAYOUT)
-    if retain is not None:
-        retain[:] = [rows, tiles, absolute, maxima, flat]
-    return tt.reshape(flat, (4 * splits, keys.shape[-1])), splits
 
 
 SCALE = r"""
@@ -118,19 +104,6 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
     grid = device.compute_with_storage_grid_size()
     shards = min(context, grid.x * grid.y // 4)
     packets = 4 * shards
-    if queue is None:
-        partials, splits = _coordinate_max(tt, k, context)
-    else:
-        splits = 4 if context >= 128 and context % 128 == 0 else 1
-        partials = allocate(tt, device, 4 * splits, dim, tt.bfloat16)
-
-        temporaries = []
-
-        def refresh():
-            maxima, _ = _coordinate_max(tt, k, context, retain=temporaries)
-            tt.copy(maxima, partials)
-
-        queue.add(refresh)
     status = allocate(tt, device, packets, 16, tt.uint32)
 
     work = [
@@ -144,6 +117,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
         for s in range(shards)
     ]
 
+    partials = _coordinate_max(tt, device, k, context, shards, work, queue=queue)
     scales = allocate(tt, device, 4, 256, tt.float32)
     query_scales = allocate(tt, device, *query_abi.SCALE_SHAPE, tt.uint8, l1=True)
     launch(
@@ -156,7 +130,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None):
             partials=2 * dim, scales=1024, query_scales=query_abi.SCALE_PAGE_BYTES
         ),
         scalars=dict(
-            shards=splits,
+            shards=shards,
             dim=dim,
             scale_faces=query_abi.SCALE_FACES_PER_GROUP,
             scale_page_bytes=query_abi.SCALE_PAGE_BYTES,
