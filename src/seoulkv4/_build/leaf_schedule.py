@@ -10,8 +10,14 @@ MAX_ROWS = 8192
 MAX_CENTERS = 64
 
 
+def supports_layer(workers, keys):
+    # The public index checks the retrieval budget. The fixed workspace
+    # imposes an upper limit, and PLACE checks the actual bucket sizes.
+    return workers == WORKERS and 0 < keys <= 131072
+
+
 def eligible(workers, buckets, keys):
-    return workers == WORKERS and buckets == 128 and 65536 <= keys <= 131072
+    return buckets == 128 and supports_layer(workers, keys)
 
 
 # The device planner uses the key offsets for tie-breaking. These increase

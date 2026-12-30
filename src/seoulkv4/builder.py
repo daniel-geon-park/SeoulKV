@@ -59,7 +59,7 @@ class SeoulKV4IndexBuilder:
     def prepare(self, k, v):
         """Allocate and warm with real K/V. The caller may release them on return."""
         from ._build import pipeline
-        from ._build.leaf_schedule import WORKERS
+        from ._build.leaf_schedule import supports_layer
         from ._build.sequence import LayerSequence
 
         self._validate(k, v)
@@ -69,11 +69,8 @@ class SeoulKV4IndexBuilder:
         context = int(k.shape[1])
         zones, nc, probes = _build_options(context, **self._options)
         grid = device.compute_with_storage_grid_size()
-        if (
-            grid.x * grid.y != WORKERS
-            or nc > 32768
-            or not 65536 <= zones.local_begin - zones.sink <= 131072
-        ):
+        keys = zones.local_begin - zones.sink
+        if nc > 32768 or not supports_layer(grid.x * grid.y, keys):
             raise ValueError(
                 "use SeoulKV4Index.build outside the fixed 110-worker profile"
             )

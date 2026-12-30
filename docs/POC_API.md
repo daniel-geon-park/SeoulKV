@@ -168,10 +168,10 @@ class SeoulKV4Index:
   The NPZ format retains the padded scale tiles for compatibility.
   On TTNN inputs the device also generates seeded row IDs, apportions the leaf
   budget, constructs packing maps and reduces validation flags. For the
-  bounded 128K path, TT generates worker ranges and argument records from
-  the bucket counts. Four eligible heads return 1,088 bytes in 13 status
-  reads. An ineligible head can also return full bucket boundaries for
-  general scheduling.
+  bounded path, TT generates worker ranges and argument records from the
+  bucket counts. The reusable builder gathers the 13 status packets into
+  one 1,088-byte transfer. The one-shot builder can also read full bucket
+  boundaries for general scheduling.
   The synchronous build takes no Q.
   The borrowed MeshDevice must remain open until the index is closed.
   Cross-command-queue input dependencies remain the caller's responsibility.
@@ -356,9 +356,14 @@ next run or close. Read back or copy the output before then if needed.
 `SeoulKV4IndexBuilder(device=..., sink=128, local=256, nprobe=256,
 lam=0.0625, seed=0)` borrows an open 110-worker Blackhole MeshDevice.
 Enable the TTNN program cache. Supply interleaved row-major or tiled device
-BF16 K/V with shape `[4, T, D]`. Keep T, D and the device fixed. This profile
-requires 65,536 to 131,072 retrieval tokens after excluding the sink and
-local windows. Use `SeoulKV4Index.build` for other shapes.
+BF16 K/V with shape `[4, T, D]`. Keep T, D and the device fixed. The usual
+index requirements apply. T must be a multiple of four from 6,400 through
+524,288 and the retrieval region must contain at least 2,048 tokens for
+Stage 1.5. The reusable workspace supports up to 131,072 retrieval tokens
+and 32,768 centroids. A 16K context with the default windows has 16,000
+retrieval tokens and uses the same five-batch plan as a 128K context.
+Use `SeoulKV4Index.build` for larger retrieval regions within the index
+limits.
 
 1. Call `builder.build(k0, v0)` to prepare and return the first independent
    index. Alternatively, `builder.prepare(k0, v0)` warms the same programs
@@ -391,13 +396,15 @@ change between calls. Cross-queue synchronization remains caller-managed.
 ## Trace scope
 
 Keep `SeoulKV4Index.build()` outside caller-managed capture. On 110-worker
-Blackhole devices, each head with 128 buckets and 65,536–131,072 retrieval
-keys is checked for a five-batch schedule. Each batch must fit 32 buckets,
-220 centroid groups and the temporary workspace. Each bucket is limited to
-8,192 keys and 2,048 leaves in this path. If all four heads fit, the
-builder retains the four partitions and submits the same 26 programs
-per batch on one ordered queue. Otherwise it schedules heads individually,
-using general eager kernels for oversized buckets.
+Blackhole devices, the planner checks each head with 128 buckets and up
+to 131,072 retrieval keys for a five-batch schedule. Each batch must be
+nonempty and fit 32 buckets, 220 centroid groups and the temporary
+workspace. Each bucket is limited to 8,192 keys and 2,048 leaves in this
+path. Even a short input can miss placement if its keys concentrate in too
+few buckets. If all four heads fit, the one-shot builder retains the four
+partitions and submits the same program sequence per batch on one ordered
+queue. Otherwise it schedules heads individually, using general eager
+kernels for oversized buckets.
 
 The default minimizes single-build latency. Set `SKV4_LEAF_TRACE=1` to
 reduce CPU time spent on submissions. With four eligible heads and at

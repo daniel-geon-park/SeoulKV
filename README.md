@@ -65,10 +65,12 @@ released when the synchronous call returns. The index already owns the
 native buffers for decode.
 Sharded build inputs and multi-board construction are unsupported.
 
-For repeated 128K builds on a single Blackhole device, reuse a
-[`SeoulKV4IndexBuilder`](docs/POC_API.md#reusable-layer-builder).
-The first call prepares the workspace and returns a usable index. Capture is
-optional. The resulting indexes stay valid after closing the builder.
+For repeated builds of the same shape on a 110-worker Blackhole device,
+use a [`SeoulKV4IndexBuilder`](docs/POC_API.md#reusable-layer-builder).
+The workspace supports 2,048 to 131,072 retrieval keys after excluding
+the sink and local windows. The first call prepares the workspace and
+returns a usable index. Capture is optional. The resulting indexes stay
+valid after closing the builder.
 
 ```python
 from seoulkv4 import SeoulKV4IndexBuilder
