@@ -6,7 +6,7 @@ from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
 
 def format_descriptors(tt, index, dtype, page):
     geometry = {}
-    if index in (CB.LOWER_INTERVALS, CB.UPPER_INTERVALS):
+    if index in (CB.QUERY, CB.LOWER_INTERVALS, CB.UPPER_INTERVALS):
         geometry["tile"] = tt.TileDescriptor(height=4, width=32)
     formats = [
         tt.CBFormatDescriptor(

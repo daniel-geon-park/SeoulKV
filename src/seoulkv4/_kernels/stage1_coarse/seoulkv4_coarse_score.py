@@ -12,7 +12,7 @@ from seoulkv4._kernels.common.core_ranges import core_ranges as _ranges
 from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
 from seoulkv4._kernels.stage1_coarse.abi import OPERAND_BATCH
 from seoulkv4._kernels.stage1_coarse.abi import CoarseCB as CB
-from seoulkv4._kernels.stage1_coarse.configuration import consolidate
+from seoulkv4._kernels.stage1_coarse.configuration import consolidate, format_descriptors
 from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 
@@ -145,7 +145,7 @@ def build_cell(
     max_chunks = max(span for _, _, span in shards)
     cores = _ranges(tt, points)
     cb_specs = [
-        (CB.QUERY, tt.bfloat16, 2048, plan.tiles),
+        (CB.QUERY, tt.bfloat16, 256, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat4_b, 576, plan.tiles * OPERAND_BATCH),
         (CB.PACKED_UPPER, tt.uint32, 2048, 2),
         (CB.METADATA, tt.uint8, (max_chunks + 1) * 64, 1),
@@ -162,11 +162,7 @@ def build_cell(
         tt.CBDescriptor(
             total_size=page * count,
             core_ranges=cores,
-            format_descriptors=[
-                tt.CBFormatDescriptor(
-                    buffer_index=index, data_format=dtype, page_size=page
-                )
-            ],
+            format_descriptors=format_descriptors(tt, index, dtype, page),
         )
         for index, dtype, page, count in cb_specs
     ]

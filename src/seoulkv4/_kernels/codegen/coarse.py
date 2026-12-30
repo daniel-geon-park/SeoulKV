@@ -151,9 +151,14 @@ void kernel_main() {
 #endif
 #endif
     cb_reserve_back(SKV4_CB_QUERY, SKV4_TILES);
-    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile)
-        noc_async_read(query.get_noc_addr(tile),
-                       get_write_ptr(SKV4_CB_QUERY) + tile * 2048, 2048);
+    // The shared query keeps its full tile ABI. Gather four BF16 rows
+    // from each top face into two adjacent 4x16 faces in this private CB.
+    for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
+        const uint64_t src = query.get_noc_addr(tile);
+        const uint32_t dst = get_write_ptr(SKV4_CB_QUERY) + tile * 256;
+        noc_async_read(src, dst, 128);
+        noc_async_read(src + 512, dst + 128, 128);
+    }
     noc_async_read_barrier();
     cb_push_back(SKV4_CB_NORMS, pages);
     cb_push_back(SKV4_CB_METADATA, 1);
