@@ -1,5 +1,7 @@
 """TT dataflow primitives for exact key planes, FP8 records and scale tiles."""
 
+from math import prod
+
 from seoulkv4._spec import dense_pages, middle_page_bytes, page_bytes
 from seoulkv4._build import vector_codec
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import PREFIX_BLOCK_ROWS
@@ -17,6 +19,7 @@ constexpr uint32_t fh = get_compile_time_arg_val(BUILD_CT_FACE_H);
 constexpr uint32_t fw = get_compile_time_arg_val(BUILD_CT_FACE_W);
 constexpr uint32_t pitch = get_compile_time_arg_val(BUILD_CT_TILES_PER_ROW);
 constexpr uint32_t stride = get_compile_time_arg_val(BUILD_CT_TILES_PER_HEAD);
+constexpr uint32_t rows_per_page = get_compile_time_arg_val(BUILD_CT_ROWS_PER_PAGE);
 constexpr bool swap_faces = get_compile_time_arg_val(BUILD_CT_SWAP_FACES);
 constexpr bool transpose = get_compile_time_arg_val(BUILD_CT_TRANSPOSE);
 constexpr uint32_t blocks = (context + height - 1) / height;
@@ -41,30 +44,33 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_
             const uint32_t pos = transpose ? (d % fw) * fh + r % fh : (r % fh) * fw + d % fw;
             rows[r * 256 + d] = tiles[(d / width) * (slot / 2) + face * fh * fw + pos];
         }
-        noc_async_write(base + 16384 + r * 512, output.get_noc_addr(head * context + first + r), dim * 2);
+        const uint32_t row = head * context + first + r;
+        const auto dst = output.get_noc_addr(row / rows_per_page) + (row % rows_per_page) * dim * 2;
+        noc_async_write(base + 16384 + r * 512, dst, dim * 2);
     }
     noc_async_write_barrier();
 }
 """
 
 
-def row_storage(tt, device, source):
-    """Reorder BF16 words without PACK's signed-zero canonicalization."""
+def untilize_into(tt, device, source, out, *, defer_sync=False):
+    """Copy BF16 tile words into K/V rows or the four persistent Q pages."""
     context, dim = tuple(source.shape)[-2:]
-    if source.layout == tt.ROW_MAJOR_LAYOUT:
-        return tt.reshape(source, (4 * context, dim))
+    heads = prod(tuple(source.shape)[:-2])
+    page_words = int(out.shape[-1])
+    if page_words % dim or prod(tuple(out.shape)) != heads * context * dim:
+        raise ValueError("destination must hold whole BF16 input rows")
     tile = source.tile
     height, width = tile.tile_shape
     face_h, face_w = tile.face_shape
     padded_rows, padded_cols = tuple(source.padded_shape)[-2:]
     pitch = padded_cols // width
-    out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
     launch(
         tt,
         device,
         UNTILE,
         dict(source=source, output=out),
-        pages=dict(source=2 * height * width, output=dim * 2),
+        pages=dict(source=2 * height * width, output=page_words * 2),
         scalars=dict(
             context=context,
             dim=dim,
@@ -74,11 +80,22 @@ def row_storage(tt, device, source):
             face_w=face_w,
             tiles_per_row=pitch,
             tiles_per_head=pitch * (padded_rows // height),
+            rows_per_page=page_words // dim,
             swap_faces=int(tile.transpose_of_faces),
             transpose=int(tile.transpose_within_face),
         ),
-        jobs=parallel_jobs(device, 4 * ((context + height - 1) // height)),
+        jobs=parallel_jobs(device, heads * ((context + height - 1) // height)),
+        defer_sync=defer_sync,
     )
+
+
+def row_storage(tt, device, source):
+    """Reorder BF16 words without PACK's signed-zero canonicalization."""
+    context, dim = tuple(source.shape)[-2:]
+    if source.layout == tt.ROW_MAJOR_LAYOUT:
+        return tt.reshape(source, (4 * context, dim))
+    out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
+    untilize_into(tt, device, source, out)
     return out
 
 

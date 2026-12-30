@@ -314,13 +314,13 @@ initialization data. Keep it outside trace capture and latency measurements.
 **Later calls.** Each `run(q)` writes Q into the same GDDR buffer and enqueues
 `query_prepare_coarse → fine → stage15 → refinement_attention`. It reuses the
 device workspace and returns without reading back the result or synchronizing
-the device. CPU Q uses one host upload. Device Q uses device-side layout/sharding
-conversion as needed, reshape into four 2-KiB pages, and a device-to-device copy
-into that stable buffer. There is no Q readback or host upload for device inputs.
+the device. CPU Q uses one host upload. Device Q is copied into four stable
+pages of `8 * D` bytes each. For transposed or nonstandard tiles, a device
+kernel reads the original tile and shard layout directly into these pages.
+There is no Q readback or host upload for device inputs.
 `metadata()["query_binding"]` reports the current binding source and host payload.
-Device layout/copy operations are additional to the four retrieval programs;
-no performance equivalence with CPU binding is implied. Call `synchronize()`
-to wait for the work to finish.
+Device layout and copy operations run in addition to the four retrieval
+programs. Call `synchronize()` to wait for the work to finish.
 
 **Inspection.** `metadata()` returns host-side information such as the index
 configuration and program list without a device readback. With `debug=True`,

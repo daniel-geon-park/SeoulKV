@@ -378,9 +378,23 @@ def bind(tt, state, q):
         return
 
     validate_device_query(tt, q, device=state["raw"].device(), head_dim=head_dim)
+    # Keep the accessor's four 8*D-byte pages stable across layouts and traces.
+    if q.layout == tt.TILE_LAYOUT:
+        tile = q.tile
+        if (
+            tuple(tile.tile_shape) != (32, 32)
+            or tile.transpose_of_faces
+            or tile.transpose_within_face
+        ):
+            # v0.77 to_layout assumes normal 32x32 faces. Unsharding first
+            # can also discard the tile metadata, so use the original accessor.
+            from seoulkv4._build.encoding import untilize_into
+
+            untilize_into(tt, q.device(), q, state["raw"], defer_sync=True)
+            state["device_query_buffers"] = (q,)
+            state["binding_source"] = "device"
+            return
     source = q
-    # TTNN handles untilizing/unpadding and sharded-to-interleaved conversion
-    # entirely on the device. Keep our accessor's four 8*D-byte pages unchanged.
     buffers = [q]
     if tt.is_sharded(source):
         source = tt.to_memory_config(source, tt.DRAM_MEMORY_CONFIG)
