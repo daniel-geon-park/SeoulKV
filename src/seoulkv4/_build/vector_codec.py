@@ -10,6 +10,8 @@ class CodecCB(IntEnum):
     PARAMETERS = 2
     INPUT = 3
     OUTPUT = 4
+    READY = 5
+    DONE = 6
 
 
 def buffers(tt):
@@ -21,6 +23,8 @@ def buffers(tt):
         # Publish one quartet at a time. A second pending pair of pages
         # dropped the last 128 V bytes intermittently on Blackhole v0.77.
         (CodecCB.OUTPUT, tt.uint32, 4096, 2),
+        (CodecCB.READY, tt.uint32, 64, 1),
+        (CodecCB.DONE, tt.uint32, 64, 1),
     ]
 
 
@@ -41,50 +45,10 @@ const uint32_t context = get_compile_time_arg_val(BUILD_CT_CONTEXT);
 const uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 const uint32_t r1 = get_compile_time_arg_val(BUILD_CT_R1);
 const uint32_t head = get_arg_val<uint32_t>(BUILD_RT_HEAD);
-const uint32_t shard = get_arg_val<uint32_t>(BUILD_RT_SHARD);
+[[maybe_unused]] const uint32_t shard = get_arg_val<uint32_t>(BUILD_RT_SHARD);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-#if BUILD_SCRATCH == CODEC_READER
-noc_async_read(scales.get_noc_addr(head), base, 1024);
-noc_async_read_barrier();
-auto scale = reinterpret_cast<volatile tt_l1_ptr float*>(base);
-cb_reserve_back(SKV4_CB_PARAMETERS, 1);
-auto params = reinterpret_cast<volatile tt_l1_ptr float*>(get_write_ptr(SKV4_CB_PARAMETERS));
-for (uint32_t d = 0; d < 256; ++d) {
-    // Lane g consumes coordinates 4*g + {0,1,2,3}. SFPU vector addresses
-    // alternate even and odd columns of the same four 16-word face rows.
-    const uint32_t g = d / 4;
-    const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8)
-                       + 64 * ((d / 2) % 2) + d % 2;
-    const float a = scale[d];
-    // If 2*a overflows, the original divide returns zero or NaN (code zero).
-    const bool overflow = a >= 0x1p127f;
-    const float step = overflow ? 0.f : a / 128.f;
-    params[pos] = overflow ? 0.f : a;
-    params[256 + pos] = step;
-    params[512 + pos] = overflow ? 0.f : 1.f / step;
-}
-cb_push_back(SKV4_CB_PARAMETERS, 1);
-
-for (uint32_t start = first; start < last; start += 4) {
-    const uint32_t count = last - start < 4 ? last - start : 4;
-    cb_reserve_back(SKV4_CB_INPUT, 1);
-    const uint32_t ptr = get_write_ptr(SKV4_CB_INPUT);
-    for (uint32_t j = 0; j < count; ++j) {
-        const uint32_t row = head * context + start + j;
-        noc_async_read(keys.get_noc_addr(row), ptr + j*1024, 2*dim);
-        noc_async_read(values.get_noc_addr(row), ptr + j*1024 + 512, 2*dim);
-        if constexpr (dim < 256) {
-            // Internal SFPU tiles and Lloyd scratch have a fixed width.
-            auto buf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr + j*1024);
-            for (uint32_t t = dim/2; t < 128; ++t) buf[t] = buf[t+128] = 0;
-        }
-    }
-    noc_async_read_barrier();
-    cb_push_back(SKV4_CB_INPUT, 1);
-}
-#else
 // The four interleaved BF16 destinations have the same page stride.
 static_assert(BUILD_RT_NORMALIZED3 == BUILD_RT_NORMALIZED0 + 3);
 const auto normalized = TensorAccessor(normalized0_args,
@@ -93,25 +57,10 @@ static_assert(BUILD_RT_PREFIX3 == BUILD_RT_PREFIX0 + 3);
 constexpr uint32_t block = get_compile_time_arg_val(BUILD_CT_BLOCK_ROWS);
 const auto prefix = TensorAccessor(prefix0_args,
     get_arg_val<uint32_t>(BUILD_RT_PREFIX0 + head), block*plane);
-// Padding belongs only to the first shard. Each live token is written
-// by its owner, even when a page straddles two workers.
-if (!first) {
-    if (r0 % block)
-        noc_async_write(MEM_ZEROS_BASE, prefix.get_noc_addr(0), (r0%block)*plane);
-    if (r1 % block) {
-        const uint32_t tail = (r1%block)*plane;
-        noc_async_write(MEM_ZEROS_BASE + tail%64,
-                        prefix.get_noc_addr(r1/block-r0/block) + tail, block*plane-tail);
-    }
-}
-// The writer drains each quartet independently. Keep all four output
-// records live until one write barrier frees their staging space.
+// Each RISC owns two disjoint slots and waits for its own writes.
 uint32_t invalid = 0;
-for (uint32_t start = first; start < last; start += 4) {
-    const uint32_t count = last - start < 4 ? last - start : 4;
-    cb_wait_front(SKV4_CB_OUTPUT, 2);
-    const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
-    for (uint32_t j = 0; j < count; ++j) {
+auto publish = [&](uint32_t start, uint32_t output, uint32_t begin, uint32_t count) {
+    for (uint32_t j = begin; j < count; ++j) {
         const uint32_t i = start + j;
         const uint32_t offset = (i%block)*plane;
         const uint32_t row_base = base + j*CODEC_STAGING_BYTES + 64;
@@ -161,6 +110,86 @@ for (uint32_t start = first; start < last; start += 4) {
         }
     }
     noc_async_write_barrier();
+};
+#if BUILD_SCRATCH == CODEC_READER
+noc_async_read(scales.get_noc_addr(head), base, 1024);
+noc_async_read_barrier();
+auto scale = reinterpret_cast<volatile tt_l1_ptr float*>(base);
+cb_reserve_back(SKV4_CB_PARAMETERS, 1);
+auto params = reinterpret_cast<volatile tt_l1_ptr float*>(get_write_ptr(SKV4_CB_PARAMETERS));
+for (uint32_t d = 0; d < 256; ++d) {
+    // Lane g consumes coordinates 4*g + {0,1,2,3}. SFPU vector addresses
+    // alternate even and odd columns of the same four 16-word face rows.
+    const uint32_t g = d / 4;
+    const uint32_t pos = (g / 32) * 128 + ((g % 32) / 8) * 16 + 2 * (g % 8)
+                       + 64 * ((d / 2) % 2) + d % 2;
+    const float a = scale[d];
+    // If 2*a overflows, the original divide returns zero or NaN (code zero).
+    const bool overflow = a >= 0x1p127f;
+    const float step = overflow ? 0.f : a / 128.f;
+    params[pos] = overflow ? 0.f : a;
+    params[256 + pos] = step;
+    params[512 + pos] = overflow ? 0.f : 1.f / step;
+}
+cb_push_back(SKV4_CB_PARAMETERS, 1);
+
+// The reader can stage the following quartet before publishing the
+// second half of the current output. Only BRISC owns the output CB.
+auto complete = [&](uint32_t start) {
+    cb_wait_front(SKV4_CB_READY, 1);
+    const uint32_t packed = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_READY));
+    const uint32_t count = last - start < 4 ? last - start : 4;
+    publish(start, packed, 2, count);
+    cb_pop_front(SKV4_CB_READY, 1);
+    cb_reserve_back(SKV4_CB_DONE, 1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DONE)) = invalid;
+    cb_push_back(SKV4_CB_DONE, 1);
+};
+uint32_t previous = first;
+for (uint32_t start = first; start < last; start += 4) {
+    const uint32_t count = last - start < 4 ? last - start : 4;
+    cb_reserve_back(SKV4_CB_INPUT, 1);
+    const uint32_t ptr = get_write_ptr(SKV4_CB_INPUT);
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t row = head * context + start + j;
+        noc_async_read(keys.get_noc_addr(row), ptr + j*1024, 2*dim);
+        noc_async_read(values.get_noc_addr(row), ptr + j*1024 + 512, 2*dim);
+        if constexpr (dim < 256) {
+            // Internal SFPU tiles and Lloyd scratch have a fixed width.
+            auto buf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr + j*1024);
+            for (uint32_t t = dim/2; t < 128; ++t) buf[t] = buf[t+128] = 0;
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(SKV4_CB_INPUT, 1);
+    if (start != first) complete(previous);
+    previous = start;
+}
+if (first < last) complete(previous);
+#else
+// Padding belongs only to the first shard. Each live token is written
+// by its owner, even when a page straddles two workers.
+if (!first) {
+    if (r0 % block)
+        noc_async_write(MEM_ZEROS_BASE, prefix.get_noc_addr(0), (r0%block)*plane);
+    if (r1 % block) {
+        const uint32_t tail = (r1%block)*plane;
+        noc_async_write(MEM_ZEROS_BASE + tail%64,
+                        prefix.get_noc_addr(r1/block-r0/block) + tail, block*plane-tail);
+    }
+}
+for (uint32_t start = first; start < last; start += 4) {
+    const uint32_t count = last - start < 2 ? last - start : 2;
+    cb_wait_front(SKV4_CB_OUTPUT, 2);
+    const uint32_t output = get_read_ptr(SKV4_CB_OUTPUT);
+    cb_reserve_back(SKV4_CB_READY, 1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_READY)) = output;
+    cb_push_back(SKV4_CB_READY, 1);
+    publish(start, output, 0, count);
+    // No output page may be reused until both NoC writes have drained.
+    cb_wait_front(SKV4_CB_DONE, 1);
+    invalid |= *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_DONE));
+    cb_pop_front(SKV4_CB_DONE, 1);
     cb_pop_front(SKV4_CB_OUTPUT, 2);
 }
 auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
