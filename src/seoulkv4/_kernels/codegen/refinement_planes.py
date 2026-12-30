@@ -107,12 +107,26 @@ LOW_NIBBLE = r"""
 namespace ckernel::sfpu {
 // Same low-nibble fields as union_expand<false>, with column-major
 // face addresses in Dst. The Q permutation and BF16 operand stay fixed.
-template<uint32_t FIRST>
 inline void dense_low() {
+#if SKV4_TILES == 8
+    // The source faces are column-major. Bring the two off-diagonal
+    // faces into output order before reusing Dst0 for the eighth tile.
+    #pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        const sfpi::vUInt a = sfpi::dst_reg[8+i].mode<sfpi::DataLayout::U32>();
+        const sfpi::vUInt b = sfpi::dst_reg[16+i].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[8+i].mode<sfpi::DataLayout::U32>() = b;
+        sfpi::dst_reg[16+i].mode<sfpi::DataLayout::U32>() = a;
+    }
+#endif
     #pragma GCC unroll 2
     for (int fr = 0; fr < 2; ++fr) {
         #pragma GCC unroll 8
         for (int v = 0; v < 8; ++v) {
+#if SKV4_TILES == 8
+            sfpi::vUInt left = sfpi::dst_reg[fr*16+v].mode<sfpi::DataLayout::U32>();
+            sfpi::vUInt right = sfpi::dst_reg[fr*16+8+v].mode<sfpi::DataLayout::U32>();
+#else
             sfpi::vUInt left = sfpi::dst_reg[fr*8+v].mode<sfpi::DataLayout::U32>();
 #if SKV4_TILES == 4
             sfpi::vUInt right = sfpi::shft(left, -16);
@@ -128,13 +142,14 @@ inline void dense_low() {
                 right = b | sfpi::shft(a, 8);
             } v_endif;
 #endif
-            #pragma GCC unroll 6
-            for (int t = 0; t < SKV4_EXPAND_TILES; ++t) {
+#endif
+            #pragma GCC unroll 8
+            for (int t = 0; t < SKV4_TILES; ++t) {
                 #pragma GCC unroll 2
                 for (int fc = 0; fc < 2; ++fc) {
-                    sfpi::vUInt bits = sfpi::shft(fc ? right : left, 19 - 4*(int(FIRST)+t))
+                    sfpi::vUInt bits = sfpi::shft(fc ? right : left, 19 - 4*t)
                                      & 0x00780000u;
-                    sfpi::dst_reg[(1+t)*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
+                    sfpi::dst_reg[((1+t)&7)*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
                         sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 47.0f;
                 }
             }
@@ -144,24 +159,18 @@ inline void dense_low() {
 }
 #endif
 
-template<uint32_t FIRST>
-inline void expand_low_batch() {
+inline void expand_low() {
     constexpr uint32_t out = SKV4_CB_DECODED_KEYS;
-    cb_reserve_back(out, SKV4_EXPAND_TILES);
+    cb_reserve_back(out, SKV4_TILES);
     tile_regs_acquire();
     dense_to_dst<true, SKV4_CB_PACKED_CANDIDATES>(1);
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,dense_low,
-                         (FIRST),0,VectorMode::None));
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+        dense_low,0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
-    for (uint32_t t = 0; t < SKV4_EXPAND_TILES; ++t) pack_tile(1+t,out);
+    #pragma GCC unroll 8
+    for (uint32_t t = 0; t < SKV4_TILES; ++t) pack_tile((1+t)&7u,out);
     tile_regs_release();
-    cb_push_back(out, SKV4_EXPAND_TILES);
-}
-
-inline void expand_low() {
-    expand_low_batch<0>();
-    if constexpr (SKV4_TILES > SKV4_EXPAND_TILES)
-        expand_low_batch<SKV4_EXPAND_TILES>();
+    cb_push_back(out, SKV4_TILES);
 }
 """

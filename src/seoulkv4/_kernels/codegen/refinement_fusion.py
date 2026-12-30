@@ -381,13 +381,13 @@ void kernel_main() {
         copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODE_SCRATCH,SKV4_CB_PACKED_MIDDLE);
         pack_reconfig_data_format(SKV4_CB_DECODE_SCRATCH);
         expand_high<SKV4_CB_PACKED_MIDDLE, SKV4_CB_DECODE_SCRATCH>(c);
-        reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
+        reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
         matmul_init(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,1);
         cb_wait_front(SKV4_CB_DECODE_SCRATCH,SKV4_TILES);
         tile_regs_acquire();
         if(c==0) {
             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,s16_clear_score,0,VectorMode::None));
-            reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
+            reconfig_data_format<SrcOrder::Reverse>(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
         }
         for(uint32_t k=0;k<SKV4_TILES;++k) matmul_tiles(SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH,k,k,0);
         tile_regs_commit(); tile_regs_wait();
@@ -544,16 +544,6 @@ void kernel_main() {
     const uint32_t final_ids = scratch + 4 * LIST_BYTES;
     cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
     const uint32_t staged = get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
-    cb_wait_front(SKV4_CB_PARTIAL_CACHE, 4 * QUARTER_CHUNKS);
-    if (count) {
-        // Disjoint quarters of one fixed local array. The source already
-        // owns its slice. Share it with the other readers on the shard row.
-        const uint32_t src = get_read_ptr(SKV4_CB_PARTIAL_CACHE) + first * 512;
-        const uint32_t x0 = noc_index == 0 ? row_x : row_x + 3;
-        const uint32_t x1 = noc_index == 0 ? row_x + 3 : row_x;
-        const auto dst = get_noc_multicast_addr(x0, row_y, x1, row_y, src);
-        noc_async_write_multicast(src, dst, count * 512, 3);
-    }
     cb_reserve_back(SKV4_CB_SELECTOR_INPUT,1);
     const uint32_t row=get_write_ptr(SKV4_CB_SELECTOR_INPUT);
     if(count) for(uint32_t h=0;h<4;++h)
@@ -572,6 +562,19 @@ void kernel_main() {
         cb_push_back(SKV4_CB_TOPK_SECOND_INPUT,1);
     }
     cb_push_back(SKV4_CB_SELECTOR_INPUT,1);
+    // Overlap the FP32 multicast with local TopK. The write barrier
+    // before STAGE16_FRONTIERS_READY also fences these disjoint slices.
+    // Each union reader waits for the four downstream head decisions.
+    cb_wait_front(SKV4_CB_PARTIAL_CACHE, 4 * QUARTER_CHUNKS);
+    if (count) {
+        // Disjoint quarters of one fixed local array. The source already
+        // owns its slice. Share it with the other readers on the shard row.
+        const uint32_t src = get_read_ptr(SKV4_CB_PARTIAL_CACHE) + first * 512;
+        const uint32_t x0 = noc_index == 0 ? row_x : row_x + 3;
+        const uint32_t x1 = noc_index == 0 ? row_x + 3 : row_x;
+        const auto dst = get_noc_multicast_addr(x0, row_y, x1, row_y, src);
+        noc_async_write_multicast(src, dst, count * 512, 3);
+    }
     // Early II query copy is independent of the integer local TopK.
     cb_reserve_back(SKV4_CB_STAGE2_QUERY,SKV4_TILES);
     // The saved accumulator already contains the first eight-tile operand.

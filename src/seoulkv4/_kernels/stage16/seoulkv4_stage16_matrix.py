@@ -28,8 +28,9 @@ inline void s16_clear_score() {
     for(uint32_t i=0;i<32;++i)
         sfpi::dst_reg[i].mode<sfpi::DataLayout::F32>()=sfpi::vFloat(0.0f);
 }
-template <uint32_t FIRST>
 inline void s16_expand_four_planes() {
+    // Both words of this vector are resident before any writes to Dst0.
+    // At D256 tile seven overwrites only this consumed input pair.
     #pragma GCC unroll 2
     for(uint32_t face_row=0;face_row<2;++face_row) {
         #pragma GCC unroll 8
@@ -44,17 +45,17 @@ inline void s16_expand_four_planes() {
             const sfpi::vUInt fields = 0x33333333u;
             const sfpi::vUInt even = sfpi::shft(packed_upper & fields, 2) | (packed & fields);
             const sfpi::vUInt odd = (packed_upper & ~fields) | (sfpi::shft(packed, -2) & fields);
-            #pragma GCC unroll 6
-            for(uint32_t plane=0;plane<SKV4_EXPAND_TILES;++plane) {
+            #pragma GCC unroll 8
+            for(uint32_t plane=0;plane<SKV4_TILES;++plane) {
             #pragma GCC unroll 2
             for(uint32_t half=0;half<2;++half) {
                 // 0x42000000 encodes 32. Each of the four nibble bits
                 // contributes to a mantissa with unit 2: (32 + 2*c) - 47.
                 const sfpi::vUInt word = half ? odd : even;
                 const sfpi::vUInt mantissa =
-                    sfpi::shft(word, 19 - int(4 * (FIRST + plane))) & 0x00780000u;
+                    sfpi::shft(word, 19 - int(4 * plane)) & 0x00780000u;
                 sfpi::vFloat val = sfpi::as<sfpi::vFloat>(mantissa | 0x42000000u) - 47.0f;
-                sfpi::dst_reg[(plane+1)*32+face_row*16+half*8+v]
+                sfpi::dst_reg[((plane+1)&7u)*32+face_row*16+half*8+v]
                     .mode<sfpi::DataLayout::F32>()=val;
             }
             }
@@ -64,27 +65,20 @@ inline void s16_expand_four_planes() {
 }
 #endif
 
-template <uint32_t INPUT, uint32_t OUTPUT, uint32_t FIRST>
-inline void expand_high_batch(uint32_t tile_index) {
-    constexpr uint32_t live = SKV4_EXPAND_TILES;
+template <uint32_t INPUT, uint32_t OUTPUT>
+inline void expand_high(uint32_t tile_index) {
+    constexpr uint32_t live = SKV4_TILES;
     cb_reserve_back(OUTPUT,live);
     tile_regs_acquire();
     dense_to_dst<false, INPUT>(tile_index);
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE,DST_ACCUM_MODE,s16_expand_four_planes,
-        (FIRST),0,VectorMode::None));
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+        s16_expand_four_planes,0,VectorMode::None));
     tile_regs_commit();
     tile_regs_wait();
-    #pragma GCC unroll 6
-    for (uint32_t i = 0; i < live; ++i) pack_tile(1+i,OUTPUT);
+    #pragma GCC unroll 8
+    for (uint32_t i = 0; i < live; ++i) pack_tile((1+i)&7u,OUTPUT);
     tile_regs_release();
     cb_push_back(OUTPUT,live);
-}
-
-template <uint32_t INPUT, uint32_t OUTPUT>
-inline void expand_high(uint32_t tile_index) {
-    expand_high_batch<INPUT, OUTPUT, 0>(tile_index);
-    if constexpr (SKV4_TILES > SKV4_EXPAND_TILES)
-        expand_high_batch<INPUT, OUTPUT, SKV4_EXPAND_TILES>(tile_index);
 }
 
 """
