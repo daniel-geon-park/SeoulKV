@@ -8,11 +8,16 @@ from seoulkv4._kernels.common.cb_layout import cpp_defines
 class FoldCB(IntEnum):
     PARTIALS = 2
     TOTAL = 3
+    RECIPROCAL = 4
 
 
 def buffers(tt):
     # One tile carries four 256-coordinate partials. Raw bits preserve FP32.
-    return ((FoldCB.PARTIALS, tt.uint32, 4096, 8), (FoldCB.TOTAL, tt.float32, 4096, 1))
+    return (
+        (FoldCB.PARTIALS, tt.uint32, 4096, 8),
+        (FoldCB.TOTAL, tt.float32, 4096, 1),
+        (FoldCB.RECIPROCAL, tt.uint32, 4096, 1),
+    )
 
 
 HEADER = cpp_defines(FoldCB)
@@ -43,21 +48,23 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
         cb_push_back(in, 1);
         for (uint32_t j = 0; j < live; ++j) n += cnt[j*16];
     }
+    // Pass the same rounded reciprocal used by the scalar implementation.
+    FloatWord reciprocal;
+    reciprocal.f = n ? 1.f / float(n) : 0.f;
+    cb_reserve_back(SKV4_CB_RECIPROCAL, 1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_RECIPROCAL)) = reciprocal.u;
+    cb_push_back(SKV4_CB_RECIPROCAL, 1);
     cb_wait_front(out, 1);
     if (!n) {
         noc_async_read(previous.get_noc_addr(cfirst+c), output_row, 2*SKV4_DIM);
         noc_async_read_barrier();
     } else {
-        auto sum = reinterpret_cast<volatile tt_l1_ptr float*>(get_read_ptr(out));
-        float norm = 0;
-        for (uint32_t d = 0; d < SKV4_DIM; ++d) {
-            sum[d] /= float(n);
-            norm += sum[d] * sum[d];
-        }
+        auto mean = reinterpret_cast<const volatile tt_l1_ptr float*>(get_read_ptr(out));
+        const float norm = mean[256];
         FloatWord epsilon;
         epsilon.u = get_compile_time_arg_val(BUILD_CT_EPSILON_BITS);
         float inv = invnorm(norm, epsilon.f);
-        for (uint32_t d = 0; d < SKV4_DIM; ++d) row[d] = to_bf16(sum[d]*inv);
+        for (uint32_t d = 0; d < SKV4_DIM; ++d) row[d] = to_bf16(mean[d]*inv);
     }
     cb_pop_front(out, 1);
     noc_async_write(output_row, output.get_noc_addr(cfirst+c), 2*SKV4_DIM);
@@ -89,6 +96,44 @@ inline void fold_partials(uint32_t first, uint32_t live) {
         sfpi::dst_reg[32+i] = acc;
     }
 }
+
+// The first face of tile 1 contains one complete FP32 sum. Reuse tile 0
+// for the squares and send the mean and its squared norm in the same PACK.
+inline void mean_and_norm(uint32_t reciprocal) {
+    const sfpi::vFloat scale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(reciprocal));
+    #pragma GCC unroll 8
+    for (uint32_t j = 0; j < SKV4_TILES; ++j) {
+        sfpi::vFloat x = sfpi::dst_reg[32+j];
+        sfpi::vFloat mean = x * scale;
+        sfpi::dst_reg[32+j] = mean;
+        sfpi::dst_reg[40+j] = mean * mean;
+    }
+    // SFPTRANSP also permutes L4..L7. Finish using the broadcast scale
+    // before the first transpose, even though only L0..L3 hold the row.
+    #pragma GCC unroll 8
+    for (uint32_t j = 0; j < SKV4_TILES; ++j) {
+        sfpi::vFloat a = sfpi::dst_reg[40+j], b = 0.f, c = 0.f, d = 0.f;
+        sfpi::subvec_transp(a, b, c, d);
+        const uint32_t base = (j/2)*8 + (j&1);
+        sfpi::dst_reg[base] = a;
+        sfpi::dst_reg[base+2] = b;
+        sfpi::dst_reg[base+4] = c;
+        sfpi::dst_reg[base+6] = d;
+    }
+    // Lane zero must see each coordinate in ascending order. Round the
+    // square before the addition, as in the former RISC loop.
+    sfpi::vFloat norm = 0.f;
+    for (uint32_t row = 0; row < 2*SKV4_TILES; ++row) {
+        sfpi::vFloat even = sfpi::dst_reg[2*row], odd = sfpi::dst_reg[2*row+1];
+        #pragma GCC unroll 8
+        for (uint32_t i = 0; i < 8; ++i) {
+            norm = norm + even;
+            norm = norm + odd;
+            norm = sfpi::subvec_shflror1(norm);
+        }
+    }
+    sfpi::dst_reg[40] = norm;
+}
 }
 #endif
 
@@ -108,6 +153,11 @@ void kernel_main() {
                 fold_partials, 0, VectorMode::None, w == 0, workers - w));
             cb_pop_front(in, 1);
         }
+        cb_wait_front(SKV4_CB_RECIPROCAL, 1);
+        [[maybe_unused]] const uint32_t scale = read_tile_value(SKV4_CB_RECIPROCAL, 0, 0);
+        cb_pop_front(SKV4_CB_RECIPROCAL, 1);
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
+            mean_and_norm, 0, VectorMode::None, scale));
         tile_regs_commit();
         cb_reserve_back(out, 1);
         tile_regs_wait();
