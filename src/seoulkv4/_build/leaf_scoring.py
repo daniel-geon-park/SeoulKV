@@ -106,37 +106,37 @@ inline void mask_tail(uint32_t live) {
     }
 }
 
-// A subvector holds the eight even (or odd) columns of one key.
-// Compare both the score and the original ID as rotations change tie order.
-template <uint32_t distance>
-inline __attribute__((always_inline)) void reduce_row(uint32_t i) {
-    sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
-    sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
-    sfpi::vUInt b = sfpi::dst_reg[64+i+(distance == 0)].mode<sfpi::DataLayout::U32>();
-    sfpi::vUInt bi = sfpi::dst_reg[72+i+(distance == 0)].mode<sfpi::DataLayout::U32>();
-    #pragma GCC unroll 4
-    for (uint32_t j = 0; j < distance; ++j) {
-        b = sfpi::subvec_shflror1(b);
-        bi = sfpi::subvec_shflror1(bi);
+// Broadcast a maximum score or a minimum unsigned centroid ID within
+// the eight lanes of one row. SFPSWAP compares the raw sign-magnitude
+// words, so positive, zero-extended 16-bit IDs keep their integer order.
+template <bool score>
+inline __attribute__((always_inline)) sfpi::vUInt reduce_lanes(sfpi::vUInt x, sfpi::vUInt y) {
+    sfpi::vFloat a = sfpi::as<sfpi::vFloat>(x);
+    sfpi::vFloat b = sfpi::as<sfpi::vFloat>(y);
+    a = score ? sfpi::max(a, b) : sfpi::min(a, b);
+    #pragma GCC unroll 3
+    for (uint32_t step = 0; step < 3; ++step) {
+        b = a;
+        #pragma GCC unroll 4
+        for (uint32_t j = 0; j < (1u << step); ++j)
+            b = sfpi::subvec_shflror1(b);
+        a = score ? sfpi::max(a, b) : sfpi::min(a, b);
     }
-    const sfpi::vUInt best = maximum(a, b);
-    v_if (best != a) {
-        ai = bi;
-    } v_elseif ((a == b) && (bi < ai)) {
-        ai = bi;
-    } v_endif;
-    sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = best;
-    sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
+    return sfpi::as<sfpi::vUInt>(a);
 }
 
-// Tile 2 holds the best raw score and its band offset per lane.
-// Tile 3 holds the second-best pair only during spill-2 assignment.
-// SFPI 7.71 needs constant Dst addresses in these predicated operations.
+// Tile 2 holds the best score and ID in each lane. First find the row
+// maximum without moving IDs. Only lanes tied at that maximum participate
+// in the second reduction. Tile 3 retains the spill-2 runners-up.
 inline __attribute__((always_inline)) void merge_row(uint32_t i) {
-    reduce_row<0>(i);
-    reduce_row<1>(i);
-    reduce_row<2>(i);
-    reduce_row<4>(i);
+    const sfpi::vUInt a = sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>();
+    const sfpi::vUInt b = sfpi::dst_reg[65+i].mode<sfpi::DataLayout::U32>();
+    const sfpi::vUInt best = reduce_lanes<true>(a, b);
+    sfpi::vUInt ai = sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>();
+    sfpi::vUInt bi = sfpi::dst_reg[73+i].mode<sfpi::DataLayout::U32>();
+    v_if (best != a) { ai = 0xffffu; } v_endif;
+    v_if (best != b) { bi = 0xffffu; } v_endif;
+    sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = reduce_lanes<false>(ai, bi);
 }
 
 inline __attribute__((always_inline)) void finish_row(uint32_t i) {
