@@ -122,7 +122,8 @@ load a separate copy for another device.
 including row-major/tile and interleaved/sharded layouts. The first call can
 already use device Q. Device input is normalized and copied to the stable Q
 buffer entirely on the device; it is never read back or re-uploaded through
-PyTorch. This is a device-to-device copy, not zero-copy binding.
+PyTorch. Supply finite Q values. A nonfinite CPU input fails before dispatch.
+Device Q errors surface during initialization or at the next synchronization.
 
 Subsequent `run(q)` calls bind Q and enqueue work on the device. Use
 `synchronize()` to wait, or `to_torch()` to wait and read back. The four

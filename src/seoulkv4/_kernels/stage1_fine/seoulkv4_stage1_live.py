@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from seoulkv4.config import STAGE16_PER_HEAD
+from seoulkv4._kernels.common.query_metadata import check_query_errors
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import encounter_union
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import (
     build_all as build_coarse,
@@ -219,6 +220,7 @@ def verify_initial(tt, state, stage15):
     """Verify the initialization query before any per-run Q replacement."""
     packet = tt.to_torch(stage15["cluster_ingest"]["counts"]).reshape(4, 16).long()
     if (packet[:, 1] != 0).any():
+        check_query_errors(packet[:, :2].tolist())
         raise RuntimeError(f"Stage1.5 ingestion failed: {packet[:, :2].tolist()}")
     state["counts"] = packet[:, 0].tolist()
     stage15["cluster_ingest_status"] = packet.tolist()

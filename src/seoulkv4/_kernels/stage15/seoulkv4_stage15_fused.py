@@ -105,6 +105,7 @@ def build_stage15(
     posting_bound_fn=None,
     scratch_in_dram=False,
     middle_plane=None,
+    status=None,
 ):
     """Build the sole production Stage-1.5 program.
 
@@ -155,6 +156,7 @@ def build_stage15(
         device_blocks=device_postings,
         posting_bound_fn=posting_bound_fn,
         scratch_in_dram=scratch_in_dram,
+        status=status,
     )
     from seoulkv4._kernels.stage15.seoulkv4_stage15_direct import build_direct
 

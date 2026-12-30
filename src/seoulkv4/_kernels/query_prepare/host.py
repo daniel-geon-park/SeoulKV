@@ -10,7 +10,7 @@ from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.codegen.query_prepare import emit
 from seoulkv4._kernels.query_prepare import abi
-from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET
+from seoulkv4._kernels.common.query_metadata import SUM_WORD_OFFSET, allocate_status
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.stage1_coarse.coarse_native_codec import (
     fine_coordinate_order,
@@ -112,6 +112,7 @@ def build(
     # A physical page is a whole four-head group, not one head. The public Q
     # view is unchanged; this storage-only reshape makes the bulk read legal.
     raw = allocate((1, 1, 4, 4 * head_dim), dram=True)
+    status = allocate_status(tt, device, 4)
     scale = (
         static_scale
         if static_scale is not None
@@ -205,7 +206,7 @@ def build(
             matrix=matrix,
             compact=compact,
         )
-        input_tensors = dict(raw_query=raw, scales=scale)
+        input_tensors = dict(raw_query=raw, scales=scale, status=status)
         peers = [
             coord
             for point in groups[group][1:]
@@ -323,9 +324,10 @@ def build(
             for sem in abi.QueryPrepareSemaphore
         ],
     )
-    io = [raw, scale, *coarse, *fine, *norm, stage15, matrix, compact]
+    io = [raw, scale, *coarse, *fine, *norm, stage15, matrix, compact, status]
     return dict(
         raw=raw,
+        status=status,
         scales=scale,
         coarse=coarse,
         fine=fine,

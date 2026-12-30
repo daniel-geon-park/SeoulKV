@@ -302,6 +302,13 @@ layouts in DRAM or L1, including sharded inputs, are supported. Q and K must
 already have RoPE applied. Model projections, Q/K normalization, RoPE, and
 output gating are the caller's responsibility.
 
+Q must contain finite BF16 values. An invalid CPU query raises `ValueError`
+before submission. QueryPrepare checks device Q without copying it to the
+host. A nonfinite value raises `RuntimeError` during initial setup or at the
+next synchronization, even if another query was enqueued in the meantime.
+Discard results from that group of submissions. After the error is reported,
+the same engine can process a new query.
+
 **First call.** The constructor borrows the complete index and device, without
 accepting K/V. The first `run(q)` materializes the index if needed, then uses
 the supplied Q to initialize execution workspace and run the

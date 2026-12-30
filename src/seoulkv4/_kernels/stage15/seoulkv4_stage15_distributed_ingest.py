@@ -6,8 +6,7 @@ reads one aligned four-token page per adjacent run on each scorer.
 
 import math
 
-import torch
-
+from seoulkv4._kernels.common.query_metadata import allocate_status
 from seoulkv4._kernels.stage15.abi import ingest_abi
 
 
@@ -87,6 +86,7 @@ def build(
     device_blocks=None,
     posting_bound_fn=None,
     scratch_in_dram=False,
+    status=None,
 ):
     if capacity <= 0 or capacity % 64:
         raise ValueError("capacity must be a positive multiple of64")
@@ -157,13 +157,8 @@ def build(
     runtime_abi, compile_abi = ingest_abi(diagnostics)
     ids = alloc(slots * capacity // 16, 16, tt.uint32) if diagnostics else None
     prefix = alloc(slots * capacity // 64, 4096, tt.uint8) if diagnostics else None
-    status = tt.from_torch(
-        torch.zeros(slots, 16, dtype=torch.int32),
-        device=device,
-        dtype=tt.uint32,
-        layout=tt.ROW_MAJOR_LAYOUT,
-        memory_config=tt.L1_MEMORY_CONFIG,
-    )
+    if status is None:  # Standalone probes have no QueryPrepare producer.
+        status = allocate_status(tt, device, slots)
     storage = [status]
     if diagnostics:
         storage.extend([ids, prefix])

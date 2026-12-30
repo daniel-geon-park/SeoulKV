@@ -114,6 +114,7 @@ void kernel_main() {
     QP_END(R_ZERO)
     QP_BEGIN(R_LAYOUT)
     const auto words = reinterpret_cast<const uint32_t*>(raw);
+    uint32_t exceptional = 0;
     for (uint32_t h = 0; h < 4; ++h) {
         for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
             for (uint32_t face = 0; face < 2; ++face) {
@@ -121,10 +122,33 @@ void kernel_main() {
                 const uint32_t dst = tile * 512 + face * 128 + h * 8;
                 // One aligned32-byte face row, two BF16 values per word.
                 #pragma GCC unroll 8
-                for (uint32_t word = 0; word < 8; ++word)
-                    qt[dst + word] = words[src + word];
+                for (uint32_t word = 0; word < 8; ++word) {
+                    const uint32_t pair = words[src + word];
+                    qt[dst + word] = pair;
+                    // Adding one to each masked BF16 exponent sets the sign
+                    // bit iff the exponent was 255. No carry crosses lanes.
+                    exceptional |= (pair & 0x7f807f80u) + 0x00800080u;
+                }
             }
         }
+    }
+    if (exceptional & 0x80008000u) {
+        // This group owns its status page until the next program. Preserve
+        // pending errors and keep NaNs out of every downstream selector.
+        constexpr auto ea = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
+        const auto status = TensorAccessor(ea, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_STATUS), 64);
+        const uint32_t tmp = get_write_ptr(SKV4_CB_QUERY_TILES);
+        const uint64_t addr = status.get_noc_addr(group);
+        noc_async_read(addr, tmp, 64);
+        noc_async_read_barrier();
+        auto packet = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp);
+        packet[1] = packet[1] | SKV4_NONFINITE_QUERY;
+        __sync_synchronize();
+        noc_async_write(tmp, addr, 64);
+        noc_async_write_barrier();
+        qp_clear<2048>(get_write_ptr(SKV4_CB_RAW_QUERY));
+        qp_clear<SKV4_TILES * 2048>(tmp);
+        noc_async_read_barrier();
     }
     QP_END(R_LAYOUT)
     QP_BEGIN(R_PUBLISH)

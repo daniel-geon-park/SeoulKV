@@ -6,6 +6,7 @@ import torch
 
 from seoulkv4 import _payload
 from seoulkv4._spec import middle_page_bytes
+from seoulkv4._kernels.common.query_metadata import check_query_errors
 from seoulkv4._kernels.query_prepare import abi as query_prepare_abi
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
 from seoulkv4._kernels.stage15 import seoulkv4_stage15_fused as fused_stage15
@@ -105,6 +106,7 @@ def initialize(ttnn, device, q, index, args):
         device_postings=static["postings"],
         scratch_in_dram=args.append_enabled,
         middle_plane=None if args.append_enabled else static["residual2"],
+        status=prepared_query["status"],
     )
     lookup = selector15["ids"]
     # The common per-head-control ABI still reserves this accessor. Union
@@ -534,4 +536,5 @@ def check_status(state):
         )
         tt.copy_host_to_device_tensor(clear, counts)
         tt.synchronize_device(state["device"])
+        check_query_errors(report)
         raise RuntimeError(f"SeoulKV4 ingestion error: {report}")
