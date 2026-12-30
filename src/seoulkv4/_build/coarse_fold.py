@@ -3,6 +3,7 @@
 from enum import IntEnum
 
 from seoulkv4._kernels.common.cb_layout import cpp_defines
+from .dm import BuildCB
 
 
 class FoldCB(IntEnum):
@@ -22,31 +23,36 @@ def buffers(tt):
 
 HEADER = cpp_defines(FoldCB)
 
-DATAFLOW = HEADER + r"""
+DATAFLOW = HEADER + f"#define FOLD_READER {int(BuildCB.SCRATCH)}\n" + r"""
 const uint32_t count = get_compile_time_arg_val(BUILD_CT_COUNT);
-const uint32_t cfirst = get_compile_time_arg_val(BUILD_CT_CFIRST);
-const uint32_t workers = get_compile_time_arg_val(BUILD_CT_WORKERS);
-const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t output_row = base + 4 * 64;
-auto cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-constexpr uint32_t in = SKV4_CB_PARTIALS;
-constexpr uint32_t out = SKV4_CB_TOTAL;
-for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
-     c < get_arg_val<uint32_t>(BUILD_RT_LAST); ++c) {
-    uint32_t n = 0;
+constexpr uint32_t workers = get_compile_time_arg_val(BUILD_CT_WORKERS);
+const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
+for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST); c < last; ++c) {
+#if BUILD_SCRATCH == FOLD_READER
+    // Keep four consecutive worker rows per raw FP32 tile. The next
+    // centroid can enter the stream while its predecessor is packed.
+    constexpr uint32_t in = SKV4_CB_PARTIALS;
     for (uint32_t w = 0; w < workers; w += 4) {
         const uint32_t live = workers - w < 4 ? workers - w : 4;
         cb_reserve_back(in, 1);
         const uint32_t input = get_write_ptr(in);
-        for (uint32_t j = 0; j < live; ++j) {
-            const uint32_t page = (w+j)*count + c;
-            noc_async_read(sums.get_noc_addr(page), input + j*1024, 4*SKV4_DIM);
-            noc_async_read(counts.get_noc_addr(page), base + j*64, 64);
-        }
+        for (uint32_t j = 0; j < live; ++j)
+            noc_async_read<4*SKV4_DIM>(sums.get_noc_addr((w+j)*count+c), input+j*1024, 4*SKV4_DIM);
         noc_async_read_barrier();
         cb_push_back(in, 1);
-        for (uint32_t j = 0; j < live; ++j) n += cnt[j*16];
     }
+#else
+    // The other data mover can gather all counts independently.
+    const uint32_t cfirst = get_compile_time_arg_val(BUILD_CT_CFIRST);
+    const uint32_t base = get_write_ptr(BUILD_SCRATCH);
+    const uint32_t output_row = base + workers*64;
+    auto cnt = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base);
+    constexpr uint32_t out = SKV4_CB_TOTAL;
+    for (uint32_t w = 0; w < workers; ++w)
+        noc_async_read<64>(counts.get_noc_addr(w*count+c), base+w*64, 64);
+    noc_async_read_barrier();
+    uint32_t n = 0;
+    for (uint32_t w = 0; w < workers; ++w) n += cnt[w*16];
     // Pass the same rounded reciprocal used by the scalar implementation.
     FloatWord reciprocal;
     reciprocal.f = n ? 1.f / float(n) : 0.f;
@@ -64,6 +70,7 @@ for (uint32_t c = get_arg_val<uint32_t>(BUILD_RT_FIRST);
     noc_async_write(src, output.get_noc_addr(cfirst+c), 2*SKV4_DIM);
     noc_async_write_barrier();
     cb_pop_front(out, 1);
+#endif
 }
 """
 

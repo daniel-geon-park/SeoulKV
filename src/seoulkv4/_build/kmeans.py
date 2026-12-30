@@ -206,6 +206,9 @@ def _update_programs(
                 dst_full_sync=dim > 128,
                 compute_uses_jobs=True,
             )
+        fold_work = jobs(
+            device, count, workers=grid.x * grid.y, extra=lambda _: dict(parts=workers)
+        )
         finalize = dataflow_program(
             tt,
             device,
@@ -218,10 +221,9 @@ def _update_programs(
                 cfirst=start,
                 workers=workers,
             ),
-            jobs=jobs(
-                device, count, workers=grid.x * grid.y, extra=lambda _: dict(parts=workers)
-            ),
-            scratch=4 * 64 + 512,
+            jobs=fold_work,
+            writer_jobs=fold_work,
+            scratch=workers * 64 + 512,
             compute=coarse_fold.compute(epsilon),
             compute_cbs=coarse_fold.buffers(tt),
             compute_uses_jobs=True,
