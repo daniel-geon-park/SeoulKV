@@ -14,6 +14,13 @@ from seoulkv4._kernels.common.seoulkv4_cluster_blocks import (
 # across DRAM banks while keeping each private cursor table contiguous.
 OFFSET_BYTES = 4096
 HISTOGRAM_BATCH = 16
+
+
+def _shard_bytes(nc):
+    # One byte per bucket, including the short final descriptor slab.
+    return (nc + 63) // 64 * 64
+
+
 HISTO = r"""
 const uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 constexpr uint32_t batch = get_compile_time_arg_val(BUILD_CT_BATCH);
@@ -24,12 +31,14 @@ const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 const uint32_t lut = base + batch*64, counters = lut + batch*128;
 auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 auto inv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lut);
-auto count = reinterpret_cast<tt_l1_ptr uint32_t*>(counters);
+auto count = reinterpret_cast<tt_l1_ptr uint8_t*>(counters);
+constexpr uint32_t cap = get_compile_time_arg_val(BUILD_CT_CAP);
+static_assert(cap < 127);
 uint32_t error = 0;
 // Issue local zero-page transfers instead of clearing all centroid counts
 // with one scalar store per centroid. The first read barrier covers them.
-for (uint32_t d = 0; d < nc*4; d += MEM_ZEROS_SIZE) {
-    uint32_t n = nc*4 - d;
+for (uint32_t d = 0; d < nc; d += MEM_ZEROS_SIZE) {
+    uint32_t n = nc - d;
     noc_async_read(get_noc_addr(MEM_ZEROS_BASE), counters+d,
                    n < MEM_ZEROS_SIZE ? n : MEM_ZEROS_SIZE);
 }
@@ -57,8 +66,11 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
         // token pairs and belongs to exactly one histogram worker.
         ids[2*i] = a;
         ids[2*i+1] = b;
-        ++count[a];
-        ++count[b];
+        // Keep exact counts through cap. Any excess causes PLAN to
+        // rebuild every cursor in token order from the original pairs.
+        const uint32_t na = count[a], nb = count[b];
+        count[a] = na + (na <= cap);
+        count[b] = nb + (nb <= cap);
     }
     for (uint32_t i = 0; i < n; i += 8) {
         const uint32_t size = n-i < 8 ? n-i : 8;
@@ -67,7 +79,7 @@ for (uint32_t r = get_arg_val<uint32_t>(BUILD_RT_FIRST); r < last; r += batch) {
     noc_async_write_barrier();
 }
 const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
-noc_async_write(counters, partials.get_noc_addr(worker), nc*4);
+noc_async_write(counters, partials.get_noc_addr(worker), nc);
 for (uint32_t d = 0; d < 16; ++d) ids[d] = 0;
 ids[0] = error;
 noc_async_write(base, errors.get_noc_addr(worker), 64);
@@ -78,40 +90,43 @@ noc_async_write_barrier();
 PREFIX_WIDTH = 64
 PREFIX_WORKERS = r"""
 constexpr uint32_t width = get_compile_time_arg_val(BUILD_CT_WIDTH);
-constexpr uint32_t stride = width * sizeof(uint32_t);
-static_assert(width % 8 == 0);
+static_assert(width % 64 == 0);
 constexpr uint32_t nc = get_compile_time_arg_val(BUILD_CT_NC);
 constexpr uint32_t nw = get_compile_time_arg_val(BUILD_CT_WORKERS);
 static_assert(nc % 16 == 0);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
 auto starts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-const uint32_t totals_addr = base + nw * stride;
+const uint32_t totals_addr = base + nw * width;
 auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(totals_addr);
 for (uint32_t slab = get_arg_val<uint32_t>(BUILD_RT_FIRST);
      slab < get_arg_val<uint32_t>(BUILD_RT_LAST); ++slab) {
     const uint32_t first = slab * width;
     const uint32_t size = nc - first < width ? nc - first : width;
     for (uint32_t w = 0; w < nw; ++w)
-        noc_async_read(partials.get_noc_addr(w) + first*4, base + w*stride, size*4);
+        noc_async_read<width>(partials.get_noc_addr(w) + first, base + w*width, size);
     noc_async_read_barrier();
-    // nc is a whole number of 16-entry descriptor pages. Hold eight
-    // independent scans in registers across all token shards.
-    for (uint32_t j = 0; j < size; j += 8) {
-        uint32_t sums[8] = {};
+    // Run 16 exclusive scans in four registers. Each byte is at most
+    // 127 in both operands, so adding a word never carries between
+    // buckets. Saturate each byte with a high bit to 127. Values above
+    // cap only signal a repair, which overwrites all provisional ranks.
+    for (uint32_t j = 0; j < size; j += 16) {
+        uint32_t sums[4] = {};
         for (uint32_t w = 0; w < nw; ++w) {
-            #pragma GCC unroll 8
-            for (uint32_t k = 0; k < 8; ++k) {
-                const uint32_t pos = w*width+j+k;
-                const uint32_t value = starts[pos];
+            #pragma GCC unroll 4
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t pos = (w*width+j)/4 + k;
+                const uint32_t next = starts[pos] + sums[k];
                 starts[pos] = sums[k];
-                sums[k] += value;
+                const uint32_t high = next & 0x80808080u;
+                sums[k] = (next & 0x7f7f7f7fu) | (high - (high >> 7));
             }
         }
-        #pragma GCC unroll 8
-        for (uint32_t k = 0; k < 8; ++k) counts[j+k] = sums[k];
+        #pragma GCC unroll 16
+        for (uint32_t k = 0; k < 16; ++k)
+            counts[j+k] = (sums[k/4] >> (8*(k%4))) & 255;
     }
     for (uint32_t w = 0; w < nw; ++w)
-        noc_async_write(base + w*stride, cursors.get_noc_addr(w) + first*4, size*4);
+        noc_async_write<width>(base + w*width, cursors.get_noc_addr(w) + first, size);
     noc_async_write(totals_addr, totals.get_noc_addr(0) + first*4, size*4);
     noc_async_write_barrier();
 }
@@ -152,11 +167,12 @@ if (overflow && !error) {
     for (uint32_t c = 0; c < nc; ++c) off[c] = 0;
     // Reuse the zeroed offsets as per-list emission counters. Preserve the
     // histogram's contiguous token ranges and SCATTER's worker order.
+    auto emitted = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(offsets_addr);
     constexpr uint32_t batch = 128;
     auto pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     uint32_t dest = 0;
     for (uint32_t w = 0; w < nw && !error; ++w) {
-        noc_async_write(offsets_addr, cursors.get_noc_addr(w), nc*4);
+        noc_async_write(offsets_addr, cursors.get_noc_addr(w), nc);
         noc_async_write_barrier();
         // Match _token_jobs, including the partial final page.
         const uint32_t end = w+1 == nw ? n : (n*(w+1)/nw) & ~7u;
@@ -172,7 +188,7 @@ if (overflow && !error) {
                 for (uint32_t j = 0; j < 2; ++j) {
                     const uint32_t slot = first ^ j;
                     uint32_t cid = pair[slot];
-                    if (off[cid] == cap) {
+                    if (emitted[cid] == cap) {
                         const uint32_t mate = pair[1 - slot];
                         uint32_t tries = 0;
                         while (count[dest] == cap || dest == mate) {
@@ -186,7 +202,7 @@ if (overflow && !error) {
                         if (++dest == nc) dest = 0;
                         changed = true;
                     }
-                    ++off[cid];
+                    ++emitted[cid];
                 }
                 if (changed)
                     noc_async_write<8>(base + 8*i, remapped.get_noc_addr((r+i)/8) + (i%8)*8, 8);
@@ -274,20 +290,21 @@ constexpr uint32_t r0 = get_compile_time_arg_val(BUILD_CT_R0);
 constexpr uint32_t page_bytes = get_compile_time_arg_val(BUILD_CT_PAGE_BYTES);
 constexpr uint32_t batch = 32;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t labels = base + nc * 8, packets = labels + batch * 8;
-auto cursor = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-const auto start = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base + nc * 4);
+const uint32_t offsets_base = base + ((nc+63)/64)*64;
+const uint32_t labels = offsets_base + nc*4, packets = labels + batch * 8;
+auto cursor = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(base);
+const auto start = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(offsets_base);
 const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(labels);
 constexpr uint32_t stripe = get_compile_time_arg_val(BUILD_CT_STRIPE);
 constexpr uint32_t stripes = (nc*4 + stripe - 1) / stripe;
 const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
-noc_async_read(cursors.get_noc_addr(worker), base, nc * 4);
+noc_async_read(cursors.get_noc_addr(worker), base, nc);
 // Rotate the first page to distribute simultaneous requests.
 uint32_t p = worker % stripes;
 for (uint32_t j = 0; j < stripes; ++j) {
     const uint32_t pos = p * stripe;
     const uint32_t bytes = nc*4-pos < stripe ? nc*4-pos : stripe;
-    noc_async_read<stripe>(offsets.get_noc_addr(p), base + nc*4 + pos, bytes);
+    noc_async_read<stripe>(offsets.get_noc_addr(p), offsets_base + pos, bytes);
     if (++p == stripes) p = 0;
 }
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
@@ -395,7 +412,7 @@ def histogram_program(tt, device, memberships, inverse, nc, *, packed_rows=None)
         raise ValueError("Incorrect membership table extent")
     work = _token_jobs(device, n)
     nw = len(work)
-    partials = allocate(tt, device, nw, nc, tt.uint32)
+    partials = allocate(tt, device, nw, _shard_bytes(nc), tt.uint8)
     errors = allocate(tt, device, nw, 16, tt.uint32)
     remapped = allocate(tt, device, (n + 7) // 8, 16, tt.uint32)
     program = dataflow_program(
@@ -409,12 +426,14 @@ def histogram_program(tt, device, memberships, inverse, nc, *, packed_rows=None)
             remapped=remapped,
             errors=errors,
         ),
-        pages=dict(memberships=64, inverse=64, partials=nc * 4, remapped=64, errors=64),
-        scalars=dict(nc=nc, batch=HISTOGRAM_BATCH, records=records),
+        pages=dict(
+            memberships=64, inverse=64, partials=_shard_bytes(nc), remapped=64, errors=64
+        ),
+        scalars=dict(nc=nc, batch=HISTOGRAM_BATCH, records=records, cap=POSTING_LIMIT),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        # Three 64-byte pages per token and one uint32 counter per centroid.
+        # Three 64-byte pages per token and one byte per centroid.
         # The other RISC also needs its own scratch in the combined program.
-        scratch=HISTOGRAM_BATCH * 3 * 64 + nc * 4,
+        scratch=HISTOGRAM_BATCH * 3 * 64 + _shard_bytes(nc),
         writer_only=True,
     )
     return Histogram(n, partials, errors, remapped), program
@@ -462,7 +481,7 @@ def _prepare(tt, device, histogram, nc, worker, queue):
     errors = histogram.errors
     n = histogram.rows
     nw = len(jobs(device, n))
-    cursors = allocate(tt, device, nw, nc, tt.uint32)
+    cursors = allocate(tt, device, nw, _shard_bytes(nc), tt.uint8)
     totals = allocate(tt, device, 1, nc, tt.uint32)
     slabs = (nc + PREFIX_WIDTH - 1) // PREFIX_WIDTH
     grid = device.compute_with_storage_grid_size()
@@ -471,11 +490,13 @@ def _prepare(tt, device, histogram, nc, worker, queue):
         device,
         PREFIX_WORKERS,
         dict(partials=partials, cursors=cursors, totals=totals),
-        pages=dict(partials=nc * 4, cursors=nc * 4, totals=nc * 4),
+        pages=dict(
+            partials=_shard_bytes(nc), cursors=_shard_bytes(nc), totals=nc * 4
+        ),
         queue=queue,
         scalars=dict(nc=nc, workers=nw, width=PREFIX_WIDTH),
         jobs=jobs(device, slabs, workers=grid.x * grid.y),
-        scratch=(nw + 1) * PREFIX_WIDTH * 4,
+        scratch=(nw + 4) * PREFIX_WIDTH,
     )
     pages = (nc * 4 + OFFSET_BYTES - 1) // OFFSET_BYTES
     offsets = allocate(tt, device, pages, OFFSET_BYTES // 4, tt.uint32)
@@ -499,7 +520,7 @@ def _prepare(tt, device, histogram, nc, worker, queue):
         pages=dict(
             totals=nc * 4,
             remapped=64,
-            cursors=nc * 4,
+            cursors=_shard_bytes(nc),
             errors=64,
             offsets=OFFSET_BYTES,
             descriptors=64,
@@ -581,7 +602,7 @@ def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
         ),
         pages=dict(
             remapped=64,
-            cursors=nc * 4,
+            cursors=_shard_bytes(nc),
             offsets=OFFSET_BYTES,
             pages=page_bytes,
             **guard_pages,
@@ -589,8 +610,8 @@ def _finish(tt, device, plan, prefix, nc, r0, context, head, dim, queue):
         queue=queue,
         scalars=dict(nc=nc, r0=r0, page_bytes=page_bytes, stripe=OFFSET_BYTES, **limits),
         jobs=[dict(j, worker=w) for w, j in enumerate(work)],
-        # Two uint32 tables, two IDs and two private lines per token.
-        scratch=nc * 8 + 32 * (8 + 2 * 64),
+        # Byte cursors, uint32 offsets, two IDs and two private lines per token.
+        scratch=_shard_bytes(nc) + nc * 4 + 32 * (8 + 2 * 64),
     )
     blocks = (r0 % PREFIX_BLOCK_ROWS + n + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS
     row_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
