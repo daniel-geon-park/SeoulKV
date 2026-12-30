@@ -158,7 +158,8 @@ def update(tt, device, x, labels, previous, *, live, epsilon=1e-9):
 
 
 def _update_programs(
-    tt, device, x, labels, previous, out, epsilon, *, packed_ids=False, rows=None
+    tt, device, x, labels, previous, out, epsilon, *,
+    packed_ids=False, rows=None, queue=None,
 ):
     """Bind partial and final reductions to a shared, per-call scratch allocation."""
     padded, dim = tuple(previous.shape)[-2:]
@@ -178,8 +179,11 @@ def _update_programs(
     route_bytes = tiles * (64 + 4 * 4) if packed_ids else 32 * 64
     grid = device.compute_with_storage_grid_size()
     scratch_rows = workers * min(128, padded)
-    sums = allocate(tt, device, scratch_rows, dim, tt.float32)
-    counts = allocate(tt, device, scratch_rows, 16, tt.uint32)
+    if packed_ids and queue is not None:
+        sums, counts = queue.coarse_buffers(scratch_rows, dim)
+    else:
+        sums = allocate(tt, device, scratch_rows, dim, tt.float32)
+        counts = allocate(tt, device, scratch_rows, 16, tt.uint32)
     partial_io = dict(keys=x, labels=labels, sums=sums, counts=counts)
     final_io = dict(sums=sums, counts=counts, previous=previous, output=out)
     programs = []
@@ -287,7 +291,8 @@ def spherical(
     # The previous row is only read for an empty centroid, by its sole writer.
     # Other centroids depend exclusively on sums from the finished assignment.
     updates = _update_programs(
-        tt, device, key_tiles, labels, c, c, epsilon, packed_ids=packed_ids, rows=x
+        tt, device, key_tiles, labels, c, c, epsilon,
+        packed_ids=packed_ids, rows=x, queue=queue,
     )
     padded = int(c.shape[-2])
     operands = dict(rows=c, tiles=center_tiles)

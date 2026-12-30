@@ -17,6 +17,7 @@ class LayerSequence:
         self.packets = []
         self.manifests = []
         self.address_owners = []
+        self._coarse_buffers = {}
         self.trace = None
 
     def postings(self, status, nc, total, dim=256, *, r0):
@@ -105,6 +106,18 @@ class LayerSequence:
         """Hold allocations referenced only by address in runtime packets."""
         self.address_owners.extend(tensors)
 
+    def coarse_buffers(self, rows, dim):
+        # A whole Coarse fit finishes before the next head starts. Each
+        # partial program overwrites every live row, even for empty lists.
+        key = rows, dim
+        if key not in self._coarse_buffers:
+            tt = self.tt
+            self._coarse_buffers[key] = (
+                dm.allocate(tt, self.device, rows, dim, tt.float32, l1=True),
+                dm.allocate(tt, self.device, rows, 16, tt.uint32, l1=True),
+            )
+        return self._coarse_buffers[key]
+
     def submit(self, program):
         self.add(self.tt.generic_op, *program)
 
@@ -146,6 +159,7 @@ class LayerSequence:
         self.packets.clear()
         self.manifests.clear()
         self.address_owners.clear()
+        self._coarse_buffers.clear()
         self.report = None
 
     def tiles(self, rows, *, l1=False):
