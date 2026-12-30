@@ -80,7 +80,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             tensors,
             head_dim=head_dim,
             pages=dict(zip(tensors, pages, strict=True)),
-            scalars=dict(r0=r0) if op == Op.EMIT else {},
+            scalars={},
             scratch=scratch,
             jobs=None,
             packet=Packet(local, op),
@@ -122,6 +122,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
             range(s.WORKERS),
             top_one=top_one,
             packet=Packet(local, Op.ONE if top_one else Op.TWO),
+            sink=None if top_one else r0,
         )
 
     one, two = score(True), score(False)
@@ -145,7 +146,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256):
     )
     emit = flow(
         Op.EMIT,
-        partition.EMIT_BUCKETS,
+        partition.EMIT_FIXED,
         dict(
             labels=x["labels"],
             tokens=x["tokens"],

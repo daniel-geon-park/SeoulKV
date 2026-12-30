@@ -32,12 +32,14 @@ ARGS = layout(
     "center_row",
     "route_page",
 )
+# Only fixed top-two uses the final four words in the job record.
+SPILL = layout(*ARGS.fields, "tokens", "memberships", "offset", "leaf")
 # A fixed schedule restores this value on ADVANCE. The first UPDATE
 # changes it to 1 after every score writer has published its labels.
 FRESH_HISTORY = 2
 HEADER = (
     cpp_defines(CB)
-    + ARGS.cpp_defines("LEAF")
+    + SPILL.cpp_defines("LEAF")
     + f"#define LEAF_FRESH_HISTORY {FRESH_HISTORY}\n"
 )
 READER = r"""
@@ -418,6 +420,42 @@ void kernel_main() {
 )
 
 
+# The stable partition is a permutation. Each live token has a unique
+# output page, so the final score writer can scatter the two IDs itself.
+SPILL_WRITER = r"""
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    constexpr auto oa = TensorAccessorArgs<0>();
+    constexpr uint32_t rows = 32, page = 64;
+    const auto tokens = TensorAccessor(oa, LEAF_ARG(LEAF_TOKENS), page);
+    const auto memberships = TensorAccessor(oa, LEAF_ARG(LEAF_MEMBERSHIPS), page);
+    const uint32_t offset = LEAF_ARG(LEAF_OFFSET), leaf = LEAF_ARG(LEAF_LEAF);
+    const uint32_t n = LEAF_ARG(LEAF_ROWS), live = LEAF_ARG(LEAF_LEAVES);
+    const uint32_t base = get_write_ptr(SKV4_CB_LABELS), ids = base + rows*page;
+    auto labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+    const auto token = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids);
+    for (uint32_t i = 0; i < rows*16; ++i) labels[i] = 0;
+    for (uint32_t b = LEAF_ARG(LEAF_FIRST); b < LEAF_ARG(LEAF_LAST); ++b) {
+        const uint32_t count = n - b*rows < rows ? n - b*rows : rows;
+        for (uint32_t r = 0; r < count; ++r)
+            noc_async_read(tokens.get_noc_addr(offset+b*rows+r), ids+r*page, page);
+        cb_wait_front(SKV4_CB_SCORE, 1);
+        noc_async_read_barrier();
+        const auto tile = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_SCORE));
+        for (uint32_t r = 0; r < count; ++r) {
+            const uint32_t row = (r/16)*512 + (r%16)*16;
+            labels[16*r] = leaf + (tile[row] & 0xffffu);
+            labels[16*r+1] = leaf + (live > 1 ? tile[row+1] & 0xffffu : 0);
+            const uint32_t dst = token[16*r] - LEAF_SINK;
+            noc_async_write<page>(base+r*page, memberships.get_noc_addr(dst), page);
+        }
+        cb_pop_front(SKV4_CB_SCORE, 1);
+        noc_async_write_barrier();
+    }
+}
+"""
+
+
 @dataclass(frozen=True)
 class ScoreGroup:
     key_tiles: object
@@ -434,7 +472,7 @@ class ScoreGroup:
 
 
 def score_program(
-    tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False
+    tt, device, groups, ranges, *, top_one=False, packet=None, packed_ids=False, sink=None
 ):
     if packed_ids and (
         not top_one
@@ -515,7 +553,14 @@ def score_program(
             config=config,
         )
 
+    if (sink is not None) != (packet is not None and not top_one):
+        raise ValueError("Only fixed Leaf spill requires the sink offset")
     history_offset = packet.history_offset if packet else 0
+    writer = (
+        f"#define LEAF_SINK {int(sink)}u\n" + SPILL_WRITER
+        if sink is not None
+        else f"#define LEAF_LOCAL_HISTORY {history_offset}\n" + WRITER
+    )
     kernels = [
         kernel(
             READER, tt.ReaderConfigDescriptor(), (first.key_tiles, first.center_tiles)
@@ -529,11 +574,7 @@ def score_program(
             ),
             (),
         ),
-        kernel(
-            f"#define LEAF_LOCAL_HISTORY {history_offset}\n" + WRITER,
-            tt.WriterConfigDescriptor(),
-            (first.labels,),
-        ),
+        kernel(writer, tt.WriterConfigDescriptor(), (first.labels,)),
     ]
     max_groups = max(
         ((g.leaves + 31) // 32 for g in groups if g.routes is not None), default=1

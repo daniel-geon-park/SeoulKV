@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from . import dm, leaf_schedule as s
-from .leaf_scoring import ARGS as SCORE, FRESH_HISTORY
+from .leaf_scoring import ARGS as SCORE, SPILL, FRESH_HISTORY
 
 
 class Op(IntEnum):
@@ -30,11 +30,12 @@ EMIT = (
     "cfirst clast label_base cent_base key_row center_row"
 )
 ASSIGN = " ".join(field.name for field in SCORE.fields)
+FINAL = " ".join(field.name for field in SPILL.fields)
 # Top-1 and top-2 share the scorer ABI. Only the update program reads
 # the extra top-1 word, the number of writers in this bucket.
 FIELDS = [
     x.split()
-    for x in (GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, ASSIGN, EMIT)
+    for x in (GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, FINAL, EMIT)
 ]
 WORDS = 16
 PACKET = len(Op) * WORDS
@@ -132,14 +133,22 @@ if (stage == op_READER || stage == op_WRITER) {
         if (required <= worker_count) high = mid;
         else low = mid+1;
     }
-    auto* out = reinterpret_cast<ONERecord*>(start);
+    auto* one = reinterpret_cast<ONERecord*>(start);
+    auto* two = reinterpret_cast<TWORecord*>(start);
     for (uint32_t i=0; i<count; ++i) {
         const auto& b = slices[i];
         const uint32_t tasks = parts(b, low);
         for (uint32_t j=0; j<tasks; ++j) {
-            out[cursor++] = {xt, ct, lab, b.keys()*j/tasks, b.keys()*(j+1)/tasks,
-                             b.rows, b.leaves, top_one ? fresh_history : 0u, top_one ? route : 0,
-                             b.key_row, b.center_row, b.route_page, top_one ? tasks : 0};
+            const uint32_t first = b.keys()*j/tasks, last = b.keys()*(j+1)/tasks;
+            if (top_one) {
+                one[cursor++] = {xt, ct, lab, first, last, b.rows, b.leaves,
+                                 fresh_history, route, b.key_row, b.center_row, b.route_page, tasks};
+            } else {
+                two[cursor++] = {xt, ct, lab, first, last, b.rows, b.leaves, 0, 0,
+                                 b.key_row, b.center_row, b.route_page,
+                                 get_arg_val<uint32_t>(BUILD_RT_TOKENS),
+                                 get_arg_val<uint32_t>(BUILD_RT_MEMBERSHIPS), b.offset, b.leaf};
+            }
         }
     }
 } else {
