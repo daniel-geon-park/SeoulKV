@@ -1514,7 +1514,8 @@ inline __attribute__((always_inline)) void fw_drain() {
 #if SKV4_CODEGEN_DIRECT_ROWS
 #include "api/compute/pack_untilize.h"
 inline void init_head_row_pack(uint32_t row_elements) {
-    pack_untilize_dest_init<1, 1>(SKV4_CB_HEAD_ROWS);
+    // MATH configured the remap once at startup. Only PACK changes per tile.
+    pack_untilize_dest_init<1, 1, false, 32, false, false>(SKV4_CB_HEAD_ROWS);
     PACK({
         // One block row per call. The four PACK rows advance by
         // N BF16 values in this worker's four-head BF16 send buffer.
@@ -1638,6 +1639,11 @@ void kernel_main() {
     uint32_t tp_FP_C_STARTUP=skv_tick();
 #endif
     compute_kernel_hw_startup(SKV4_CB_PACKED_KEY_PLANES,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
+#if SKV4_CODEGEN_DIRECT_ROWS
+    // A preceding program can leave DEST linear. Select the strided layout
+    // before any FP32 writes, including on workers without a scoring tile.
+    MATH((llk_math_reconfig_remap(true)));
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
     skv_sum_FP_C_STARTUP+=skv_tick()-tp_FP_C_STARTUP;
 #endif
@@ -1759,11 +1765,6 @@ void kernel_main() {
                     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE,
                         fine_mask_scores, 0, VectorMode::None, local_live - chunk * 32));
                     reconfig_data_format_srca(SKV4_CB_SELECTED_TAGS, SKV4_CB_DECODED_KEYS);
-                    // Blackhole MATH must enable strided DEST reads before
-                    // posting MATH_PACK. The remap helper waits for that
-                    // semaphore to drain, so calling it after commit lets
-                    // the first PACK run with the previous kernel's layout.
-                    init_head_row_pack(local_chunks * 32);
 #endif
 #if SKV4_PROFILE_PACKED_CLOCKS
                     skv_sum_FP_C_MATMUL_ISSUE+=skv_tick()-tp_FP_C_MATMUL_ISSUE;
@@ -1775,6 +1776,7 @@ void kernel_main() {
                     uint32_t tp_FP_C_SCORE_PACK=skv_tick();
 #endif
 #if SKV4_CODEGEN_DIRECT_ROWS
+                    init_head_row_pack(local_chunks * 32);
                     pack_untilize_dest<1, 1>(SKV4_CB_HEAD_ROWS, 1, chunk, 0);
                     pack_untilize_uninit(SKV4_CB_HEAD_ROWS);
                     pack_init(SKV4_CB_DECODED_KEYS);
