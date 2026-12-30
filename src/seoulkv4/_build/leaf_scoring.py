@@ -238,7 +238,6 @@ inline void accumulate_pair() {
 #endif
             if constexpr (initial) {
                 a = sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
-                sfpi::dst_reg[i] = 0.f;
                 ai = 0u;
 #if !LEAF_TOP_ONE
                 b = 0xff800000u;
@@ -276,7 +275,6 @@ inline void accumulate_pair() {
 #endif
                 } v_endif;
                 a = best;
-                sfpi::dst_reg[addr] = 0.f;
             }
             sfpi::dst_reg[64+i].mode<sfpi::DataLayout::U32>() = a;
             sfpi::dst_reg[72+i].mode<sfpi::DataLayout::U32>() = ai;
@@ -332,6 +330,21 @@ void kernel_main() {
             // Both inputs remain BF16 tiles. SFPU touches Dst only.
             // Complete its writes before the next pair reuses Dst0/1.
             MATH(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU));
+            // Dst2 and Dst3 hold the running winners. Zero the eight
+            // matrix faces only when another pair reuses Dst0 and Dst1.
+            // PACK releases the last pair with the rest of the section.
+#ifdef TRISC_MATH
+            if (remaining > group) {
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 0);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 1);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 2);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 3);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 4);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 5);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 6);
+                TTI_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_7, 7);
+            }
+#endif
             c += ntiles;
         }
         tile_regs_commit();
