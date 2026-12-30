@@ -47,6 +47,14 @@ class LegacyIndexError(ValueError):
     """A Stage-I-only archive requires explicit original K/V conversion."""
 
 
+def require_grouped_version(version):
+    if version in (1, 2):
+        raise LegacyIndexError(
+            f"Stage-I v{version} needs offline migration to a grouped v3 fixture "
+            "before calling SeoulKV4Index.from_legacy(path, k, v)"
+        )
+
+
 def _flatten(value, arrays, path="payload"):
     if isinstance(value, torch.Tensor):
         if value.device.type != "cpu" or not value.is_contiguous():
@@ -141,7 +149,8 @@ def _validate_operands(cells, payload, dim):
 def load(path):
     with open_archive(path) as archive:
         meta = read_metadata(archive)
-        if meta.get("version") in (1, 2, 3, 4):
+        require_grouped_version(meta["version"])
+        if meta["version"] in (3, 4):
             raise LegacyIndexError(
                 "Stage-I-only archive: use SeoulKV4Index.from_legacy(path, k, v)"
             )

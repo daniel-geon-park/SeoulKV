@@ -222,9 +222,10 @@ class SeoulKV4Index:
   after validation. Versions 5–13 also convert checksummed full `[V,K]`
   records into paired pages. This preserves all V and dense K bytes,
   including signed zeros. Save the result to avoid conversion on later loads.
-  Stage-I-only archives (versions 1–4) raise an actionable error; explicitly
-  convert them with `from_legacy(path,k,v)`. Conversion checks K fingerprints
-  and builds the missing payloads without rerunning clustering.
+  For Stage-I-only archives, migrate versions 1 and 2 offline to a grouped
+  v3 fixture first. Use `from_legacy(path,k,v)` on versions 3 and 4.
+  Conversion checks K fingerprints and builds the missing payloads without
+  rerunning clustering. Loading never regroups the source fixture.
 - `to(device)` optionally uploads static buffers in advance and returns the
   same index. Otherwise the first `run(q)` uploads them. Later attention
   instances on that device reuse these allocations. One index materializes

@@ -103,8 +103,9 @@ indexes use version 14 and device-built indexes use version 15. Both record
 the head dimension and posting layout. Device export synchronizes and reads
 back the static buffers. `load()` converts complete versions 5–13 in memory
 without reclustering or modifying the file. Save the converted index once
-to skip conversion on future loads. For Stage-I-only archives use
-`SeoulKV4Index.from_legacy(path, k, v)`.
+to skip conversion on future loads. For grouped Stage-I-only archives
+(versions 3 and 4) use `SeoulKV4Index.from_legacy(path, k, v)`. Migrate
+versions 1 and 2 offline to the grouped v3 format first.
 
 A CPU-resident index uploads static buffers once on first use, or explicitly with
 `index.to(device)`. Sequential attention instances on that device reuse them.

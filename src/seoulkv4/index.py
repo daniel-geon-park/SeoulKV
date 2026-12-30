@@ -187,9 +187,10 @@ class SeoulKV4Index:
 
     @classmethod
     def from_legacy(cls, path, k, v, *, nprobe=None):
-        """Complete an old Stage-I archive using original K/V, without clustering."""
+        """Complete a grouped Stage-I archive using original K/V, without clustering."""
         cls._validate_kv(k, v)
         cells, metadata = load_index(path)
+        complete.require_grouped_version(metadata["version"])
         if len(cells) != 4 or any(c["context"] != k.shape[1] for c in cells):
             raise ValueError("legacy index and K/V context mismatch")
         for head, cell in enumerate(cells):
