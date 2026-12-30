@@ -44,12 +44,38 @@ for (uint32_t b = LEAF_ARG(BUILD_RT_FIRST); b < LEAF_ARG(BUILD_RT_LAST); ++b) {
 #if BUILD_SCRATCH == TILE_READER
     cb_reserve_back(SKV4_CB_ROWS, width);
     const uint32_t base = get_write_ptr(SKV4_CB_ROWS);
-    for (uint32_t r = 0; r < 32; ++r) {
-        const uint32_t row = b * 32 + r;
-        const uint64_t addr = row < n ? src.get_noc_addr(source_row + row) : get_noc_addr(MEM_ZEROS_BASE);
-        noc_async_read(addr, base + r * row_bytes, row_bytes);
+#ifdef BUILD_RT_ID_OFFSET
+    const uint32_t live = LEAF_ARG(BUILD_RT_LIVE);
+    if (live) {
+        // Seed positions are relative to the unpadded bucket in rows.
+        // Feed the same 32 rows to tilize and to the row-major arena.
+        const uint32_t first = b*32, pos = LEAF_ARG(BUILD_RT_ID_OFFSET) + first;
+        const uint32_t key_row = LEAF_ARG(BUILD_RT_KEY_ROW);
+        const uint32_t count = live-first < 32 ? live-first : 32;
+        const uint32_t index_base = get_write_ptr(BUILD_SCRATCH);
+        auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(index_base);
+        for (uint32_t p = 0; p*16 < pos%16 + count; ++p)
+            noc_async_read<64>(indices.get_noc_addr(pos/16+p), index_base+64*p, 64);
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < 32; ++i) {
+            const auto addr = i < count ? rows.get_noc_addr(key_row+ids[pos%16+i])
+                                        : get_noc_addr(MEM_ZEROS_BASE);
+            noc_async_read<row_bytes>(addr, base+i*row_bytes, row_bytes);
+        }
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < 32; ++i)
+            noc_async_write<row_bytes>(base+i*row_bytes, src.get_noc_addr(row_base+first+i), row_bytes);
+        noc_async_write_barrier();
+    } else
+#endif
+    {
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t row = b * 32 + r;
+            const uint64_t addr = row < n ? src.get_noc_addr(source_row + row) : get_noc_addr(MEM_ZEROS_BASE);
+            noc_async_read(addr, base + r * row_bytes, row_bytes);
+        }
+        noc_async_read_barrier();
     }
-    noc_async_read_barrier();
     cb_push_back(SKV4_CB_ROWS, width);
 #else
     cb_wait_front(SKV4_CB_TILES, width);

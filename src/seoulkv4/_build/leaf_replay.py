@@ -4,7 +4,6 @@ import os
 
 from . import (
     dm,
-    kmeans,
     leaf_batches,
     leaf_reduce,
     leaf_routes,
@@ -86,19 +85,12 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256, packed_spill=Fal
             **options,
         )
 
-    gather = flow(
-        Op.GATHER,
-        leaf_batches.GATHER_BUCKETS,
-        dict(keys=x["source"], indices=x["seeds"], centroids=x["centers"]),
-        (row_bytes, 64, row_bytes),
-        kmeans.gather_scratch(head_dim),
-    )
     tile = flow(
         Op.TILE,
         tiling.TILE_OPERANDS,
-        dict(rows=x["source"], tiles=x["key_tiles"]),
-        (row_bytes, 2048),
-        64,
+        dict(rows=x["source"], tiles=x["key_tiles"], indices=x["seeds"]),
+        (row_bytes, 2048, 64),
+        3 * 64,  # An unaligned tile can span three pages of seed IDs.
         compute=tiling.COMPUTE,
         compute_cbs=tiling.buffers(tt, head_dim),
         compute_uses_jobs=True,
@@ -145,7 +137,7 @@ def body(tt, device, local, x, r0, iterations, *, head_dim=256, packed_spill=Fal
         compute=leaf_reduce.compute(True),
         compute_cbs=leaf_reduce.buffers(tt, True, head_dim),
     )
-    return (gather, tile) + iterations * (one, update) + (two,)
+    return (tile,) + iterations * (one, update) + (two,)
 
 
 def can_trace(tt, device):

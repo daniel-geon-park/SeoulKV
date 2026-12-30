@@ -1,4 +1,4 @@
-"""Materialize a trace-independent packet of seven Leaf jobs on each worker."""
+"""Materialize a trace-independent packet of six Leaf jobs on each worker."""
 
 from dataclasses import dataclass
 from enum import IntEnum
@@ -9,19 +9,20 @@ from .leaf_scoring import ARGS as SCORE, SPILL, FRESH_HISTORY
 
 
 class Op(IntEnum):
-    GATHER = 0
-    TILE = 1
-    ONE = 2
-    READER = 3
-    WRITER = 4
-    TWO = 5
-    EMIT = 6
+    TILE = 0
+    ONE = 1
+    READER = 2
+    WRITER = 3
+    TWO = 4
+    EMIT = 5
 
 
-# The wire layout is also the named ABI of the eager kernel. The first
-# words bind TensorAccessors. Page offsets select a range inside an arena.
-GATHER = "keys indices centroids first last live id_offset key_base cent_base key_row center_row"
-TILE = "rows tiles first last src dst rows_count row_base source_row"
+# Each record starts with the TensorAccessor bindings. TILE gathers
+# initial centers when live is nonzero and reads key rows otherwise.
+TILE = (
+    "rows tiles indices first last src dst rows_count row_base source_row "
+    "id_offset live key_row"
+)
 UPDATE = (
     "keys routes tiles output key_base route_base tile_base out_base rows "
     "shards cfirst groups key_row center_row route_page"
@@ -36,12 +37,12 @@ FINAL = " ".join(field.name for field in SPILL.fields)
 # the extra top-1 word, the number of writers in this bucket.
 FIELDS = [
     x.split()
-    for x in (GATHER, TILE, ASSIGN + " parts", UPDATE, UPDATE, FINAL, EMIT)
+    for x in (TILE, ASSIGN + " parts", UPDATE, UPDATE, FINAL, EMIT)
 ]
 WORDS = 16
 PACKET = len(Op) * WORDS
 # One private uint16 ID per row. A score worker only handles a contiguous
-# subset of a single bucket. ADVANCE replaces the seven records alone.
+# subset of a single bucket. ADVANCE replaces the six records alone.
 LOCAL_WORDS = PACKET + s.MAX_ROWS // 2
 PAGES = dict(
     source=512,
@@ -88,7 +89,7 @@ auto* data = reinterpret_cast<uint32_t*>(start);
 for (uint32_t j = 0; j < worker_count*16; ++j) data[j] = 0;
 noc_async_read_barrier();
 
-// GATHER, TILE and UPDATE read the stable partition directly. The
+// TILE and UPDATE read the stable partition directly. The
 // original row and the padded arena destination may differ.
 const uint32_t x = get_arg_val<uint32_t>(BUILD_RT_SOURCE);
 const uint32_t c = get_arg_val<uint32_t>(BUILD_RT_CENTERS);
@@ -157,7 +158,7 @@ if (stage == op_READER || stage == op_WRITER) {
     const uint32_t entries = tile ? 2*count : count;
     auto size = [&](uint32_t i) -> uint32_t {
         if (tile) return (i&1) ? slices[i/2].groups() : slices[i/2].keys();
-        return stage == op_GATHER ? 32*slices[i].groups() : slices[i].rows;
+        return slices[i].rows;
     };
     uint32_t total = 0;
     for (uint32_t i=0; i<entries; ++i) total += size(i);
@@ -168,15 +169,13 @@ if (stage == op_READER || stage == op_WRITER) {
         const uint32_t n = size(i);
         for (uint32_t first=0; first<n; first+=chunk, ++cursor) {
             const uint32_t last = first+chunk < n ? first+chunk : n;
-            if (stage == op_GATHER) {
-                reinterpret_cast<GATHERRecord*>(start)[cursor] = {
-                    x, get_arg_val<uint32_t>(BUILD_RT_SEEDS), c, first, last, b.leaves,
-                    b.leaf, x, c, b.offset, b.center_row};
-            } else if (tile) {
+            if (tile) {
                 reinterpret_cast<TILERecord*>(start)[cursor] = {
-                    x, xt, first, last, (i&1) ? c : x, (i&1) ? ct : xt,
+                    x, xt, get_arg_val<uint32_t>(BUILD_RT_SEEDS), first, last,
+                    (i&1) ? c : x, (i&1) ? ct : xt,
                     (i&1) ? 32*b.groups() : b.rows, (i&1) ? b.center_row : b.key_row,
-                    (i&1) ? b.center_row : b.offset};
+                    (i&1) ? b.center_row : b.offset, (i&1) ? b.leaf : 0,
+                    (i&1) ? b.leaves : 0, (i&1) ? b.offset : 0};
             } else {
                 reinterpret_cast<EMITRecord*>(start)[cursor] = {
                     lab, get_arg_val<uint32_t>(BUILD_RT_TOKENS), c,
