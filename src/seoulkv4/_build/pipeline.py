@@ -125,7 +125,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         at = perf_counter()
         logger.info("head %s: centroid packing", head)
         # SORT publishes the inverse permutation before GROUP and HISTO start.
-        inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
+        inverse = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
         histogram, histogram_program = postings.histogram_program(
             tt, device, clustered["memberships"], inverse, nc,
             packed_rows=clustered.get("packed_rows"),

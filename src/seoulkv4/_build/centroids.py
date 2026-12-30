@@ -65,9 +65,11 @@ def build(
         scratch=64,
         companion=next_seeds,
     )
-    permutation = allocate(tt, device, nc // 16, 16, tt.uint32)
+    # Radix sort writes both tables in four-byte fragments. Distribute
+    # their 64-byte pages across L1 for the following GROUP and HISTO.
+    permutation = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     if inverse is None:
-        inverse = allocate(tt, device, nc // 16, 16, tt.uint32)
+        inverse = allocate(tt, device, nc // 16, 16, tt.uint32, l1=True)
     status = allocate(tt, device, 1, 16, tt.uint32)
     stable_order(
         tt,
