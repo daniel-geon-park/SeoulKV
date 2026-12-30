@@ -38,11 +38,21 @@ ENUMERATE = r"""
         uint32_t index = 0;
         // Skip whole words on the first partial block. Threshold ties are
         // already resolved by Coarse, so only a nonzero nibble matters.
+        auto count_tags = [](uint32_t value) {
+            const uint32_t bits = (((value & 0x77777777u) + 0x77777777u) | value) & 0x88888888u;
+            return uint32_t(__builtin_popcount(bits));
+        };
+        // With at least 32 survivors to skip, at least four complete words
+        // remain. Read them together and count their live nibbles in parallel.
+        while (skip >= 32) {
+            const uint32_t a = words[index], b = words[index+1];
+            const uint32_t c = words[index+2], d = words[index+3];
+            index += 4;
+            skip -= count_tags(a) + count_tags(b) + count_tags(c) + count_tags(d);
+        }
         while (skip) {
             word = words[index++];
-            const uint32_t bits = (((word & 0x77777777u) + 0x77777777u) | word) & 0x88888888u;
-            const uint32_t pairs = ((bits >> 3) & 0x01010101u) + ((bits >> 7) & 0x01010101u);
-            const uint32_t n = (pairs * 0x01010101u) >> 24;
+            const uint32_t n = count_tags(word);
             if (n <= skip) {
                 skip -= n;
                 word = 0;
