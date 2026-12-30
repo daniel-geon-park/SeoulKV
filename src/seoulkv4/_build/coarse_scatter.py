@@ -10,6 +10,9 @@ class CB(IntEnum):
     KEYS = 2
     TAGS = 3
     SUMS = 4
+    PEER_KEYS = 5
+    PEER_TAGS = 6
+    PEER_SUMS = 7
 
 
 HEADER = cpp_defines(CB) + """
@@ -21,7 +24,11 @@ DATAFLOW = HEADER + f"#define PARTIAL_READER {int(dm.BuildCB.SCRATCH)}\n" + r"""
 constexpr uint32_t centers = get_compile_time_arg_val(BUILD_CT_CENTERS);
 static_assert(centers <= 128 && centers % 32 == 0);
 const uint32_t worker = get_arg_val<uint32_t>(BUILD_RT_WORKER);
-[[maybe_unused]] const uint32_t start = worker * centers;
+const uint32_t start = worker * centers;
+constexpr bool peer = BUILD_SCRATCH != PARTIAL_READER;
+constexpr uint32_t in = peer ? SKV4_CB_PEER_KEYS : SKV4_CB_KEYS;
+constexpr uint32_t tags_cb = peer ? SKV4_CB_PEER_TAGS : SKV4_CB_TAGS;
+constexpr uint32_t out = peer ? SKV4_CB_PEER_SUMS : SKV4_CB_SUMS;
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t n = last - first;
@@ -35,7 +42,10 @@ auto id = [&](uint32_t r) -> uint32_t {
     const uint32_t i = first%32 + r;
     return ids[(i/32)*64 + i%32];
 };
-#if BUILD_SCRATCH == PARTIAL_READER
+// Each RISC owns alternating complete quartets. The two private
+// queues can progress independently, including on an empty quartet.
+auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
+for (uint32_t c = 0; c < centers; ++c) cnt[16*c] = 0;
 // At most 64 x 32 rows per worker. Pack the 11-bit local row and its
 // nonzero four-bit tag together, leaving zero for the end of a list.
 auto links = reinterpret_cast<tt_l1_ptr uint16_t*>(labels_base + pages*64);
@@ -44,17 +54,19 @@ noc_async_read_barrier();
 // Prepend in reverse order to sum every centroid in token order.
 for (uint32_t r = n; r > 0;) {
     const uint32_t c = id(--r);
+    if (((c/4) & 1u) != uint32_t(peer)) continue;
+    ++cnt[16*c];
     links[r] = heads[c/4];
     heads[c/4] = (r << 4) | 4u | (c & 3u);
 }
-for (uint32_t g = 0; g < centers/4; ++g) {
+for (uint32_t g = peer; g < centers/4; g += 2) {
     uint32_t link = heads[g];
     // Even an empty quartet emits one tag and an all-zero sum tile.
     do {
-        cb_reserve_back(SKV4_CB_KEYS, batch_tiles);
-        cb_reserve_back(SKV4_CB_TAGS, 1);
-        const uint32_t data = get_write_ptr(SKV4_CB_KEYS);
-        auto tags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_TAGS));
+        cb_reserve_back(in, batch_tiles);
+        cb_reserve_back(tags_cb, 1);
+        const uint32_t data = get_write_ptr(in);
+        auto tags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tags_cb));
         for (uint32_t t = 0; t < batch_tiles; ++t) {
             uint32_t word = 0;
             for (uint32_t i = 0; i < 4 && link; ++i) {
@@ -67,29 +79,25 @@ for (uint32_t g = 0; g < centers/4; ++g) {
             if (!link) break;
         }
         noc_async_read_barrier();
-        cb_push_back(SKV4_CB_KEYS, batch_tiles);
-        cb_push_back(SKV4_CB_TAGS, 1);
+        cb_push_back(in, batch_tiles);
+        cb_push_back(tags_cb, 1);
     } while (link);
 }
-#else
-// Count directly on the output RISC while the input RISC builds lists.
-auto cnt = reinterpret_cast<tt_l1_ptr uint32_t*>(base);
-for (uint32_t i = 0; i < centers; ++i) cnt[16*i] = 0;
-noc_async_read_barrier();
-for (uint32_t r = 0; r < n; ++r) ++cnt[16*id(r)];
-for (uint32_t c = 0; c < centers; ++c)
-    noc_async_write<64>(base+c*64, counts.get_noc_addr(start+c), 64);
-noc_async_write_barrier();
-for (uint32_t c = 0; c < centers; c += 4) {
-    cb_wait_front(SKV4_CB_SUMS, 1);
-    const uint32_t data = get_read_ptr(SKV4_CB_SUMS);
-    for (uint32_t i = 0; i < 4; ++i)
+// Keep all output groups in their CB so the readers cannot block the
+// compute stream by waiting for input space before draining results.
+for (uint32_t g = peer; g < centers/4; g += 2) {
+    const uint32_t c = g*4;
+    cb_wait_front(out, 1);
+    const uint32_t data = get_read_ptr(out);
+    for (uint32_t i = 0; i < 4; ++i) {
+        noc_async_write<64>(base+(c+i)*64, counts.get_noc_addr(start+c+i), 64);
         noc_async_write<4*SKV4_DIM>(data+i*1024, sums.get_noc_addr(start+c+i), 4*SKV4_DIM);
+    }
     noc_async_write_barrier();
-    cb_pop_front(SKV4_CB_SUMS, 1);
+    cb_pop_front(out, 1);
 }
-#endif
 """
+
 
 COMPUTE = HEADER + r"""
 #include "api/compute/compute_kernel_api.h"
@@ -121,12 +129,14 @@ inline void add_members(uint32_t word, uint32_t reset) {
 }
 #endif
 void kernel_main() {
-    constexpr auto in = SKV4_CB_KEYS, tags = SKV4_CB_TAGS, out = SKV4_CB_SUMS;
-    compute_kernel_hw_startup(in, in, out);
-    copy_tile_to_dst_init_short(in);
+    compute_kernel_hw_startup(SKV4_CB_KEYS, SKV4_CB_KEYS, SKV4_CB_SUMS);
+    copy_tile_to_dst_init_short(SKV4_CB_KEYS);
     MATH(SFPU_UNARY_INIT(unused));
     const uint32_t groups = get_arg_val<uint32_t>(BUILD_RT_GROUPS);
     for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t in = (g & 1u) ? SKV4_CB_PEER_KEYS : SKV4_CB_KEYS;
+        const uint32_t tags = (g & 1u) ? SKV4_CB_PEER_TAGS : SKV4_CB_TAGS;
+        const uint32_t out = (g & 1u) ? SKV4_CB_PEER_SUMS : SKV4_CB_SUMS;
         tile_regs_acquire();
         [[maybe_unused]] uint32_t first = 1;
         bool done = false;
@@ -178,7 +188,10 @@ def program(tt, device, rows, labels, sums, counts, centers, work, tiles):
         compute_cbs=(
             (CB.KEYS, tt.bfloat16, 2048, 16),
             (CB.TAGS, tt.uint32, 4096, 4),
-            (CB.SUMS, tt.float32, 4096, 4),
+            (CB.SUMS, tt.float32, 4096, centers // 8),
+            (CB.PEER_KEYS, tt.bfloat16, 2048, 16),
+            (CB.PEER_TAGS, tt.uint32, 4096, 4),
+            (CB.PEER_SUMS, tt.float32, 4096, centers // 8),
         ),
         dst_full_sync=True,
     )
