@@ -1208,14 +1208,31 @@ void kernel_main() {
         uint32_t status = 0;
         auto build = [&](uint32_t p) {
             for (uint32_t col = 16; col < 32; ++col) {
-                #pragma GCC unroll 8
-                for (uint32_t row = 0; row < (p + 31) / 32; ++row) {
-                    const uint32_t rank = row * 32 + col;
-                    if (rank < p) {
-                        const uint32_t i = native[col * 16 + row] & 0xffffu;
-                        positions[rank] = i;
+                if (p == 256) {
+                    uint32_t ids[8];
+                    #pragma GCC unroll 8
+                    for (uint32_t row=0; row<8; ++row)
+                        ids[row] = native[col*16 + row] & 0xffffu;
+                    #pragma GCC unroll 8
+                    for (uint32_t row=0; row<8; ++row)
+                        positions[row*32 + col] = ids[row];
+                    // Two ranks can share a word. Retain the ordered read/modify/write.
+                    #pragma GCC unroll 8
+                    for (uint32_t row=0; row<8; ++row) {
+                        const uint32_t i = ids[row];
                         if (i >= selector_live) status = 1;
                         else bitmap[i / 32] |= 1u << (i % 32);
+                    }
+                } else {
+                    #pragma GCC unroll 8
+                    for (uint32_t row = 0; row < (p + 31) / 32; ++row) {
+                        const uint32_t rank = row * 32 + col;
+                        if (rank < p) {
+                            const uint32_t i = native[col * 16 + row] & 0xffffu;
+                            positions[rank] = i;
+                            if (i >= selector_live) status = 1;
+                            else bitmap[i / 32] |= 1u << (i % 32);
+                        }
                     }
                 }
             }
@@ -2475,14 +2492,15 @@ void kernel_main() {
         auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
         auto own_bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch);
 #if SKV4_CODEGEN_DIRECT_ROWS
-        // Four reserved slices can store another complete bitmap until
-        // the exchange. The two RISCs write disjoint native columns.
-        static_assert(4 * MAX_SLICE_BYTES >= BITMAP_BYTES);
+        // The count barrier releases LIST_OFF only after every owner
+        // drained both maps. Use its first words for NCRISC's own map
+        // and the same remote slice offsets as BRISC.
+        static_assert(LIST_OFF + LOOKUP_OFF <= CONTROL_OFF);
         cb_reserve_back(SKV4_CB_UPPER_DONE, 1);
         auto req = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_DONE));
         req[0] = P;
         req[1] = used_bytes;
-        req[2] = union_scratch + REMOTE_OFF;
+        req[2] = union_scratch + LIST_OFF;
         req[3] = get_read_ptr(SKV4_CB_FRONTIER_VALUES);
         req[4] = scratch;
         __sync_synchronize();
@@ -2500,14 +2518,31 @@ void kernel_main() {
         // Walk contiguous groups of native ranks. Scatter positions in the
         // original order. Bitmap updates commute even when a word repeats.
         for (uint32_t col = 0; col < columns; ++col) {
-            #pragma GCC unroll 8
-            for (uint32_t row = 0; row < (P + 31) / 32; ++row) {
-                const uint32_t rank = row * 32 + col;
-                if (rank < P) {
-                    const uint32_t i = native[col * 16 + row] & 0xffffu;
-                    positions[rank] = i;
+            if (P == 256) {
+                uint32_t ids[8];
+                #pragma GCC unroll 8
+                for (uint32_t row=0; row<8; ++row)
+                    ids[row] = native[col*16 + row] & 0xffffu;
+                #pragma GCC unroll 8
+                for (uint32_t row=0; row<8; ++row)
+                    positions[row*32 + col] = ids[row];
+                // Two ranks can share a word. Retain the ordered read/modify/write.
+                #pragma GCC unroll 8
+                for (uint32_t row=0; row<8; ++row) {
+                    const uint32_t i = ids[row];
                     if (i >= LIVE) local_status = 1;
                     else own_bitmap[i / 32] |= 1u << (i % 32);
+                }
+            } else {
+                #pragma GCC unroll 8
+                for (uint32_t row = 0; row < (P + 31) / 32; ++row) {
+                    const uint32_t rank = row * 32 + col;
+                    if (rank < P) {
+                        const uint32_t i = native[col * 16 + row] & 0xffffu;
+                        positions[rank] = i;
+                        if (i >= LIVE) local_status = 1;
+                        else own_bitmap[i / 32] |= 1u << (i % 32);
+                    }
                 }
             }
         }
@@ -2515,10 +2550,6 @@ void kernel_main() {
         cb_wait_front(SKV4_CB_UPPER_JOB, 1);
         local_status |= *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_UPPER_JOB));
         cb_pop_front(SKV4_CB_UPPER_JOB, 1);
-        auto other = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(union_scratch + REMOTE_OFF);
-        #pragma GCC unroll 8
-        for (uint32_t w = 0; w < used_bytes / 4; ++w)
-            own_bitmap[w] |= other[w];
 #endif
         cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
         __sync_synchronize();
@@ -2559,9 +2590,13 @@ void kernel_main() {
         for (uint32_t h = 0; h < 4; ++h) {
             if (h == owner) continue;
             const uint32_t xy = union_xy(h);
-            noc_async_read(get_noc_addr(xy & 255, xy >> 8, union_scratch + page_first * 16),
-                union_scratch + REMOTE_OFF + h * MAX_SLICE_BYTES,
-                owner_pages * 16);
+            const uint32_t from = union_scratch + page_first * 16;
+            const uint32_t to = union_scratch + REMOTE_OFF + h * MAX_SLICE_BYTES;
+            noc_async_read(get_noc_addr(xy & 255, xy >> 8, from), to, owner_pages * 16);
+#if SKV4_CODEGEN_DIRECT_ROWS
+            noc_async_read(get_noc_addr(xy & 255, xy >> 8, from + LIST_OFF),
+                to + LIST_OFF, owner_pages * 16);
+#endif
         }
     }
     // Load only this owner's contiguous tag slice, rather than all tags on one
@@ -2609,10 +2644,16 @@ void kernel_main() {
                   : union_scratch + REMOTE_OFF + 3 * MAX_SLICE_BYTES);
     uint32_t count = 0;
     for (uint32_t w = 0; w < owner_pages * 4; ++w) {
-        const uint32_t word0 = bitmap0[w];
-        const uint32_t word1 = bitmap1[w];
-        const uint32_t word2 = bitmap2[w];
-        const uint32_t word3 = bitmap3[w];
+        uint32_t word0 = bitmap0[w], word1 = bitmap1[w];
+        uint32_t word2 = bitmap2[w], word3 = bitmap3[w];
+#if SKV4_CODEGEN_DIRECT_ROWS
+        // Merge only the owner's slice, in parallel on all owners.
+        constexpr uint32_t delta = LIST_OFF / 4;
+        word0 |= bitmap0[w + delta];
+        word1 |= bitmap1[w + delta];
+        word2 |= bitmap2[w + delta];
+        word3 |= bitmap3[w + delta];
+#endif
         uint32_t remaining = word0 | word1 | word2 | word3;
         const uint32_t global = first_pos + w * 32;
         // A shared position loads its tag once, but retain both outcomes:
@@ -2696,8 +2737,15 @@ void kernel_main() {
     auto list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         union_scratch + LIST_OFF) + (prefix & 15u);
     const uint32_t emitted = count;
-    #pragma GCC unroll 8
-    for (uint32_t i = 0; i < emitted; ++i) list[i] = lookup[i];
+    uint32_t index = 0;
+    for (; index + 8 <= emitted; index += 8) {
+        uint32_t values[8];
+        #pragma GCC unroll 8
+        for (uint32_t j=0; j<8; ++j) values[j] = lookup[index+j];
+        #pragma GCC unroll 8
+        for (uint32_t j=0; j<8; ++j) list[index+j] = values[j];
+    }
+    for (; index < emitted; ++index) list[index] = lookup[index];
 #if SKV4_PROFILE_PACKED_CLOCKS
     DeviceTimestampedData("SKV_FN_DU_ENUM_E", 0);
 #endif
