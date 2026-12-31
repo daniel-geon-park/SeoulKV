@@ -36,17 +36,26 @@ FILTER_SHARDS = r"""
     constexpr uint32_t SHARDS=4;
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    constexpr uint32_t CAP=GROUP/2+1;
+    // Both RISCs initialize only the positions used by this head.
+    // The writer also partitions the survivors and issues the output.
+#if BUILD_SCRATCH == 0
+    cb_reserve_back(0,1);
+    const uint32_t begin=0, heads=(h+1)/2;
+#else
+    const uint32_t begin=(h+1)/2, heads=h-begin;
+#endif
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
     using Words=volatile tt_l1_ptr uint32_t*;
-    const uint32_t src=base+64, dst=src+GROUP*K*4;
+    const uint32_t src=base+64, dst=src+CAP*K*4;
     auto meta=reinterpret_cast<Words>(base);
     auto order=reinterpret_cast<Words>(src);
-    auto own=order+h*K;
-    auto chosen=reinterpret_cast<Words>(dst);
+    auto own=order+heads*K;
     auto seen=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst+SHARDS*K*4);
     noc_async_read(counts.get_noc_addr(kv),base,64);
-    for(uint32_t i=0;i<=h;++i)
-        noc_async_read(frontier.get_noc_addr(kv*GROUP+i),src+i*K*4,K*4);
+    for(uint32_t i=0;i<heads;++i)
+        noc_async_read(frontier.get_noc_addr(kv*GROUP+begin+i),src+i*K*4,K*4);
+    noc_async_read(frontier.get_noc_addr(kv*GROUP+h),src+heads*K*4,K*4);
     noc_async_read_barrier();
     const uint32_t n=meta[0], live=n<K ? n : K;
     uint32_t error=meta[1];
@@ -61,22 +70,32 @@ FILTER_SHARDS = r"""
     // position is checked at its source before PACK_SHARDS can use it.
     constexpr uint32_t MARKS=get_compile_time_arg_val(BUILD_CT_MARKS);
     static_assert((MARKS & (MARKS-1))==0 && K%8==0);
-    for(uint32_t i=0;i<h*K;i+=8) {
+    for(uint32_t i=0;i<heads*K;i+=8) {
         uint32_t indices[8];
         #pragma GCC unroll 8
         for(uint32_t j=0;j<8;++j) indices[j]=order[i+j];
         #pragma GCC unroll 8
         for(uint32_t j=0;j<8;++j) seen[indices[j]&(MARKS-1)]=1;
     }
+#if BUILD_SCRATCH == 0
+    meta[1]=error;
+    cb_push_back(0,1);
+#else
+    cb_wait_front(0,1);
+    const uint32_t other=get_read_ptr(0);
+    const auto previous=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(other+64+(CAP+SHARDS)*K*4);
+    error|=reinterpret_cast<Words>(other)[1];
+    auto chosen=reinterpret_cast<Words>(dst);
     uint32_t lengths[SHARDS]={};
     const uint32_t a=(n+3)/4, b=(n/4)*2+(n%4<2 ? n%4 : 2), c=n-n/4;
     if(!error) for(uint32_t i=0;i<live;++i) {
         const uint32_t pos=own[i];
-        if(seen[pos]) continue;
+        if(seen[pos]|previous[pos]) continue;
         seen[pos]=1;
         const uint32_t s=(pos>=a)+(pos>=b)+(pos>=c);
         chosen[s*K+lengths[s]++]=pos;
     }
+    cb_pop_front(0,1);
     const uint32_t part=kv*GROUP+h;
     for(uint32_t s=0;s<SHARDS;++s) {
         meta[4+s]=lengths[s];
@@ -86,6 +105,7 @@ FILTER_SHARDS = r"""
     meta[1]=error;
     noc_async_write(base,parts.get_noc_addr(part),64);
     noc_async_write_barrier();
+#endif
 """
 
 

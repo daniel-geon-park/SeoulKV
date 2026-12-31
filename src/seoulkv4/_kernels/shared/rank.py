@@ -90,7 +90,9 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     # Use a power-of-two mark table with an extra sentinel. Invalid
     # positions are reported by their own query before the join publishes.
     marks = 1 << max(6, pool.stride.bit_length())
-    # Each query owns a 4-shard output and marks its predecessors locally.
+    # The two dataflow processors own disjoint mark tables. The reader
+    # hands off a completed table through its single scratch page.
+    jobs = [dict(kv=i // group, lane=i % group) for i in range(layout.n_heads)]
     gather = dataflow_program(
         tt,
         device,
@@ -98,8 +100,9 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         dict(counts=pool.counts, frontier=frontier, parts=parts, pieces=pieces),
         pages=dict(counts=64, frontier=4 * keep, parts=64, pieces=4 * keep),
         scalars=dict(keep=keep, group=group, marks=marks),
-        jobs=[dict(kv=i // group, lane=i % group) for i in range(layout.n_heads)],
-        scratch=64 + (group + 4) * keep * 4 + marks,
+        jobs=jobs,
+        writer_jobs=jobs,
+        scratch=64 + (group // 2 + 5) * keep * 4 + marks,
     )
     # Pack pages independently. Preserve the coordinates used by the FP32 cache.
     rows = (output.pages + workers - 1) // workers * ROWS
