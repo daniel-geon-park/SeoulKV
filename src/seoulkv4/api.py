@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from seoulkv4 import _runtime
+from seoulkv4._heads import HeadLayout, TILE_ROWS, validate_q_heads
 from seoulkv4._spec import validate_context
 from seoulkv4._build.suffix import write_record
 from seoulkv4.config import SeoulKV4Config, _KernelOptions
@@ -58,6 +59,7 @@ class SeoulKV4:
             context,
             self._config.stage15_capacity,
             self._config.debug,
+            n_kv_heads=index._spec.n_kv_heads,
             visible_length=visible_length,
             append_enabled=append_capacity is not None,
         )
@@ -73,9 +75,11 @@ class SeoulKV4:
             if (
                 q.device.type != "cpu"
                 or q.dtype != torch.bfloat16
-                or tuple(q.shape) != (1, 1, 16, head_dim)
+                or q.ndim != 4
+                or tuple(q.shape) != (1, 1, q.shape[2], head_dim)
             ):
-                raise ValueError("expected CPU BF16 Q [1,1,16,D]")
+                raise ValueError("expected CPU BF16 Q [1,1,H,D]")
+            validate_q_heads(q.shape[2])
             # One reduction on the replay submission thread. aminmax propagates
             # NaNs and captures both signs of infinity without a per-element mask.
             lo, hi = q.aminmax()
@@ -85,6 +89,15 @@ class SeoulKV4:
         from seoulkv4._kernels.query_prepare.host import validate_device_query
 
         validate_device_query(_runtime._ttnn(), q, device=device, head_dim=head_dim)
+
+    def _check_query(self, q):
+        self._validate_query(q, device=self._device, head_dim=self._index._spec.head_dim)
+        h = int(q.shape[2])
+        if self._args.n_heads is None:
+            HeadLayout(h, self._args.n_kv_heads)
+        elif h != self._args.n_heads:
+            raise ValueError("Q head count changed after initialization")
+        return h
 
     def _require_open(self):
         if self._closed:
@@ -179,9 +192,7 @@ class SeoulKV4:
 
     def _bind_query(self, q):
         # Private benchmark trace bridge: binding stays outside capture/replay.
-        self._validate_query(
-            q, device=self._device, head_dim=self._index._spec.head_dim
-        )
+        self._check_query(q)
         _runtime.bind_query(self._require_initialized(), q, self._args)
 
     def _run_bound(self):
@@ -199,13 +210,12 @@ class SeoulKV4:
         if self._state is None:
             # Reject invalid input before allocating anything. On a warm
             # workspace _bind_query already performs the full input check.
-            self._validate_query(
-                q, device=self._device, head_dim=self._index._spec.head_dim
-            )
+            args = replace(self._args, n_heads=self._check_query(q))
             self._tt = _runtime._ttnn()
             self._state = _runtime.initialize(
-                self._tt, self._device, q, self._index, self._args
+                self._tt, self._device, q, self._index, args
             )
+            self._args = args
         self._bind_query(q)
         return self._run_bound()
 
@@ -253,7 +263,9 @@ class SeoulKV4:
         if not self._has_result:
             raise RuntimeError("no valid decode result available")
         ids = self._tt.to_torch(state["selector"]["debug_indices"])
-        return {"selected_ids": ids.reshape(4, 4, -1)[..., :100].long()}
+        layout = state["layout"]
+        pages = ids.reshape(layout.n_kv_heads, layout.blocks * TILE_ROWS, -1)
+        return {"selected_ids": pages[:, :layout.group, :self._args.topk].long()}
 
     def close(self) -> None:
         """Release this instance's references after pending work; never close the device."""

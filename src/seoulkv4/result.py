@@ -6,9 +6,11 @@ import weakref
 
 import torch
 
+from ._heads import TILE_ROWS
+
 
 class DecodeResult:
-    """Four native slot tensors, valid until the next public run or close."""
+    """One native tensor per KV head, valid until the next public run or close."""
 
     def __init__(self, owner, generation):
         self._owner_ref = weakref.ref(owner)
@@ -24,17 +26,20 @@ class DecodeResult:
 
     @property
     def device_tensors(self) -> tuple:
-        """Native layout per KV head: [1, 32, 4, D]. Do not retain across close."""
+        """Native layout per KV head: [ceil(G/4), 32, 4, D]. Do not retain across close."""
         return tuple(self._owner()._require_initialized()["selector"]["outputs"])
 
     def to_torch(self) -> torch.Tensor:
-        """Synchronize and copy the head diagonal into a CPU [1,1,16,D] tensor."""
+        """Synchronize and copy the head diagonal into a CPU [1,1,H,D] tensor."""
         owner = self._owner()
         owner.synchronize()
         # Host model autocast must preserve the BF16 wire format at readback.
         with torch.autocast("cpu", enabled=False):
             groups = []
+            layout = owner._require_initialized()["layout"]
+            lanes = torch.arange(TILE_ROWS)
             for item in self.device_tensors:
-                rows = owner._tt.to_torch(item)[0]
-                groups.append(torch.stack([rows[g, g] for g in range(4)]))
-            return torch.cat(groups, dim=0).reshape(1, 1, 16, -1).contiguous()
+                rows = owner._tt.to_torch(item)
+                diagonal = rows[:, lanes, lanes].flatten(0, 1)
+                groups.append(diagonal[:layout.group])
+            return torch.cat(groups, dim=0).reshape(1, 1, layout.n_heads, -1).contiguous()

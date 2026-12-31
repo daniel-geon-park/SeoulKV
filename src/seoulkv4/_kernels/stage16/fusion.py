@@ -15,7 +15,7 @@ from seoulkv4._kernels.stage16.fusion_abi import (
 from seoulkv4._kernels.stage16.fusion_abi import FusionSemaphore as SEM
 
 
-def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_middle=False):
+def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_middle=False, live_mask=15):
     tiles = head_dim // 32
     local = n16 // 4
     if local > 2048 or n16 % 4:
@@ -93,7 +93,7 @@ def combine(tt, a, b, *, n16, context, head_dim=256, retained_dram=False, local_
                     local=local,
                     id_bits=ids,
                     head_dim=head_dim,
-                    **({"retained_dram": retained_dram, "local_middle": local_middle} if kind == "reader" else {}),
+                    **({"retained_dram": retained_dram, "local_middle": local_middle, "live_mask": live_mask} if kind == "reader" else {}),
                 ),
                 source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=cores,

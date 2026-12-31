@@ -77,6 +77,9 @@ inline uint32_t collect_union(
         noc_semaphore_wait_min(ready, 1);
         const uint32_t take = *ready - 1;  // Empty prefixes also signal.
         noc_semaphore_set(ready, 0);
+#if SKV4_CODEGEN_LIVE_MASK != 15
+        if (!(SKV4_CODEGEN_LIVE_MASK & (1u << h))) continue;
+#endif
         if (!take) continue;
         const auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             ranked_packet + h * LIST_BYTES);
@@ -489,13 +492,14 @@ def compute(*, local, id_bits, head_dim=256):
     )
 
 
-def reader(*, local, id_bits, head_dim=256, retained_dram=False, local_middle=False):
+def reader(*, local, id_bits, head_dim=256, retained_dram=False, local_middle=False, live_mask=15):
     from seoulkv4._spec import kernel_layout
 
     return (
         kernel_layout(head_dim)
         + f"#define SKV4_MIDDLE_BLOCK_ROWS {MIDDLE_BLOCK_ROWS}\n"
         + f"#define SKV4_LOCAL_MIDDLE {int(local_middle)}\n"
+        + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_RETAINED_DRAM {int(retained_dram)}\n"
         + header("reader", local=local, id_bits=id_bits)
         + DATAFLOW

@@ -102,6 +102,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         head_dim=dim,
         retained_dram=visible_end is not None,
         local_middle=prefetched,
+        live_mask=options["union_inputs"].get("live_mask", 15),
     )
 
     combined = combine_attention(
@@ -115,6 +116,7 @@ def build_chain(builder, ttnn, device, inputs, options):
         zones=attention_zones,
         visible_end=visible_end,
         dense_k=options["union_inputs"].get("dense_k"),
+        live_mask=options["union_inputs"].get("live_mask", 15),
     )
     programs = (combined,)
     return dict(

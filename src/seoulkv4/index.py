@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from seoulkv4 import _payload
-from seoulkv4._heads import validate_kv_heads
+from seoulkv4._heads import TILE_ROWS, validate_kv_heads
 from seoulkv4._postings import bound_cell
 from seoulkv4._spec import (
     HEAD_DIMS,
@@ -472,9 +472,10 @@ class SeoulKV4Index:
         """Private per-instance descriptors; the selector receives live device tags."""
         # Builders need CPU shape witnesses only when external Q/norm operands
         # are supplied. Device-first initialization must never read back Q.
+        k = self._spec.n_kv_heads
         if q is None:
-            q = torch.zeros((1, 1, 16, self._spec.head_dim), dtype=torch.bfloat16)
-        queries = q.reshape(4, 4, self._spec.head_dim)
+            q = torch.zeros((k, TILE_ROWS, self._spec.head_dim), dtype=torch.bfloat16)
+        queries = q.reshape(k, -1, self._spec.head_dim)
         cells, _ = self._reference_bundle()
         return [
             dict(

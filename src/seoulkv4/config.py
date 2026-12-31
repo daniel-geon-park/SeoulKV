@@ -33,11 +33,11 @@ class _KernelOptions:
     context_len: int
     skv4_stage15_candidates: int
     skv4_debug_indices: bool
+    n_kv_heads: int
+    n_heads: int | None = None
     visible_length: int | None = None
     append_enabled: bool = False
     n_conc = seq_len = 1
-    n_kv_heads = 4
-    n_heads = 16
     topk = 100
     skv4_stage15_m = 2048
     skv4_stage15_union_m = 1600

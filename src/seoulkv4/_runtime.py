@@ -5,6 +5,7 @@ import os
 import torch
 
 from seoulkv4 import _payload
+from seoulkv4._heads import HeadLayout, TILE_ROWS
 from seoulkv4._spec import middle_page_bytes
 from seoulkv4._kernels.common.query_metadata import check_query_errors
 from seoulkv4._kernels.query_prepare import abi as query_prepare_abi
@@ -52,8 +53,11 @@ def update_visible_length(state, zones):
 
 def initialize(ttnn, device, q, index, args):
     context, d = index._zones.context, index._spec.head_dim
-    group = args.n_heads // args.n_kv_heads
-    slots = args.n_conc * args.n_kv_heads
+    layout = HeadLayout(args.n_heads, args.n_kv_heads)
+    if layout.blocks > 1:
+        raise ValueError("KV union across multiple tiles is not available yet")
+    group = TILE_ROWS
+    slots = layout.n_kv_heads
     n = group * args.skv4_stage15_union_m
 
     static = index._materialize(ttnn, device)
@@ -117,6 +121,7 @@ def initialize(ttnn, device, q, index, args):
         "prefix2": selector15["prefix2"],
         "query": prepared_query["matrix"],
         "input_counts": selector15["union_counts"],
+        "live_mask": layout.tiles[0].mask,
         "local_middle": selector15["local_middle"],
     }
     visible_end = None
@@ -172,7 +177,8 @@ def initialize(ttnn, device, q, index, args):
         "kv8": kv8,
         "q_sparse": q_sparse,
         "candidates": candidates,
-        "group": group,
+        "layout": layout,
+        "group": layout.group,
         "slots": slots,
         "n_conc": args.n_conc,
         "n_kv_heads": args.n_kv_heads,
@@ -226,7 +232,8 @@ def metadata(state):
 
     stored = dense_pages(dense + zones.padding) * 2
     scratch_tier = "GDDR" if state.get("visible_end") is not None else "L1"
-    query_bytes = 16 * 2 * state["head_dim"]
+    layout = state["layout"]
+    query_bytes = layout.n_heads * 2 * d
     query = state["stage1_state"]["query_prepare"]
     device_query = query.get("binding_source") == "device"
     implementation = (
@@ -238,6 +245,9 @@ def metadata(state):
             "Live Stage-I coarse -> runtime-dynamic merged Fine (cluster IDs) -> "
             "Stage1.5 CSR ingestion -> " + implementation
         ),
+        "n_heads": layout.n_heads,
+        "n_kv_heads": layout.n_kv_heads,
+        "tiles_per_kv": layout.blocks,
         "attention_zones": zones.metadata(),
         "attention_score_reuse": 100,
         "attention_qk_tokens": dense,
@@ -245,8 +255,8 @@ def metadata(state):
         "attention_key_storage": "dense FP8 K only, Stage II scores for retrieval",
         "attention_value_storage": "FP8 V pairs",
         "attention_stream_chunks": (dense + 127) // 128 + 1,
-        "fp8_kv_bytes": 4 * (zones.context + stored) * d,
-        "fp8_k_bytes_saved": 4 * (zones.context - stored) * d,
+        "fp8_kv_bytes": layout.n_kv_heads * (zones.context + stored) * d,
+        "fp8_k_bytes_saved": layout.n_kv_heads * (zones.context - stored) * d,
         "attention_t2_payload_bytes": (
             (2 * dense + 100)
             * state["n_conc"]
@@ -267,7 +277,8 @@ def metadata(state):
             "derived_query_tier": "T1/L1",
             "derived_query_bytes": _derived_query_bytes(query),
             "static_scale_bytes": (
-                query_prepare_abi.SCALE_SHAPE[0] * query_prepare_abi.SCALE_PAGE_BYTES
+                query_prepare_abi.scale_shape(layout.n_kv_heads)[0]
+                * query_prepare_abi.SCALE_PAGE_BYTES
             ),
             "static_zero_bytes": 0,
             "attention_input": f"compact {2 * state['head_dim']}-B L1 row/head; diagonal CB built locally",
@@ -436,7 +447,7 @@ def metadata(state):
         "stage15_deferred_prefetch": False,
         "stage16_per_head": state["selector"]["stage16_per_head"],
         "stage16_local_per_shard": state["selector"]["stage16_local_per_shard"],
-        "stage2_candidates": "dynamic union, at most 4*M16",
+        "stage2_candidates": f"dynamic union, at most {layout.group}*M16",
         "stage2_kernel": "fused-stage15",
         "program_count": state.get("selector", {}).get("program_count"),
         "stage16_scoring": state.get("selector", {}).get("stage16_scoring"),
@@ -523,14 +534,14 @@ def check_status(state):
         return
     tt = state["ttnn"]
     counts = state["selector15"]["cluster_ingest"]["counts"]
-    packet = tt.to_torch(counts).reshape(4, 16)
+    packet = tt.to_torch(counts).reshape(-1, 16)
     if (packet[:, 1] != 0).any():
         # An error belongs to all work since the previous synchronization.
         # Acknowledge it only once the host has observed the entire packet.
         # Keep captured tensor addresses stable and leave successful runs alone.
         report = packet[:, :2].tolist()
         clear = tt.from_torch(
-            torch.zeros((4, 16), dtype=torch.int32),
+            torch.zeros(tuple(counts.shape), dtype=torch.int32),
             dtype=tt.uint32,
             layout=tt.ROW_MAJOR_LAYOUT,
         )

@@ -44,6 +44,7 @@ def build_direct(
     cluster_ingest,
     scratch_in_dram=False,
     middle_plane=None,
+    live_mask=15,
 ):
     from seoulkv4._kernels.common.core_ranges import core_ranges
 
@@ -264,6 +265,7 @@ def build_direct(
         source = source_codegen.reader(
             profile=profile,
             ct_offset=len(ct),
+            live_mask=live_mask,
             rt_offset=rt_offset,
             ingest_sem=ingest_sem,
             local_args=local_args,

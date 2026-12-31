@@ -45,6 +45,7 @@ def combine(
     zones=None,
     visible_end=None,
     dense_k=None,
+    live_mask=15,
 ):
     zones = AttentionZones(context, 0, 0) if zones is None else zones
     if zones.context != context:
@@ -130,6 +131,7 @@ def combine(
             zones,
             visible_end,
             profile,
+            live_mask=live_mask,
         )
     kernels.extend(tail)
     cbs = [*fused["descriptor"].cbs, *attention_cbs]

@@ -173,6 +173,7 @@ def build_stage15(
         union_m15=union_m15,
         debug_snapshots=debug_snapshots,
         cluster_ingest=ingest,
+        live_mask=posting_lists[0].get("live_mask", 15),
         middle_plane=middle_plane,
         scratch_in_dram=scratch_in_dram,
     )

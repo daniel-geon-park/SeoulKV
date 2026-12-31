@@ -82,15 +82,13 @@ class LayerDecodeCache:
         self._engine.append(k, v, position=position)
 
     def run(self, q):
-        """Attend through the last appended row and return CPU BF16 [1,1,16,D]."""
+        """Attend through the last appended row and return CPU BF16 [1,1,H,D]."""
         self._require_open()
         return self._engine.run(q).to_torch()
 
     def append_and_run(self, q, k, v, *, position):
         self._require_open()
-        SeoulKV4._validate_query(
-            q, device=self.device, head_dim=self._index._spec.head_dim
-        )
+        self._engine._check_query(q)
         previous_length = self.length
         self.append(k, v, position=position)
         try:

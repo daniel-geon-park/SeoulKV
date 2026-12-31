@@ -342,11 +342,12 @@ def local_middle(args):
     )
 
 
-def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64, local_args=""):
+def reader(*, profile, ct_offset, rt_offset, ingest_sem, debug=True, prefix_bytes=64, local_args="", live_mask=15):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
+        + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_PREFIX_BYTES {prefix_bytes}\n"
         + f"#define SKV4_BLOCK_ROWS {PREFIX_BLOCK_ROWS}\n"
         + kernel_layout(4 * prefix_bytes)
@@ -1163,6 +1164,9 @@ void kernel_main() {
     for(uint32_t j=0;j<live_words;++j) {
         uint32_t word=0;
         for(uint32_t h=0;h<G;++h) {
+#if SKV4_CODEGEN_LIVE_MASK != 15
+            if (!(SKV4_CODEGEN_LIVE_MASK & (1u<<h))) continue;
+#endif
             const uint32_t at=(h==worker?bitmap+offset:ub+h*STRIDE+bskip)+j*4;
             word |= *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at);
         }

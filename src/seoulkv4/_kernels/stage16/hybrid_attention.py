@@ -476,6 +476,11 @@ void kernel_main() {
     cb_wait_front(output,SKV4_TILES);
     const uint32_t source = get_read_ptr(output) + head * 32;
     const uint64_t row = out.get_noc_addr(head * 4 + head);
+#if SKV4_CODEGEN_LIVE_MASK != 15
+    if (!(SKV4_CODEGEN_LIVE_MASK & (1u << head)))
+        noc_async_write(MEM_ZEROS_BASE, row, 2 * D);
+    else
+#endif
     for (uint32_t t = 0; t < SKV4_TILES; ++t) {
         noc_async_write(source + t * 2048, row + t * 64, 32);
         noc_async_write(source + t * 2048 + 512, row + t * 64 + 32, 32);
@@ -497,12 +502,13 @@ def default_window(zones, growing):
     return not growing and (zones.sink, zones.local, zones.padding) == (128, 256, 0)
 
 
-def sources(dim, zones, *, growing=False, profile=False):
+def sources(dim, zones, *, growing=False, profile=False, live_mask=15):
     rc, rr = (RC_GROW, RR_GROW) if growing else (RC, RR)
     from seoulkv4._spec import dense_pages
 
     defs = (
         kernel_layout(dim)
+        + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_WIDE_ACCUMULATION {int(wide_accumulation(zones))}\n"
         + f"#define SKV4_SHORT_DENSE_LIMIT {SHORT_DENSE_LIMIT}\n"
         + f"#define SKV4_DEFAULT_WINDOW {int(default_window(zones, growing))}\n"
@@ -521,7 +527,7 @@ def sources(dim, zones, *, growing=False, profile=False):
 
 
 def descriptors(
-    tt, program, points, targets, old_roots, dense_k, zones, visible_end, profile
+    tt, program, points, targets, old_roots, dense_k, zones, visible_end, profile, *, live_mask=15
 ):
     """Use only the split builder's output handles and common SDPA formats."""
     from seoulkv4._spec import dense_pages
@@ -533,9 +539,10 @@ def descriptors(
     dim = bindings["kv"].shape[-1] // 2
     growing = visible_end is not None
     pairs = dense_pages(zones.dense_count + zones.padding)
-    if tuple(dense_k.shape) != (4, 1, pairs, 2 * dim) or tuple(
+    heads = len(program["outputs"])
+    if tuple(dense_k.shape) != (heads, 1, pairs, 2 * dim) or tuple(
         bindings["kv"].shape
-    ) != (4, 1, context // 2, 2 * dim):
+    ) != (heads, 1, context // 2, 2 * dim):
         raise ValueError("inconsistent paired FP8 records for attention zones")
     tiles = dim // 32
     rt_r, rt_c, rt_w = tt.RuntimeArgs(), tt.RuntimeArgs(), tt.RuntimeArgs()
@@ -570,7 +577,7 @@ def descriptors(
     )
     kernels = []
     for src, args, words, donor in zip(
-        sources(dim, zones, growing=growing, profile=profile),
+        sources(dim, zones, growing=growing, profile=profile, live_mask=live_mask),
         (rt_r, rt_c, rt_w),
         ct,
         (reader, compute, writer),
