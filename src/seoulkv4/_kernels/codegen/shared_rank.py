@@ -61,19 +61,29 @@ FILTER_SHARDS = r"""
     auto own=order+heads*K;
     auto seen=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst+SHARDS*K*4);
     noc_async_read(counts.get_noc_addr(kv),base,64);
-    for(uint32_t i=0;i<heads;++i)
-        noc_async_read(frontier.get_noc_addr(kv*GROUP+begin+i),src+i*K*4,K*4);
     noc_async_read(frontier.get_noc_addr(kv*GROUP+h),src+heads*K*4,K*4);
     noc_async_read_barrier();
+    // Initialize our own positions while the preceding packets arrive.
+    for(uint32_t i=0;i<heads;++i)
+        noc_async_read(frontier.get_noc_addr(kv*GROUP+begin+i),src+i*K*4,K*4);
     const uint32_t n=meta[0], live=n<K ? n : K;
     uint32_t error=meta[1];
     // Only our own valid positions are queried. Initialize those bytes,
     // then mark every position belonging to any earlier Q in this KV.
-    for(uint32_t i=0;i<live;++i) {
-        const uint32_t pos=own[i];
+    const auto init=[&](uint32_t pos){
         if(pos<n) seen[pos]=0;
         else error|=32;
+    };
+    uint32_t cursor=0;
+    for(;cursor+8<=live;cursor+=8) {
+        uint32_t ids[8];
+        #pragma GCC unroll 8
+        for(uint32_t j=0;j<8;++j) ids[j]=own[cursor+j];
+        #pragma GCC unroll 8
+        for(uint32_t j=0;j<8;++j) init(ids[j]);
     }
+    for(;cursor<live;++cursor) init(own[cursor]);
+    noc_async_read_barrier();
     // Padding 0xffffffff maps outside the live range. Every actual
     // position is checked at its source before PACK_SHARDS can use it.
     constexpr uint32_t MARKS=get_compile_time_arg_val(BUILD_CT_MARKS);
@@ -100,8 +110,17 @@ FILTER_SHARDS = r"""
     auto flags=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(message+64);
     if(part_id) {
         *reinterpret_cast<Words>(message)=error;
-        if(!error) for(uint32_t i=0;i<live;++i)
-            flags[i]=seen[own[i]]|previous[own[i]];
+        if(!error) {
+            uint32_t i=0;
+            for(;i+8<=live;i+=8) {
+                uint32_t indices[8];
+                #pragma GCC unroll 8
+                for(uint32_t j=0;j<8;++j) indices[j]=own[i+j];
+                #pragma GCC unroll 8
+                for(uint32_t j=0;j<8;++j) flags[i+j]=seen[indices[j]]|previous[indices[j]];
+            }
+            for(;i<live;++i) flags[i]=seen[own[i]]|previous[own[i]];
+        }
         __sync_synchronize();
         const uint32_t x=get_arg_val<uint32_t>(BUILD_RT_X), y=get_arg_val<uint32_t>(BUILD_RT_Y);
         noc_async_write(message,get_noc_addr(x,y,message),K+64);
