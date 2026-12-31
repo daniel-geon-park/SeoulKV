@@ -1,67 +1,46 @@
 """Stable per-page BF16 selection and KV-wide compaction on data movement RISCs."""
 
-# The retained list precedes a later page. Stable radix passes thus resolve
-# equal BF16 keys by global source position across every possible page cut.
-# Only the temporary index within [prior, page] is 16-bit.
+# Build a stable list per occupied BF16 value. Only the 2,048-word
+# directory is cleared on each page. A set bit owns a valid list head.
 RANK_PAGE = r"""
 template<uint32_t K, uint32_t PAGE>
 inline uint32_t select_page(uint32_t first, uint32_t live, uint32_t prior,
         volatile tt_l1_ptr uint16_t* values, volatile tt_l1_ptr uint32_t* positions,
         volatile tt_l1_ptr uint32_t* work) {
     constexpr uint32_t HEAD=(K+31)/32*32;
-    static_assert(PAGE%32==0 && PAGE+HEAD<=65536);
-    auto sorted=work, temp=sorted+PAGE+HEAD, carry=temp+PAGE+HEAD;
-    // Count most-significant digits first. Never scatter an entire
-    // score row just to discard all entries beyond the K-th bucket.
-    constexpr uint32_t L=6, LO=1u<<L, HI=65536u>>L;
-    auto hi=carry+HEAD, lo=hi+HI;
-    const uint32_t n=prior+live;
-    for(uint32_t i=0;i<HI;++i) hi[i]=0;
-    for(uint32_t i=0;i<n;++i) {
-        const uint32_t slot=i<prior ? i : HEAD+i-prior;
+    constexpr uint32_t KEYS=1u<<16, WORDS=KEYS/32;
+    static_assert(PAGE%32==0);
+    auto link=work, carry=link+PAGE+HEAD;
+    auto present=carry+HEAD, start=present+WORDS;
+    const uint32_t n=prior+live, used=n<K ? n : K;
+    for(uint32_t i=0;i<WORDS;++i) present[i]=0;
+    // Prepend in reverse input order. Earlier pages win all ties and
+    // equal scores from the current page retain increasing positions.
+    auto push=[&](uint32_t slot) {
         const uint32_t word=values[slot];
         const uint32_t key=word ^ ((word&0x8000u) ? 0u : 0x7fffu);
-        sorted[i]=(key<<16)|slot;
-        ++hi[key>>L];
-    }
-    const uint32_t used=n<K ? n : K;
-    uint32_t bins=0,m=0;
-    while(bins<HI && m<used) {
-        const uint32_t size=hi[bins];
-        hi[bins++]=m;
-        m+=size;
-    }
-    // Retain the entire boundary bucket to resolve BF16 ties globally.
-    for(uint32_t i=0;i<n;++i) {
-        const uint32_t pair=sorted[i], b=pair>>(16+L);
-        if(b<bins) temp[hi[b]++]=pair;
-    }
-    uint32_t first_in_bin=0;
-    for(uint32_t i=0;i<bins;++i) {
-        const uint32_t end=hi[i];
-        if(end==first_in_bin) continue;
-        if(end==first_in_bin+1) {
-            sorted[first_in_bin]=temp[first_in_bin];
-        } else {
-            for(uint32_t j=0;j<LO;++j) lo[j]=0;
-            for(uint32_t j=first_in_bin;j<end;++j)
-                ++lo[(temp[j]>>16)&(LO-1)];
-            uint32_t sum=first_in_bin;
-            for(uint32_t j=0;j<LO;++j) {
-                const uint32_t size=lo[j]; lo[j]=sum; sum+=size;
-            }
-            for(uint32_t j=first_in_bin;j<end;++j) {
-                const uint32_t pair=temp[j];
-                const uint32_t rank=lo[(pair>>16)&(LO-1)]++;
-                if(rank<K) sorted[rank]=pair;
-            }
+        const uint32_t w=key>>5, flag=1u<<(key&31), bits=present[w];
+        link[slot]=(bits&flag) ? start[key] : 0xffffffffu;
+        start[key]=slot;
+        present[w]=bits|flag;
+    };
+    for(uint32_t i=live;i>0;--i) push(HEAD+i-1);
+    for(uint32_t i=prior;i>0;--i) push(i-1);
+    uint32_t rank=0;
+    for(uint32_t w=0;w<WORDS && rank<used;++w) {
+        uint32_t bits=present[w];
+        while(bits && rank<used) {
+            const uint32_t key=w*32+__builtin_ctz(bits);
+            const uint32_t word=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
+            bits &= bits-1;
+            uint32_t slot=start[key];
+            do {
+                values[rank]=word;
+                carry[rank]=slot<HEAD ? positions[slot] : first+slot-HEAD;
+                ++rank;
+                slot=link[slot];
+            } while(slot!=0xffffffffu && rank<used);
         }
-        first_in_bin=end;
-    }
-    for(uint32_t i=0;i<used;++i) {
-        const uint32_t pair=sorted[i], key=pair>>16, slot=pair&65535u;
-        values[i]=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
-        carry[i]=slot<HEAD ? positions[slot] : first+slot-HEAD;
     }
     for(uint32_t i=0;i<used;++i) positions[i]=carry[i];
     return used;

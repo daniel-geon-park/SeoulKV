@@ -54,7 +54,9 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         scalars=dict(page=page, keep=keep, pages=pool.pages, fan=fan),
         jobs=jobs[0::2],
         writer_jobs=jobs[1::2],
-        scratch=64 + (page + head) * 10 + head * 8 + 4 * (1024 + 64),
+        # BF16 input, retained 32-bit positions, links, carry,
+        # occupied keys and one slot index per possible BF16 bit pattern.
+        scratch=64 + (page + head) * 6 + head * 8 + 4 * (2048 + 65536),
     )
     tensors["result"] = result
     pages["result"] = 4 * width
