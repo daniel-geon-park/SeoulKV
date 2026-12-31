@@ -78,7 +78,8 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             masks=masks,
             prefix=prefix or 0,
         )
-        add(f"{name}_select", op)
+        add(f"{name}_local_select", op[0])
+        add(f"{name}_select", op[1])
         if prefix is not None:
             add(
                 f"{name}_union",
@@ -154,7 +155,7 @@ def metadata(state):
         "query_waves": waves,
         "stage15_candidates": inputs[2].capacity,
         "stage15_page_size": shared["page"],
-        "stage15_program_count": waves + 4,
+        "stage15_program_count": waves + 5,
         "stage15_cluster_ingest": {
             "owner": f"{ingest.WORKERS_PER_KV} workers per KV head",
             "program_count": 2,

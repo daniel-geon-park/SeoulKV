@@ -3,6 +3,7 @@
 from seoulkv4._build.dm import allocate, dataflow_program
 from seoulkv4._kernels.codegen.shared_rank import (
     RANK_PAGE,
+    LOCAL_SELECT,
     SELECT,
     UNION,
     GATHER_PREFIX,
@@ -23,8 +24,38 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         raise ValueError("invalid page or frontier size for global selection")
     width = 192 if final else keep
     result = allocate(tt, device, layout.n_heads, width, tt.uint32)
-    tensors = dict(counts=pool.counts, scores=scores.rows, result=result)
-    pages = dict(counts=64, scores=64, result=4 * width)
+    # A balanced set of adjacent score slabs per query. One independent
+    # interval for each data movement RISC. No worker reads a peer's L1.
+    grid = device.compute_with_storage_grid_size()
+    workers = min(110, grid.x * grid.y) // layout.n_heads
+    if not workers:
+        raise ValueError("selection needs at least one worker per query head")
+    fan = 2 * min(4, workers)
+    head = (keep + 31) // 32 * 32
+    runs = layout.n_heads * fan
+    keys = allocate(tt, device, runs, head, tt.uint32)
+    offsets = allocate(tt, device, runs, head, tt.uint32)
+    tensors = dict(counts=pool.counts, run_keys=keys, run_pos=offsets)
+    pages = dict(counts=64, run_keys=4 * head, run_pos=4 * head)
+    jobs = [
+        dict(kv=i // layout.group, head=i, lane=lane)
+        for i in range(layout.n_heads)
+        for lane in range(fan)
+    ]
+    local = dataflow_program(
+        tt,
+        device,
+        LOCAL_SELECT,
+        dict(**tensors, scores=scores.rows),
+        pages=dict(**pages, scores=64),
+        preamble=RANK_PAGE,
+        scalars=dict(page=page, keep=keep, pages=pool.pages, fan=fan),
+        jobs=jobs[0::2],
+        writer_jobs=jobs[1::2],
+        scratch=64 + (page + head) * 10 + head * 8 + 4 * (1024 + 64),
+    )
+    tensors["result"] = result
+    pages["result"] = 4 * width
     if masks is not None:
         assert scores.bits == 2 and 0 < prefix <= keep
         tensors["masks"] = masks
@@ -32,10 +63,15 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
     if final:
         tensors["ids"] = pool.ids
         pages["ids"] = 128
-    head = (keep + 31) // 32 * 32
-    # Packed (16-bit key, local index) ping-pong buffers. Global positions
-    # carried from earlier pages always remain full 32-bit words.
-    scratch = 64 + (page + head) * 10 + head * 8 + 4 * (1024 + 64)
+    scratch = (
+        64
+        + 6 * head
+        + max(
+            fan * head * 8,
+            768 + 128 * keep if final else 0,
+            64 * (1 + (pool.pages + 15) // 16) if masks is not None else 0,
+        )
+    )
     pair = dataflow_program(
         tt,
         device,
@@ -43,13 +79,12 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         tensors,
         pages=pages,
         preamble=f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
-        + f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
-        + RANK_PAGE,
-        scalars=dict(page=page, keep=keep, pages=pool.pages, prefix=prefix),
+        + f"#define SKV4_CODEGEN_FINAL {int(final)}\n",
+        scalars=dict(keep=keep, pages=pool.pages, prefix=prefix, fan=fan),
         jobs=[dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)],
         scratch=scratch,
     )
-    return program(tt, *pair), result
+    return (program(tt, *local), program(tt, *pair)), result
 
 
 def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):

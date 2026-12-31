@@ -68,7 +68,7 @@ inline uint32_t select_page(uint32_t first, uint32_t live, uint32_t prior,
 }
 """
 
-SELECT = r"""
+LOCAL_SELECT = r"""
     constexpr uint32_t PAGE=get_compile_time_arg_val(BUILD_CT_PAGE);
     constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
@@ -82,9 +82,15 @@ SELECT = r"""
     noc_async_read(counts.get_noc_addr(kv),base,64);
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
+    constexpr uint32_t FAN=get_compile_time_arg_val(BUILD_CT_FAN);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t rows=(n+31)/32;
+    const uint32_t begin=rows*lane/FAN*32;
+    const uint32_t limit=rows*(lane+1)/FAN*32;
+    const uint32_t stop=limit<n ? limit : n;
     uint32_t used=0;
-    for(uint32_t first=0;first<n;first+=PAGE) {
-        const uint32_t live=n-first<PAGE ? n-first : PAGE;
+    for(uint32_t first=begin;first<stop;first+=PAGE) {
+        const uint32_t live=stop-first<PAGE ? stop-first : PAGE;
         for(uint32_t i=0;i<live;i+=32) {
             noc_async_read(scores.get_noc_addr(h*PAGES+(first+i)/32),val+(HEAD+i)*2,64);
             if(i%4096==4064) noc_async_read_barrier();
@@ -92,7 +98,68 @@ SELECT = r"""
         noc_async_read_barrier();
         used=select_page<K,PAGE>(first,live,used,values,positions,work);
     }
+    // Sorted, disjoint intervals. The low half of a key addresses a
+    // temporary run, never the original pool (which can exceed 65535).
+    static_assert(FAN>0 && FAN<=8 && FAN*HEAD<65536);
+    for(uint32_t i=0;i<used;++i) {
+        const uint32_t word=values[i];
+        const uint32_t key=word ^ ((word&0x8000u) ? 0u : 0x7fffu);
+        work[i]=(key<<16)|(lane*HEAD+i);
+    }
+    for(uint32_t i=used;i<HEAD;++i) {
+        work[i]=0xffffffffu;
+        positions[i]=0xffffffffu;
+    }
+    const uint32_t row=h*FAN+lane;
+    noc_async_write(loc,run_pos.get_noc_addr(row),HEAD*4);
+    noc_async_write(loc+HEAD*4,run_keys.get_noc_addr(row),HEAD*4);
+    noc_async_write_barrier();
+"""
+
+
+SELECT = r"""
+    constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
+    [[maybe_unused]] constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t FAN=get_compile_time_arg_val(BUILD_CT_FAN);
+    constexpr uint32_t HEAD=(K+31)/32*32;
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_HEAD);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH), val=base+64, loc=val+HEAD*2;
+    const uint32_t keys=loc+HEAD*4, offsets=keys+FAN*HEAD*4;
+    using Words=volatile tt_l1_ptr uint32_t*;
+    auto positions=reinterpret_cast<Words>(loc);
+    auto words=reinterpret_cast<Words>(keys);
+    auto source=reinterpret_cast<Words>(offsets);
+    noc_async_read(counts.get_noc_addr(kv),base,64);
+    for(uint32_t f=0;f<FAN;++f) {
+        const uint32_t row=h*FAN+f;
+        noc_async_read(run_keys.get_noc_addr(row), keys+f*HEAD*4, HEAD*4);
+        noc_async_read(run_pos.get_noc_addr(row), offsets+f*HEAD*4, HEAD*4);
+    }
+    noc_async_read_barrier();
+    const uint32_t n=*reinterpret_cast<Words>(base);
+    const uint32_t used=n<K ? n : K;
+    uint32_t front[FAN];
+    for(uint32_t f=0;f<FAN;++f) front[f]=words[f*HEAD];
+    // A tie goes to the earlier run, then the earlier rank in that run.
+    // A full run can only be exhausted on the final output rank.
+    for(uint32_t i=0;i<used;++i) {
+        uint32_t pick=front[0];
+        #pragma GCC unroll 8
+        for(uint32_t f=1;f<FAN;++f) if(front[f]<pick) pick=front[f];
+        const uint32_t offset=pick&65535u;
+        positions[i]=source[offset];
 #if SKV4_CODEGEN_FINAL
+        const uint32_t key=pick>>16;
+        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(val)[i]=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
+#endif
+        if(i+1<used) front[offset/HEAD]=words[offset+1];
+    }
+#if SKV4_CODEGEN_MASKS
+    auto work=words;
+#endif
+#if SKV4_CODEGEN_FINAL
+    auto values=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(val);
     // Gather the selected IDs and unscaled logits as one 768-byte packet.
     // An earlier error produces zero work. Supply safe addresses until the
     // host observes the sticky error, so no consumer can read out of bounds.
@@ -117,7 +184,7 @@ SELECT = r"""
     // radix workspace only after merging every live page.
     constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
     constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
-    static_assert(K==2048 && MASK_STRIDE*16 <= 2*(PAGE+HEAD));
+    static_assert(K==2048);
     auto bits=work+16;
     const uint32_t pages=(n+511)/512;
     for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
