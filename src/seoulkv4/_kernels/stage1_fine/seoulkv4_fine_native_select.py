@@ -644,6 +644,7 @@ def prepare(
     worker_cb_bytes,
     direct_rows=False,
     score_capacity=None,
+    partitions=0,
 ):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
@@ -685,6 +686,12 @@ def prepare(
     if score_capacity is not None:
         max_local = max(max_local, score_capacity)
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
+    if partitions:
+        if not direct_rows or not 1 <= partitions <= len(cohorts):
+            raise ValueError("Fine selection split must fit every physical cohort group")
+        # 32-key tiles are divided at floor(i * tiles / partitions).
+        # The busiest selector needs ceil(tiles / partitions) whole tiles.
+        chunks = math.ceil(n / (partitions * 512))
     bitmap_pages = math.ceil(n / 512)
     bitmap_bytes = bitmap_pages * 64
     max_owner_pages = math.ceil(bitmap_pages / 4)

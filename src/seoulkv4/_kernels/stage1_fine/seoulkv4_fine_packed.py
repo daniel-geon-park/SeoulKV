@@ -35,6 +35,7 @@ def sources(
     head_dim=256,
     direct_rows=False,
     score_workers=HOME,
+    partitions=0,
     live_mask=15,
 ):
     """Generate all roles from their explicit input and selection contract."""
@@ -70,7 +71,7 @@ def sources(
         direct_rows=direct_rows,
     )
     return (
-        fine.reader(**options, score_workers=score_workers),
+        fine.reader(**options, score_workers=score_workers, partitions=partitions),
         fine.compute(**options),
         fine.writer(**options, live_mask=live_mask),
     )
@@ -336,6 +337,7 @@ def build(
     read_noc=None,
     slot=None,
     routes=None,
+    partitions=0,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     direct_rows = not capture_scores
@@ -598,6 +600,7 @@ def build(
             worker_cb_bytes=sum(page * count for _, _, page, count in cb_specs),
             direct_rows=direct_rows,
             score_capacity=max_local,
+            partitions=partitions,
         )
         cbs.extend(selection["cbs"])
         semaphores = selection["semaphores"]
@@ -614,6 +617,7 @@ def build(
         direct_rows=direct_rows,
         head_dim=plan.dim,
         score_workers=routes.workers if direct_rows else HOME,
+        partitions=partitions,
         live_mask=cell.get("live_mask", 15),
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
@@ -777,6 +781,7 @@ def build_all(
     static_buffers=None,
     scratch_in_dram=False,
     capture_scores=True,
+    partitions=0,
 ):
     """Single-program, disjoint-cell scorer/decoder correctness checkpoint."""
     if len(cells) != len(groups):
@@ -824,6 +829,7 @@ def build_all(
             read_noc=tt.NOC.NOC_0 if index * 2 < len(groups) else tt.NOC.NOC_1,
             slot=index,
             routes=routes,
+            partitions=partitions,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

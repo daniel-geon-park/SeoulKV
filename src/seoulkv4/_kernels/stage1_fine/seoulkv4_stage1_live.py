@@ -22,6 +22,7 @@ from seoulkv4._kernels.stage1_fine.seoulkv4_fine_packed import (
 )
 from seoulkv4._kernels.query_prepare import host as query_prepare
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore
+from seoulkv4._kernels.stage1_fine.score_routes import selection_partitions
 
 
 def _worker_groups(device):
@@ -158,6 +159,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
 
     tag_tensors = [state["selection"]["output"] for state in coarse["states"]]
     upper_tensors = [state["upper"] for state in coarse["states"]]
+    partitions = selection_partitions(layout, cells)
     fine = build_fine(
         tt,
         device,
@@ -170,6 +172,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         shared_upper=upper_tensors,
         external_queries=prepared_query["fine"],
         capture_scores=False,
+        partitions=partitions,
         static_buffers=[static_buffers["fine"][job.kv] for job in tasks],
         scratch_in_dram=getattr(args, "append_enabled", False),
     )
@@ -204,6 +207,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         query_prepare=prepared_query,
         query_prepare_overlapped=True,
         worker_groups=[len(group) for group in groups],
+        fine_partitions=[partitions or item["workers"] // 4 for item in fine["states"]],
         coarse_worker_groups=[len(group) for group in coarse_groups],
         cluster_ids=[state["output"] for state in fine["states"]],
     )
@@ -289,6 +293,7 @@ def metadata(state):
         program_count=state["program_count"],
         workers=sum(state["worker_groups"]),
         worker_groups=state["worker_groups"],
+        fine_partitions=state["fine_partitions"],
         coarse_worker_groups=state["coarse_worker_groups"],
         query_prepare_workers=len(state["query_prepare"]["core_points"]),
         query_prepare_overlapped=state["query_prepare_overlapped"],

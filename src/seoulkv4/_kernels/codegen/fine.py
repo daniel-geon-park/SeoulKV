@@ -27,6 +27,7 @@ def reader(
     direct_rows=False,
     head_dim=256,
     score_workers=HOME,
+    partitions=0,
 ):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
@@ -52,6 +53,7 @@ def reader(
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        f"#define SKV4_CODEGEN_PARTITIONS {partitions}\n"
         f"#define SKV4_FINE_BLOCK_ROWS {FINE_BLOCK_ROWS}\n"
         + kernel_layout(head_dim)
         + cpp_defines(CB)
@@ -280,7 +282,11 @@ void kernel_main() {
     route[4] = TOTAL_CHUNKS;
     route[5] = WORKER;
     route[6] = WORKERS;
+#if SKV4_CODEGEN_PARTITIONS
+    route[7] = SKV4_CODEGEN_PARTITIONS;
+#else
     route[7] = home_count(score_slot) / 4;
+#endif
     route[8] = score_slot;
     route[9] = slot;  // The union always uses the original selector group.
     __sync_synchronize();
@@ -289,9 +295,16 @@ void kernel_main() {
     const uint32_t assignment = (slot<<28) | (lane<<23) | (score_slot<<21) | (WORKER<<15) | (WORKERS<<9) | CHUNKS;
     DeviceTimestampedData("FN_CROSS", assignment);
 #endif
+#if SKV4_CODEGEN_PARTITIONS
+    constexpr uint32_t groups = SKV4_CODEGEN_PARTITIONS;
+    // The full physical tree still merges a sentinel-only final cohort.
+    const uint32_t COHORT_FIRST_CHUNK = COHORT < groups ? selector_chunks * COHORT / groups : 0;
+    const uint32_t COHORT_END_CHUNK = COHORT < groups ? selector_chunks * (COHORT + 1) / groups : 0;
+#else
     const uint32_t groups = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORTS);
     const uint32_t COHORT_FIRST_CHUNK = selector_chunks * COHORT / groups;
     const uint32_t COHORT_END_CHUNK = selector_chunks * (COHORT + 1) / groups;
+#endif
 #else
     const uint32_t COHORT_FIRST_CHUNK = TOTAL_CHUNKS * (COHORT * 4) / WORKERS;
     const uint32_t COHORT_END_CHUNK = TOTAL_CHUNKS * ((COHORT + 1) * 4) / WORKERS;
@@ -1168,7 +1181,12 @@ void kernel_main() {
     // TopK-XL receives the exact active tail and supplies its own -inf padding.
 #if SKV4_CODEGEN_DIRECT_ROWS
     // Count rational intersections, even if floor rounding empties a run.
+#if SKV4_CODEGEN_PARTITIONS
+    const uint32_t arrivals = cohort < groups
+        ? ((cohort + 1) * own + groups - 1) / groups - cohort * own / groups : 0;
+#else
     const uint32_t arrivals = ((cohort + 1) * own + cohorts - 1) / cohorts - cohort * own / cohorts;
+#endif
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_COHORT_SCORES_READY)), arrivals);
 #else
