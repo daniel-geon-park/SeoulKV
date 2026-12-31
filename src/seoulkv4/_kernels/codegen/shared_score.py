@@ -9,8 +9,9 @@ from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROW
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
 
 
-def sources(*, dim, bits, cb):
+def sources(*, dim, bits, cb, q_rows):
     defs = kernel_layout(dim) + cpp_defines(cb) + f"#define SKV4_CODEGEN_BITS {bits}\n"
+    defs += f"#define SKV4_CODEGEN_Q_ROWS {q_rows}\n"
     return (
         defs + RESIDUAL_ROWS,
         TRANSFER,
@@ -29,6 +30,8 @@ def sources(*, dim, bits, cb):
 TRANSFER = r"""
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    constexpr uint32_t HEADS=SKV4_CODEGEN_Q_ROWS;
+    static_assert(HEADS%4==0 && HEADS<=16);
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     [[maybe_unused]] const uint32_t tile=get_arg_val<uint32_t>(BUILD_RT_TILE);
     const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
@@ -38,11 +41,17 @@ TRANSFER = r"""
 #if BUILD_SCRATCH == 0
     cb_reserve_back(SKV4_CB_QUERY,SKV4_TILES);
     const uint32_t q_start=get_arg_val<uint32_t>(BUILD_RT_Q_START);
+    // Every producer has the same interleaving and 2 KiB tile pitch.
+    // Combine the live rows within each face before issuing the matmul.
+    constexpr uint32_t pitch=SKV4_CODEGEN_BITS==2 ? 8 : 16;
+    const auto operand=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_OPERAND),2048);
     for(uint32_t t=0;t<SKV4_TILES;++t) {
-        const uint64_t src=query.get_noc_addr(q_start+t);
-        const uint32_t dst=get_write_ptr(SKV4_CB_QUERY)+t*256;
-        noc_async_read(src,dst,128);
-        noc_async_read(src+512,dst+128,128);
+        const uint32_t dst=get_write_ptr(SKV4_CB_QUERY)+t*HEADS*64;
+        for(uint32_t b=0;b<HEADS/4;++b) {
+            const uint64_t src=operand.get_noc_addr(q_start+b*pitch+t);
+            noc_async_read(src,dst+b*128,128);
+            noc_async_read(src+512,dst+HEADS*32+b*128,128);
+        }
     }
 #endif
     noc_async_read_barrier();
@@ -130,11 +139,17 @@ TRANSFER = r"""
     for(uint32_t chunk=start;chunk<end;++chunk) {
         cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
-        for(uint32_t h=0;h<4;++h)
+        for(uint32_t h=0;h<HEADS;++h)
             noc_async_write(src+h*64,scores.get_noc_addr((tile*4+h)*PAGES+chunk),64);
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
-        noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE),cache.get_noc_addr(tile*PAGES+chunk),512);
+        // Retain the four-row FP32 cache layout consumed by Stage II.
+        const uint32_t ptr=get_read_ptr(SKV4_CB_PARTIAL_CACHE);
+        for(uint32_t b=0;b<HEADS/4;++b) {
+            const uint64_t page=cache.get_noc_addr((tile+b)*PAGES+chunk);
+            noc_async_write(ptr+b*256,page,256);
+            noc_async_write(ptr+HEADS*64+b*256,page+256,256);
+        }
 #endif
         noc_async_write_barrier();
         cb_pop_front(SKV4_CB_HEAD_SCORE_ROWS,1);

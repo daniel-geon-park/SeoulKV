@@ -44,15 +44,45 @@ def buffers(tt, device, layout, pool, bits):
     return Scores(bits, pool.pages, rows, partial)
 
 
-def build(tt, device, spec, static, stage, pool, scores, *, inherited=None):
+def programs(tt, device, spec, static, stages, pool, scores, *, inherited=None):
+    # Low-nibble scoring also reloads four FP32 partials per position.
+    # The prefix and middle planes can score complete adjacent Q tiles.
+    bundles = (stages,) if scores.bits < 8 else ((stage,) for stage in stages)
+    return tuple(
+        _build(tt, device, spec, static, bundle, pool, scores, inherited)
+        for bundle in bundles
+    )
+
+
+def groups(stages, bits):
+    """Each matrix group belongs to one KV within a single Q producer."""
+    tasks = stages[0]["tasks"]
+    fold = sum(item.kv == tasks[0].kv for item in tasks) if bits < 8 else 1
+    jobs = []
+    for wave, stage in enumerate(stages):
+        for slot in range(0, len(stage["tasks"]), fold):
+            part = stage["tasks"][slot : slot + fold]
+            if len(part) != fold or any(
+                job.kv != part[0].kv or job.first != part[0].first + i * TILE_ROWS
+                for i, job in enumerate(part)
+            ):
+                raise ValueError("score tiles must be adjacent within the same KV")
+            jobs.append((wave, slot, part[0]))
+    return fold * TILE_ROWS, jobs
+
+
+def _build(tt, device, spec, static, stages, pool, scores, inherited):
     dim = spec.head_dim
-    tasks = stage["tasks"]
     bits = scores.bits
-    query = stage["query_prepare"]["stage15" if bits == 2 else "matrix"]
-    workers = 24 if bits == 2 else 16
-    inputs = dict(counts=pool.counts, ids=pool.ids, query=query, scores=scores.rows)
+    q_rows, tasks = groups(stages, bits)
+    key = "stage15" if bits == 2 else "matrix"
+    queries = [stage["query_prepare"][key] for stage in stages]
+    workers = 96 // len(tasks) if bits < 8 else 16
+    inputs = dict(
+        counts=pool.counts, ids=pool.ids, query=queries[0], scores=scores.rows
+    )
     pages = dict(counts=64, ids=ROWS * 4, query=2048, scores=ROWS * 2)
-    prefixes = [static["postings"][job.kv]["token_rows"] for job in tasks]
+    prefixes = [static["postings"][job.kv]["token_rows"] for _, _, job in tasks]
     if bits < 8:
         # Same interleaved format in all slots. The actual prefix base and
         # first absolute token are per job, not per executing core group.
@@ -79,13 +109,14 @@ def build(tt, device, spec, static, stage, pool, scores, *, inherited=None):
             tile=job.first // TILE_ROWS,
             lane=lane,
             q_start=(slot * 8 if bits == 2 else slot * 16 + 8 * int(bits == 8)),
-            prefix=prefixes[slot].buffer_address(),
+            operand=queries[wave].buffer_address(),
+            prefix=prefixes[i].buffer_address(),
             offset=spec.postings[job.kv]["first_token"],
         )
-        for slot, job in enumerate(tasks)
+        for i, (wave, slot, job) in enumerate(tasks)
         for lane in range(workers)
     ]
-    preamble, body, compute = sources(dim=dim, bits=bits, cb=ScoreCB)
+    preamble, body, compute = sources(dim=dim, bits=bits, cb=ScoreCB, q_rows=q_rows)
     io, pair = dataflow_program(
         tt,
         device,
@@ -103,6 +134,7 @@ def build(tt, device, spec, static, stage, pool, scores, *, inherited=None):
         scratch=9216,
         preamble=preamble,
     )
+    io.extend(queries[1:])
     if bits < 8:
         io.extend(prefixes[1:])
     reader, writer = pair.kernels
@@ -144,16 +176,16 @@ def build(tt, device, spec, static, stage, pool, scores, *, inherited=None):
         *pair.cbs,
         cb(ScoreCB.ROW_SCRATCH, tt.uint32, 8192),
         cb(ScoreCB.LIVE_CONTROL, tt.bfloat16, 16),
-        cb(ScoreCB.QUERY, tt.bfloat16, 256, dim // 32, (4, 32)),
+        cb(ScoreCB.QUERY, tt.bfloat16, 64 * q_rows, dim // 32, (q_rows, 32)),
         cb(ScoreCB.DECODED_KEYS, tt.bfloat16, 2048, dim // 32),
-        cb(ScoreCB.HEAD_SCORE_ROWS, tt.bfloat16, 256, 2, (4, 32)),
+        cb(ScoreCB.HEAD_SCORE_ROWS, tt.bfloat16, 64 * q_rows, 2, (q_rows, 32)),
     ]
     if bits == 2:
         cbs.append(cb(ScoreCB.PACKED_PREFIX, tt.uint32, dim * 8, 2, (32, 16)))
     else:
         cbs.append(cb(ScoreCB.PACKED_CANDIDATES, tt.uint32, dim * 16, 4))
     if bits == 4:
-        cbs.append(cb(ScoreCB.PARTIAL_CACHE, tt.uint32, 512, 2, (4, 32)))
+        cbs.append(cb(ScoreCB.PARTIAL_CACHE, tt.uint32, 128 * q_rows, 2, (q_rows, 32)))
     return program(
         tt,
         io,

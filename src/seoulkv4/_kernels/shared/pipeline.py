@@ -52,20 +52,19 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
     ):
         pool = inputs[bits]
         scores[bits] = score.buffers(tt, device, layout, pool, bits)
-        for wave, stage in enumerate(stages):
-            add(
-                f"{name}_score_w{wave}",
-                score.build(
-                    tt,
-                    device,
-                    index._spec,
-                    static,
-                    stage,
-                    pool,
-                    scores[bits],
-                    inherited=scores.get(4) if bits == 8 else None,
-                ),
-            )
+        passes = score.programs(
+            tt,
+            device,
+            index._spec,
+            static,
+            stages,
+            pool,
+            scores[bits],
+            inherited=scores.get(4) if bits == 8 else None,
+        )
+        for i, launch in enumerate(passes):
+            label = f"{name}_score" if len(passes) == 1 else f"{name}_score_w{i}"
+            add(label, launch)
         masks = rank.prefix_masks(tt, device, layout, pool) if bits == 2 else None
         op, frontiers[bits] = rank.select(
             tt,
@@ -153,7 +152,9 @@ def metadata(state):
         "query_waves": waves,
         "stage15_candidates": inputs[2].capacity,
         "stage15_page_size": shared["page"],
-        "stage15_program_count": waves + 6,
+        "stage15_program_count": sum(
+            name.startswith(("cluster_", "stage15_")) for name in shared["names"]
+        ),
         "stage15_cluster_ingest": {
             "owner": f"{ingest.WORKERS_PER_KV} workers per KV head",
             "program_count": 2,
