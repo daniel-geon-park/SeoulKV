@@ -1340,37 +1340,7 @@ inline void copy_prefix_to_dst() {
 """
 
 
-def compute(*, profile, n, head_dim=256, debug=False):
-    """Construct this kernel from explicit semantic layout/schedule arguments."""
-    return (
-        cpp_defines(CB)
-        + semaphore_defines(SEM)
-        + TilePlan(head_dim).defines()
-        + COMPACT_PLANE
-        + stage15_defines("compute")
-        + profile_defines(profile=profile, debug=debug)
-        + (
-            r"""#if SKV4_PROFILE
-#include "tools/profiler/kernel_profiler.hpp"
-#endif
-#include "api/compute/compute_kernel_api.h"
-#include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/reg_api.h"
-#include "api/compute/pack.h"
-#include "api/compute/experimental/topk_xl.h"
-#include "api/compute/matmul.h"
-#include "api/compute/tile_move_copy.h"
-#include "api/dataflow/circular_buffer.h"
-#include "llk_math_eltwise_unary_sfpu_macros.h"
-#include "sfpi.h"
-#include <cstdint>
-#include "api/compute/pack_untilize.h"
-"""
-            + DENSE_PREFIX_UNPACK
-            + r"""
-template<typename T> inline T s15_compute_0_arg(uint32_t i) { return get_arg_val<T>(SKV4_ARG_S15_RT_CHUNKS+i); }
-#define get_arg_val s15_compute_0_arg
-#ifdef TRISC_MATH
+PREFIX_EXPAND = r"""#ifdef TRISC_MATH
 namespace ckernel::sfpu {
 inline void clear_score() {
     #pragma GCC unroll 32
@@ -1421,7 +1391,42 @@ inline void expand_prefix() {
     tile_regs_release();
     cb_push_back(SKV4_CB_DECODED_KEYS,live);
 }
-__attribute__((noinline)) void s15_compute_0() {
+"""
+
+
+def compute(*, profile, n, head_dim=256, debug=False):
+    """Construct this kernel from explicit semantic layout/schedule arguments."""
+    return (
+        cpp_defines(CB)
+        + semaphore_defines(SEM)
+        + TilePlan(head_dim).defines()
+        + COMPACT_PLANE
+        + stage15_defines("compute")
+        + profile_defines(profile=profile, debug=debug)
+        + (
+            r"""#if SKV4_PROFILE
+#include "tools/profiler/kernel_profiler.hpp"
+#endif
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/pack.h"
+#include "api/compute/experimental/topk_xl.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/dataflow/circular_buffer.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+#include <cstdint>
+#include "api/compute/pack_untilize.h"
+"""
+            + DENSE_PREFIX_UNPACK
+            + r"""
+template<typename T> inline T s15_compute_0_arg(uint32_t i) { return get_arg_val<T>(SKV4_ARG_S15_RT_CHUNKS+i); }
+#define get_arg_val s15_compute_0_arg
+"""
+            + PREFIX_EXPAND
+            + r"""__attribute__((noinline)) void s15_compute_0() {
     constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N), PHASE=get_compile_time_arg_val(SKV4_ARG_S15_CT_PHASE);
     compute_kernel_hw_startup(SKV4_CB_PACKED_PREFIX,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
     // Short codebooks leave some of these workers idle during Fine. Configure

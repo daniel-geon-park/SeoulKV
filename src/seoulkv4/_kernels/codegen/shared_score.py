@@ -1,0 +1,211 @@
+"""Stream a KV list through the same SFPU and matrix operands as the resident join."""
+
+from seoulkv4._spec import kernel_layout
+from seoulkv4._kernels.common.cb_layout import cpp_defines
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
+from seoulkv4._kernels.codegen.stage15 import DENSE_PREFIX_UNPACK, PREFIX_EXPAND
+from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS, HEAD_ROW_PACK
+from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROWS
+from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
+
+
+def sources(*, dim, bits, cb):
+    defs = kernel_layout(dim) + cpp_defines(cb) + f"#define SKV4_CODEGEN_BITS {bits}\n"
+    return (
+        defs + RESIDUAL_ROWS,
+        TRANSFER,
+        defs
+        + COMPUTE_HEADERS
+        + COMPACT_PLANE
+        + DENSE_PREFIX_UNPACK
+        + PREFIX_EXPAND
+        + native_helpers()
+        + LOW_NIBBLE
+        + HEAD_ROW_PACK
+        + COMPUTE,
+    )
+
+
+TRANSFER = r"""
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    [[maybe_unused]] const uint32_t tile=get_arg_val<uint32_t>(BUILD_RT_TILE);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    using Words = volatile tt_l1_ptr uint32_t*;
+    noc_async_read(counts.get_noc_addr(kv),base,64);
+#if BUILD_SCRATCH == 0
+    cb_reserve_back(SKV4_CB_QUERY,SKV4_TILES);
+    const uint32_t q_start=get_arg_val<uint32_t>(BUILD_RT_Q_START);
+    for(uint32_t t=0;t<SKV4_TILES;++t) {
+        const uint64_t src=query.get_noc_addr(q_start+t);
+        const uint32_t dst=get_write_ptr(SKV4_CB_QUERY)+t*256;
+        noc_async_read(src,dst,128);
+        noc_async_read(src+512,dst+128,128);
+    }
+#endif
+    noc_async_read_barrier();
+    const uint32_t n=*reinterpret_cast<Words>(base);
+    const uint32_t chunks=(n+31)/32;
+    const uint32_t start=chunks*lane/WORKERS, end=chunks*(lane+1)/WORKERS;
+#if BUILD_SCRATCH == 0
+    cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
+    cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
+    *reinterpret_cast<Words>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=end-start;
+    cb_push_back(SKV4_CB_LIVE_CONTROL,1);
+    [[maybe_unused]] constexpr uint32_t ROW=SKV4_PLANE, PAGE=SKV4_DIM*16;
+#if SKV4_CODEGEN_BITS < 8
+    const auto prefix=TensorAccessor(upper_args,get_arg_val<uint32_t>(BUILD_RT_PREFIX),SKV4_DIM);
+    const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET);
+    ResidualRows<ROW,SKV4_CODEGEN_BITS==4> high;
+#endif
+#if SKV4_CODEGEN_BITS == 4
+    ResidualRows<ROW,true,4096> middle;
+#elif SKV4_CODEGEN_BITS == 8
+    ResidualRows<2*ROW> low;
+    constexpr uint32_t CACHE=get_compile_time_arg_val(BUILD_CT_CACHE);
+#endif
+#if SKV4_CODEGEN_BITS != 2
+    const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
+#endif
+    for(uint32_t chunk=start;chunk<end;++chunk) {
+        const uint32_t rows=n-chunk*32<32 ? n-chunk*32 : 32;
+        const uint32_t page=kv*PAGES+chunk;
+        noc_async_read(ids.get_noc_addr(page),base+64,128);
+#if SKV4_CODEGEN_BITS == 8
+        noc_async_read(positions.get_noc_addr(page),base+192,128);
+        auto pos=reinterpret_cast<Words>(base+192);
+#endif
+        noc_async_read_barrier();
+        auto tokens=reinterpret_cast<Words>(base+64);
+#if SKV4_CODEGEN_BITS == 2
+        constexpr uint32_t input=SKV4_CB_PACKED_PREFIX, units=1;
+#elif SKV4_CODEGEN_BITS == 4
+        constexpr uint32_t input=SKV4_CB_PACKED_CANDIDATES, units=1;
+#else
+        constexpr uint32_t input=SKV4_CB_PACKED_CANDIDATES, units=2;
+#endif
+        cb_reserve_back(input,units);
+        const uint32_t dst=get_write_ptr(input);
+#if SKV4_CODEGEN_BITS < 8
+        constexpr uint32_t top_offset=SKV4_CODEGEN_BITS==4 ? ROW*16 : 0;
+#endif
+        for(uint32_t i=0;i<rows;++i) {
+            const uint32_t token=tokens[i];
+#if SKV4_CODEGEN_BITS < 8
+            const uint32_t id=token-offset;
+            high.issue(prefix.get_noc_addr(id/4)+(id%4)*ROW,i,dst+top_offset);
+#endif
+#if SKV4_CODEGEN_BITS == 4
+            const uint32_t key=key_base+token;
+            middle.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dst);
+#elif SKV4_CODEGEN_BITS == 8
+            const uint32_t key=key_base+token, p=pos[i];
+            low.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dst+PAGE);
+            // Global U15 position, independent of the worker that found it.
+            noc_async_read(cache.get_noc_addr(tile*CACHE+p/32)+((p/16)&1u)*256,
+                           base+320+i*256,256);
+#endif
+        }
+        noc_async_read_barrier();
+#if SKV4_CODEGEN_BITS < 8
+        high.finish(dst+top_offset,rows);
+#endif
+#if SKV4_CODEGEN_BITS == 4
+        middle.finish(dst,rows);
+#elif SKV4_CODEGEN_BITS == 8
+        low.finish(dst+PAGE,rows);
+        auto partial=reinterpret_cast<Words>(dst);
+        for(uint32_t i=0;i<rows;++i) {
+            const auto src=reinterpret_cast<Words>(base+320+i*256)+(pos[i]&15u);
+            const uint32_t col=(i/16)*256+(i%16);
+            #pragma GCC unroll 4
+            for(uint32_t h=0;h<4;++h) partial[col+16*h]=src[16*h];
+        }
+#endif
+        cb_push_back(input,units);
+    }
+#else
+    for(uint32_t chunk=start;chunk<end;++chunk) {
+        cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
+        const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
+        for(uint32_t h=0;h<4;++h)
+            noc_async_write(src+h*64,scores.get_noc_addr((tile*4+h)*PAGES+chunk),64);
+#if SKV4_CODEGEN_BITS == 4
+        cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
+        noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE),cache.get_noc_addr(tile*PAGES+chunk),512);
+#endif
+        noc_async_write_barrier();
+        cb_pop_front(SKV4_CB_HEAD_SCORE_ROWS,1);
+#if SKV4_CODEGEN_BITS == 4
+        cb_pop_front(SKV4_CB_PARTIAL_CACHE,1);
+#endif
+    }
+#endif
+"""
+
+
+COMPUTE = r"""
+void kernel_main() {
+    constexpr uint32_t keys=SKV4_CB_DECODED_KEYS, q=SKV4_CB_QUERY;
+    [[maybe_unused]] constexpr uint32_t output=SKV4_CB_HEAD_SCORE_ROWS, partial=SKV4_CB_PARTIAL_CACHE;
+    constexpr uint32_t input=SKV4_CODEGEN_BITS==2 ? SKV4_CB_PACKED_PREFIX : SKV4_CB_PACKED_CANDIDATES;
+    constexpr uint32_t units=SKV4_CODEGEN_BITS==8 ? 2 : 1;
+    compute_kernel_hw_startup(input,q,keys);
+    MATH((llk_math_reconfig_remap(true)));
+    cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
+    const uint32_t chunks=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
+    cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
+    cb_wait_front(q,SKV4_TILES);
+    MATH(SFPU_UNARY_INIT(unused));
+    for(uint32_t c=0;c<chunks;++c) {
+        cb_wait_front(input,units);
+        copy_tile_to_dst_init_short_with_dt(keys,input);
+        pack_reconfig_data_format(keys);
+#if SKV4_CODEGEN_BITS == 2
+        expand_prefix();
+#elif SKV4_CODEGEN_BITS == 4
+        expand_high<input,keys>(0);
+#else
+        expand_low();
+#endif
+        cb_wait_front(keys,SKV4_TILES);
+#if SKV4_CODEGEN_BITS == 8
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short_with_dt(keys,input);
+        copy_tile(input,0,0);
+        reconfig_full_operand<SrcOrder::Reverse>(q,keys);
+        matmul_init(q,keys,1);
+#else
+        reconfig_data_format<SrcOrder::Reverse>(q,keys);
+        matmul_init(q,keys,1);
+        tile_regs_acquire();
+        if(!c) {
+            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+                s16_clear_score,0,VectorMode::None));
+            reconfig_data_format<SrcOrder::Reverse>(q,keys);
+        }
+#endif
+        for(uint32_t k=0;k<SKV4_TILES;++k) matmul_tiles(q,keys,k,k,0);
+        tile_regs_commit(); tile_regs_wait();
+#if SKV4_CODEGEN_BITS == 4
+        cb_reserve_back(partial,1);
+        pack_reconfig_data_format(partial);
+        pack_init(partial);
+        pack_tile(0,partial);
+        cb_push_back(partial,1);
+#endif
+        cb_reserve_back(output,1);
+        init_head_row_pack(32);
+        pack_untilize_dest<1,1>(output,1,0,0);
+        pack_untilize_uninit(output);
+        pack_init(keys);
+        tile_regs_release();
+        cb_push_back(output,1);
+        cb_pop_front(keys,SKV4_TILES);
+        cb_pop_front(input,units);
+    }
+    cb_pop_front(q,SKV4_TILES);
+}
+"""

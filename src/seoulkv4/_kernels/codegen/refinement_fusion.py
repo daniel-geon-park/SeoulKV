@@ -371,7 +371,7 @@ void sort_half(uint32_t input, uint32_t output, uint32_t count, bool second) {
 }
 """
 
-COMPUTE = r"""
+HEAD_ROW_PACK = r"""
 inline void init_head_row_pack(uint32_t row_elements) {
     pack_untilize_dest_init<1, 1, false, 32, false, false>(SKV4_CB_HEAD_SCORE_ROWS);
     PACK({
@@ -384,6 +384,9 @@ inline void init_head_row_pack(uint32_t row_elements) {
         TTI_NOP;
     });
 }
+"""
+
+COMPUTE = HEAD_ROW_PACK + r"""
 void kernel_main() {
     compute_kernel_hw_startup(SKV4_CB_PACKED_MIDDLE,SKV4_CB_MATRIX_QUERY,SKV4_CB_DECODE_SCRATCH);
     // Both row packs consume live FP32 DEST tiles. Choose their layout before
