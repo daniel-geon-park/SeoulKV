@@ -8,6 +8,22 @@ from seoulkv4._kernels.shared.pools import program
 # The sort sees a positive, normal FP32 bit pattern. Each key has 16
 # comparison bits and 14 bits for a complemented position within a slab.
 # The final rank order breaks cross-slab score ties in favor of earlier slabs.
+TEAM = r"""
+#if SKV4_CODEGEN_ASSISTS
+    constexpr uint32_t ASSISTS=SKV4_CODEGEN_ASSISTS, SHARING=SKV4_CODEGEN_SHARING;
+    const uint32_t helper=get_arg_val<uint32_t>(BUILD_RT_HELPER);
+#else
+    [[maybe_unused]] constexpr uint32_t ASSISTS=0, SHARING=1, helper=0;
+#endif
+    // Assign a suffix to each helper, processing an adjacent head on the
+    // same KV when sharing. All five processors use the same partition.
+    [[maybe_unused]] const uint32_t copies=helper ? SHARING : 1;
+    [[maybe_unused]] auto help_count=[](uint32_t count) {
+        return ASSISTS ? count/(ASSISTS*SHARING+1) : 0u;
+    };
+"""
+
+
 COMPUTE = (
     COMPUTE_HEADERS
     + r"""
@@ -43,36 +59,74 @@ inline void local_key(uint32_t dst,uint32_t top) {
 void kernel_main() {
     constexpr uint32_t ctl=2, input=3, out=4, K=SKV4_CODEGEN_RUN;
     constexpr uint32_t WIDTH=K==2048 ? 2 : 1, STEPS=16384/K;
+"""
+    + TEAM
+    + r"""
     compute_kernel_hw_startup(input,out);
+#if SKV4_CODEGEN_ASSISTS
+    if(helper) {
+        pack_reconfig_data_format(6);
+        pack_init(6);
+    } else
+#endif
     pack_untilize_dest_init<WIDTH,WIDTH,false,32,false,false>(out);
     cb_wait_front(ctl,1);
     const uint32_t chunks=ckernel::read_tile_value(ctl,0,0);
     cb_pop_front(ctl,1);
     for(uint32_t start=0;start<chunks;start+=STEPS) {
-        const uint32_t count=chunks-start<STEPS ? chunks-start : STEPS;
-        tile_regs_acquire();
-        for(uint32_t c=0;c<count;++c) {
-            const uint32_t dst=c ? WIDTH : 0;
-            cb_wait_front(input,1);
-            topk_xl_copy_tile_init(input);
-            topk_xl_copy_tile<1024>(input,4,0,1024);
-            cb_pop_front(input,1);
-            MATH(SFPU_UNARY_INIT(unused));
-            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
-                local_key,0,VectorMode::None,dst*32,16383-c*K));
-            topk_xl_init<K,true>();
-            topk_xl_local_sort<K>(dst,c!=0);
-            if(c) topk_xl_merge<K,true>(0);
-            if(c || count==1) topk_xl_rebuild<K,true>(0,false);
+        const uint32_t span=chunks-start<STEPS ? chunks-start : STEPS;
+        const uint32_t part=help_count(span);
+        const uint32_t count=helper ? part : span-ASSISTS*part;
+        if(!count) continue;
+        for(uint32_t turn=0;turn<copies;++turn) {
+            tile_regs_acquire();
+            for(uint32_t c=0;c<count;++c) {
+                const uint32_t dst=c ? WIDTH : 0;
+                cb_wait_front(input,1);
+                topk_xl_copy_tile_init(input);
+                topk_xl_copy_tile<1024>(input,4,0,1024);
+                cb_pop_front(input,1);
+                MATH(SFPU_UNARY_INIT(unused));
+                [[maybe_unused]] const uint32_t pos=helper ? span-helper*part+c : c;
+                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+                    local_key,0,VectorMode::None,dst*32,16383-pos*K));
+                topk_xl_init<K,true>();
+                topk_xl_local_sort<K>(dst,c!=0 || (helper && count==1));
+                if(c) {
+                    topk_xl_merge<K,true>(0);
+                    topk_xl_rebuild<K,true>(0,helper && c+1==count);
+                }
+            }
+#if SKV4_CODEGEN_ASSISTS
+            if(helper) {
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(6,WIDTH);
+                for(uint32_t i=0;i<WIDTH;++i) pack_tile(i,6);
+                cb_push_back(6,WIDTH);
+                tile_regs_release();
+                continue;
+            }
+            if(part) for(uint32_t i=0;i<ASSISTS;++i) {
+                cb_wait_front(5,WIDTH);
+                topk_xl_copy_tile_init(5);
+                for(uint32_t j=0;j<WIDTH;++j)
+                    topk_xl_copy_tile<1024>(5,WIDTH+j,j,1024);
+                cb_pop_front(5,WIDTH);
+                topk_xl_init<K,true>();
+                topk_xl_merge<K,true>(0);
+                topk_xl_rebuild<K,true>(0,false);
+            }
+#endif
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(out,1);
+            pack_untilize_dest<WIDTH,WIDTH>(out,1,0,0);
+            cb_push_back(out,1);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        cb_reserve_back(out,1);
-        pack_untilize_dest<WIDTH,WIDTH>(out,1,0,0);
-        cb_push_back(out,1);
-        tile_regs_release();
     }
-    pack_untilize_uninit(out);
+    if(!helper) pack_untilize_uninit(out);
 }
 """
 )
@@ -84,10 +138,39 @@ TRANSFER = (
     const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_HEAD);
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
     using Words=volatile tt_l1_ptr uint32_t*;
+"""
+    + TEAM
+    + r"""
     noc_async_read(counts.get_noc_addr(kv),base,64);
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<Words>(base);
     [[maybe_unused]] const uint32_t chunks=(n+K-1)/K;
+    [[maybe_unused]] constexpr uint32_t STEPS=16384/K, WIDTH=K==2048 ? 2 : 1;
+#if SKV4_CODEGEN_ASSISTS
+#if BUILD_SCRATCH != 0
+    if(helper) {
+        const uint32_t x0=get_arg_val<uint32_t>(BUILD_RT_X0);
+        const uint32_t y0=get_arg_val<uint32_t>(BUILD_RT_Y0);
+        const uint32_t x1=get_arg_val<uint32_t>(BUILD_RT_X1);
+        const uint32_t y1=get_arg_val<uint32_t>(BUILD_RT_Y1);
+        for(uint32_t start=0;start<chunks;start+=STEPS) {
+            const uint32_t span=chunks-start<STEPS ? chunks-start : STEPS;
+            if(!help_count(span)) continue;
+            const uint32_t slot=(start/STEPS*ASSISTS+helper-1);
+            const uint32_t dest=get_write_ptr(5)+slot*WIDTH*4096;
+            for(uint32_t turn=0;turn<copies;++turn) {
+                const uint32_t x=turn ? x1 : x0, y=turn ? y1 : y0;
+                cb_wait_front(6,WIDTH);
+                noc_async_write(get_read_ptr(6),get_noc_addr(x,y,dest),WIDTH*4096);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(x,y,get_semaphore(helper-1)),1);
+                cb_pop_front(6,WIDTH);
+            }
+        }
+        return;
+    }
+#endif
+#endif
 #if SKV4_CODEGEN_MASK_ONLY
     constexpr uint32_t TAKE=get_compile_time_arg_val(BUILD_CT_PREFIX);
     const uint32_t bitmap=base+64+K*4;
@@ -107,22 +190,42 @@ TRANSFER = (
     cb_reserve_back(ctl,1);
     *reinterpret_cast<Words>(get_write_ptr(ctl))=chunks;
     cb_push_back(ctl,1);
-    for(uint32_t chunk=0;chunk<chunks;++chunk) {
-        cb_reserve_back(input,1);
-        const uint32_t addr=get_write_ptr(input);
-        const uint32_t live=n-chunk*K<K ? n-chunk*K : K;
-        for(uint32_t i=0;i<live;i+=32)
-            noc_async_read(scores.get_noc_addr(h*PAGES+(chunk*K+i)/32),addr+i*2,64);
-        noc_async_read_barrier();
-        if(live<K) {
-            // 0xffff has the smallest ordered key. Its larger source
-            // index places padding after any live key with the same bits.
-            if(live&1) reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)[live]=65535;
-            auto data=reinterpret_cast<Words>(addr);
-            for(uint32_t i=(live+1)/2;i<K/2;++i) data[i]=0xffffffffu;
+    for(uint32_t start=0;start<chunks;start+=STEPS) {
+        const uint32_t span=chunks-start<STEPS ? chunks-start : STEPS;
+        const uint32_t part=help_count(span);
+        const uint32_t offset=helper ? span-helper*part : 0;
+        const uint32_t count=helper ? part : span-ASSISTS*part;
+        for(uint32_t turn=0;turn<copies;++turn)
+        for(uint32_t c=0;c<count;++c) {
+            const uint32_t chunk=start+offset+c;
+            const uint32_t source=h+turn;
+            cb_reserve_back(input,1);
+            const uint32_t addr=get_write_ptr(input);
+            const uint32_t live=n-chunk*K<K ? n-chunk*K : K;
+            for(uint32_t i=0;i<live;i+=32)
+                noc_async_read(scores.get_noc_addr(source*PAGES+(chunk*K+i)/32),addr+i*2,64);
+            noc_async_read_barrier();
+            if(live<K) {
+                // 0xffff has the smallest ordered key. Its larger source
+                // index places padding after any live key with the same bits.
+                if(live&1) reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)[live]=65535;
+                auto data=reinterpret_cast<Words>(addr);
+                for(uint32_t i=(live+1)/2;i<K/2;++i) data[i]=0xffffffffu;
+            }
+            cb_push_back(input,1);
         }
-        cb_push_back(input,1);
+#if SKV4_CODEGEN_ASSISTS
+        if(!helper && part) for(uint32_t i=0;i<ASSISTS;++i) {
+            cb_reserve_back(5,WIDTH);
+            noc_semaphore_wait_min(reinterpret_cast<Words>(get_semaphore(i)),start/STEPS+1);
+            __sync_synchronize();
+            cb_push_back(5,WIDTH);
+        }
+#endif
     }
+#if SKV4_CODEGEN_ASSISTS
+    if(helper) return;
+#endif
 #if SKV4_CODEGEN_MASK_ONLY
     if(n>=K && n<=16384) {
         // The reader is idle during the last sort. Both RISCs can read
@@ -300,14 +403,56 @@ TRANSFER = (
 )
 
 
+def rank_teams(heads, group, workers):
+    """Give each head up to two helpers, sharing one between paired heads when needed."""
+    if workers < heads:
+        raise ValueError("rank selection needs one root per head")
+    spare = workers - heads
+    dedicated = min(2, spare // heads)
+    if dedicated or group % 2 or spare * 2 < heads:
+        return dedicated, 1
+    return 1, 2
+
+
 def build(tt, device, layout, pool, scores, result, masks, prefix):
-    heads = [dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)]
+    grid = device.compute_with_storage_grid_size()
+    n = layout.n_heads
+    assists, sharing = (
+        rank_teams(n, layout.group, min(110, grid.x * grid.y))
+        if masks is not None
+        else (0, 1)
+    )
+    heads = [dict(kv=i // layout.group, head=i) for i in range(n)]
+    if assists:
+        for root in heads:
+            root.update(helper=0, x0=0, y0=0, x1=0, y1=0)
+
+        def xy(i):
+            return device.worker_core_from_logical_core(
+                tt.CoreCoord(i % grid.x, i // grid.x)
+            )
+
+        for h in range(0, n, sharing):
+            a, b = xy(h), xy(h + sharing - 1)
+            for i in range(assists):
+                heads.append(
+                    dict(
+                        kv=h // layout.group,
+                        head=h,
+                        helper=i + 1,
+                        x0=a.x,
+                        y0=a.y,
+                        x1=b.x,
+                        y1=b.y,
+                    )
+                )
     slabs = (pool.pages + 511) // 512
     final = scores.bits == 8
     # Keep the complete Stage 1.5 physical frontier. Both later cutoffs
     # fit within a single K512 run per slab, including all ties by position.
     run = 2048 if masks is not None else 512
     define = f"#define SKV4_CODEGEN_RUN {run}\n"
+    define += f"#define SKV4_CODEGEN_ASSISTS {assists}\n#define SKV4_CODEGEN_SHARING {sharing}\n"
     keep = 2048 if masks is not None else 100 if final else result.shape[-1]
     tensors = dict(counts=pool.counts, scores=scores.rows)
     pages = dict(counts=64, scores=64)
@@ -323,6 +468,14 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         tensors["masks"] = masks
         pages["masks"] = 64
         scratch += 64 * (1 + (pool.pages + 15) // 16)
+    extra = []
+    if assists:
+        width = max(1, run // 1024)
+        extra = [
+            # A distinct page per slab avoids acknowledgement traffic.
+            (5, tt.uint32, 4096, slabs * assists * width),
+            (6, tt.uint32, 4096, width * 2),
+        ]
     local = dataflow_program(
         tt,
         device,
@@ -343,7 +496,21 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
             (2, tt.bfloat16, 16, 1),
             (3, tt.uint32, 4096, 4),
             (4, tt.uint32, max(1024, run) * 4, slabs),
+            *extra,
         ],
+        compute_uses_jobs=bool(assists),
         dst_full_sync=True,
     )
-    return program(tt, *local)
+    io, desc = local
+    if assists:
+        desc = tt.ProgramDescriptor(
+            kernels=desc.kernels,
+            cbs=desc.cbs,
+            semaphores=[
+                tt.SemaphoreDescriptor(
+                    id=i, core_ranges=desc.kernels[0].core_ranges, initial_value=0
+                )
+                for i in range(assists)
+            ],
+        )
+    return program(tt, io, desc)
