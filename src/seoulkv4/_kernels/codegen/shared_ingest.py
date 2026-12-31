@@ -149,7 +149,8 @@ COMPACT = r"""
         n+=meta[i*16];
         clusters+=meta[i*16+2];
     }
-    if(n<MINIMUM || n>CAP) error|=16;
+    if(n<MINIMUM) error|=get_compile_time_arg_val(BUILD_CT_TOO_FEW);
+    if(n>CAP) error|=get_compile_time_arg_val(BUILD_CT_TOO_MANY);
     if(!error) {
         const uint32_t total=(n+31)/32;
         const uint32_t first=total*lane/WORKERS, end=total*(lane+1)/WORKERS;

@@ -78,6 +78,35 @@ def build(tt, device, layout, stages, spec, static, output):
     gather = program(
         tt, io, tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     )
+    return gather, compact(
+        tt,
+        device,
+        layout,
+        output,
+        pieces,
+        parts,
+        pages_per_worker,
+        workers=workers,
+        too_few=16,
+        too_many=16,
+    )
+
+
+def compact(
+    tt,
+    device,
+    layout,
+    output,
+    pieces,
+    parts,
+    pages_per_worker,
+    *,
+    workers,
+    too_few,
+    too_many,
+):
+    """Stitch adjacent intervals in source order. A single writer owns each ID page."""
+    owners = layout.n_kv_heads * workers
     pack = dataflow_program(
         tt,
         device,
@@ -90,8 +119,10 @@ def build(tt, device, layout, stages, spec, static, output):
             minimum=STAGE16_PER_HEAD,
             stride=output.pages,
             part_pages=pages_per_worker,
+            too_few=too_few,
+            too_many=too_many,
         ),
         jobs=[dict(kv=i // workers, lane=i % workers) for i in range(owners)],
         scratch=2048,
     )
-    return gather, program(tt, *pack)
+    return program(tt, *pack)

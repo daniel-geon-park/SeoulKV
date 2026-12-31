@@ -293,17 +293,22 @@ UNION = r"""
 
 GATHER_PREFIX = r"""
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
-    constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
     constexpr uint32_t GROUP=get_compile_time_arg_val(BUILD_CT_GROUP);
+    constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    constexpr uint32_t STRIDE=(PAGES+WORKERS-1)/WORKERS;
     constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
+    // The first word can start at offset 15 within its 64-byte page.
+    constexpr uint32_t MAX_MASK=(STRIDE+30)/16;
     constexpr uint32_t BATCH=32;
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t part=kv*WORKERS+lane;
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
     using Words=volatile tt_l1_ptr uint32_t*;
     auto meta=reinterpret_cast<Words>(base);
-    const uint32_t mark=base+128;
-    const uint32_t tmp=mark+(MASK_STRIDE-1)*64;
-    const uint32_t data=tmp+MASK_STRIDE*64;
+    const uint32_t tmp=base+128;
+    const uint32_t mark=tmp+GROUP*(MAX_MASK+1)*64;
+    const uint32_t data=mark+MAX_MASK*64;
     const uint32_t dest=data+BATCH*128;
     auto seen=reinterpret_cast<Words>(mark);
     auto src=reinterpret_cast<Words>(tmp);
@@ -311,31 +316,43 @@ GATHER_PREFIX = r"""
     noc_async_read(counts.get_noc_addr(kv),base,64);
     noc_async_read(next_counts.get_noc_addr(kv),base+64,64);
     noc_async_read_barrier();
-    const uint32_t n=meta[0], words=(n+31)/32, pages=(words+15)/16;
+    const uint32_t n=meta[0], words=(n+31)/32;
     uint32_t error=meta[1]|meta[17];
-    for(uint32_t w=0;w<words;++w) seen[w]=0;
-    if(n) for(uint32_t h=0;h<GROUP;++h) {
-        const uint32_t start=(kv*GROUP+h)*MASK_STRIDE;
-        for(uint32_t p=0;p<=pages;++p) {
-            noc_async_read(masks.get_noc_addr(start+p),tmp+p*64,64);
-            if((p&127)==127) noc_async_read_barrier();
+    // Each worker owns a contiguous interval of 32-ID rows. Only the
+    // read-only mask pages at the interval boundaries may overlap.
+    const uint32_t begin=words*lane/WORKERS, end=words*(lane+1)/WORKERS;
+    const uint32_t length=end-begin, first_mask=begin/16;
+    const uint32_t span=length ? (end+15)/16-first_mask : 0;
+    if(n) {
+        for(uint32_t h=0;h<GROUP;++h) {
+            const uint32_t start=(kv*GROUP+h)*MASK_STRIDE;
+            const uint32_t ptr=tmp+h*(MAX_MASK+1)*64;
+            // Lane zero checks all selector errors, even on small inputs
+            // where it owns no complete row.
+            if(!lane) noc_async_read(masks.get_noc_addr(start),ptr,64);
+            for(uint32_t p=0;p<span;++p)
+                noc_async_read(masks.get_noc_addr(start+1+first_mask+p),ptr+(1+p)*64,64);
+            if((h&7)==7) noc_async_read_barrier();
         }
         noc_async_read_barrier();
-        error |= src[0];
-        for(uint32_t w=0;w<words;++w) seen[w]|=src[16+w];
+        for(uint32_t w=0;w<length;++w) seen[w]=0;
+        for(uint32_t h=0;h<GROUP;++h) {
+            auto packet=src+h*(MAX_MASK+1)*16;
+            if(!lane) error|=packet[0];
+            auto mask=packet+16+(begin&15);
+            for(uint32_t w=0;w<length;++w) seen[w]|=mask[w];
+        }
     }
     uint32_t total=0;
     auto flush=[&](uint32_t page) {
-        if(page>=STRIDE) { error|=64; return; }
-        noc_async_write(dest,next_ids.get_noc_addr(kv*STRIDE+page),128);
+        noc_async_write(dest,pieces.get_noc_addr(part*STRIDE+page),128);
         noc_async_write_barrier();
     };
-    // Each marked source page contributes all of its winners in place order.
-    for(uint32_t first=0;first<words;first+=BATCH) {
-        const uint32_t limit=words-first<BATCH ? words-first : BATCH;
+    for(uint32_t first=0;first<length;first+=BATCH) {
+        const uint32_t limit=length-first<BATCH ? length-first : BATCH;
         for(uint32_t i=0;i<limit;++i) {
             if(seen[first+i])
-                noc_async_read(ids.get_noc_addr(kv*PAGES+first+i),data+i*128,128);
+                noc_async_read(ids.get_noc_addr(kv*PAGES+begin+first+i),data+i*128,128);
         }
         noc_async_read_barrier();
         for(uint32_t i=0;i<limit;++i) {
@@ -352,8 +369,8 @@ GATHER_PREFIX = r"""
         for(uint32_t i=total&31;i<32;++i) tokens[i]=0xffffffffu;
         flush(total/32);
     }
-    if(total<get_compile_time_arg_val(BUILD_CT_MINIMUM)) error|=128;
-    meta[0]=error ? 0 : total; meta[1]=error; meta[2]=n; meta[3]=total;
-    noc_async_write(base,next_counts.get_noc_addr(kv),64);
+    // The packer sums column two. Count the source length exactly once.
+    meta[0]=total; meta[1]=error; meta[2]=lane ? 0 : n; meta[3]=total;
+    noc_async_write(base,parts.get_noc_addr(part),64);
     noc_async_write_barrier();
 """

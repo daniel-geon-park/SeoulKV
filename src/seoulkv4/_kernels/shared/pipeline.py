@@ -81,19 +81,19 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
         add(f"{name}_local_select", op[0])
         add(f"{name}_select", op[1])
         if prefix is not None:
-            add(
-                f"{name}_union",
-                rank.union(
-                    tt,
-                    device,
-                    layout,
-                    pool,
-                    frontiers[bits],
-                    inputs[bits * 2],
-                    prefix=prefix,
-                    masks=masks,
-                ),
+            join = rank.union(
+                tt,
+                device,
+                layout,
+                pool,
+                frontiers[bits],
+                inputs[bits * 2],
+                prefix=prefix,
+                masks=masks,
             )
+            if bits == 2:
+                add(f"{name}_gather", join[0])
+            add(f"{name}_union", join[-1])
 
     packets = frontiers[8]
     output = attention.outputs(tt, device, layout, index._spec.head_dim)
@@ -155,7 +155,7 @@ def metadata(state):
         "query_waves": waves,
         "stage15_candidates": inputs[2].capacity,
         "stage15_page_size": shared["page"],
-        "stage15_program_count": waves + 5,
+        "stage15_program_count": waves + 6,
         "stage15_cluster_ingest": {
             "owner": f"{ingest.WORKERS_PER_KV} workers per KV head",
             "program_count": 2,

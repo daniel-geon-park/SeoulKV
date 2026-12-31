@@ -8,7 +8,8 @@ from seoulkv4._kernels.codegen.shared_rank import (
     UNION,
     GATHER_PREFIX,
 )
-from seoulkv4._kernels.shared.pools import program
+from seoulkv4._kernels.shared.ingest import compact
+from seoulkv4._kernels.shared.pools import program, ROWS
 from seoulkv4.config import STAGE16_PER_HEAD
 
 
@@ -87,31 +88,75 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
     return (program(tt, *local), program(tt, *pair)), result
 
 
-def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
-    by_shard = output.positions is not None
-    keep = frontier.shape[-1]
-    tensors = dict(
-        counts=pool.counts, ids=pool.ids, next_counts=output.counts, next_ids=output.ids
+def _prefix(tt, device, layout, pool, output, masks):
+    workers = 24
+    owners = layout.n_kv_heads * workers
+    stride = (pool.pages + workers - 1) // workers
+    max_mask = (stride + 30) // 16
+    parts = allocate(tt, device, owners, 16, tt.uint32)
+    pieces = allocate(tt, device, owners * stride, ROWS, tt.uint32)
+    # Control, all head slices including headers, OR, source batch, ID page.
+    scratch = 128 + (layout.group * (max_mask + 1) + max_mask) * 64 + 32 * 128 + 128
+    gather = dataflow_program(
+        tt,
+        device,
+        GATHER_PREFIX,
+        dict(
+            counts=pool.counts,
+            ids=pool.ids,
+            masks=masks,
+            next_counts=output.counts,
+            pieces=pieces,
+            parts=parts,
+        ),
+        pages=dict(counts=64, ids=128, masks=64, next_counts=64, pieces=128, parts=64),
+        scalars=dict(pages=pool.pages, group=layout.group, workers=workers),
+        jobs=[dict(kv=i // workers, lane=i % workers) for i in range(owners)],
+        scratch=scratch,
     )
-    pages = dict(counts=64, ids=128, next_counts=64, next_ids=128)
-    mask_bytes = ((pool.pages + 15) // 16) * 64
-    if by_shard:
-        tensors.update(frontier=frontier, positions=output.positions)
-        pages.update(frontier=4 * keep, positions=128)
-        scratch = 128 + keep * 4 + mask_bytes + 256 + 32 * 128
-        scratch += 4 * layout.group * keep * 4
-    else:
+    pack = compact(
+        tt,
+        device,
+        layout,
+        output,
+        pieces,
+        parts,
+        stride,
+        workers=workers,
+        too_few=128,
+        too_many=64,
+    )
+    return program(tt, *gather), pack
+
+
+def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
+    if output.positions is None:
         assert masks is not None
-        tensors["masks"] = masks
-        pages["masks"] = 64
-        # Counts, combined bitmap, one head packet, 32 ID pages and output.
-        scratch = 128 + 2 * mask_bytes + 64 + 32 * 128 + 128
+        return _prefix(tt, device, layout, pool, output, masks)
+    keep = frontier.shape[-1]
+    mask_bytes = ((pool.pages + 15) // 16) * 64
+    scratch = 128 + keep * 4 + mask_bytes + 256 + 32 * 128
+    scratch += 4 * layout.group * keep * 4
     pair = dataflow_program(
         tt,
         device,
-        UNION if by_shard else GATHER_PREFIX,
-        tensors,
-        pages=pages,
+        UNION,
+        dict(
+            counts=pool.counts,
+            ids=pool.ids,
+            next_counts=output.counts,
+            next_ids=output.ids,
+            frontier=frontier,
+            positions=output.positions,
+        ),
+        pages=dict(
+            counts=64,
+            ids=128,
+            next_counts=64,
+            next_ids=128,
+            frontier=4 * keep,
+            positions=128,
+        ),
         scalars=dict(
             pages=pool.pages,
             stride=output.pages,
@@ -123,4 +168,4 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         jobs=[dict(kv=i) for i in range(layout.n_kv_heads)],
         scratch=scratch,
     )
-    return program(tt, *pair)
+    return (program(tt, *pair),)
