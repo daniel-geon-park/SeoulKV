@@ -6,7 +6,7 @@ from seoulkv4._kernels.codegen.shared_rank import (
     PACK_SHARDS,
     GATHER_PREFIX,
 )
-from seoulkv4._kernels.shared.ingest import compact
+from seoulkv4._kernels.shared.ingest import POSTING_WORKERS, compact
 from seoulkv4._kernels.shared import rank_sfpu
 from seoulkv4._kernels.shared.pools import program, ROWS
 from seoulkv4.config import STAGE16_PER_HEAD
@@ -54,7 +54,7 @@ def select(
 
 
 def _prefix(tt, device, layout, pool, output, masks):
-    workers = 24
+    workers = POSTING_WORKERS // layout.n_kv_heads
     owners = layout.n_kv_heads * workers
     stride = (pool.pages + workers - 1) // workers
     max_mask = (stride + 30) // 16
@@ -112,7 +112,7 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     keep = frontier.shape[-1]
     assert keep == prefix == STAGE16_PER_HEAD
     group = layout.group
-    workers = 24
+    workers = POSTING_WORKERS // layout.n_kv_heads
     parts = allocate(tt, device, layout.n_heads, 16, tt.uint32)
     pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32)
     # Use a power-of-two mark table with an extra sentinel. Invalid

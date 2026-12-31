@@ -85,6 +85,17 @@ def build(tt, device, layout, stages, spec, static, output):
         )
         pages = {name: int(tensor.shape[-1]) * 4 for name, tensor in inputs.items()}
         pages["records"] = posting["pages"].shape[-1]
+        jobs = [
+            dict(
+                kv=kv,
+                lane=lane,
+                nc=cell.ncentroids,
+                lo=cell.r0,
+                hi=cell.r1,
+                record_pages=posting["pages"].shape[0],
+            )
+            for lane in range(workers)
+        ]
         handles, desc = dataflow_program(
             tt,
             device,
@@ -99,18 +110,11 @@ def build(tt, device, layout, stages, spec, static, output):
                 workers=workers,
                 page=pages["records"],
             ),
-            jobs=[
-                dict(
-                    kv=kv,
-                    lane=lane,
-                    nc=cell.ncentroids,
-                    lo=cell.r0,
-                    hi=cell.r1,
-                    record_pages=posting["pages"].shape[0],
-                )
-                for lane in range(workers)
-            ],
-            scratch=65536,
+            jobs=jobs,
+            writer_jobs=jobs,
+            # Private directory, 32 descriptors and records, then a full
+            # output interval. Only the writer publishes the paired result.
+            scratch=128 + 16384 + 32 * (64 + 512) + pages_per_worker * 128,
             worker_offset=kv * workers,
         )
         io.extend(handles)
@@ -169,6 +173,6 @@ def compact(
             too_many=too_many,
         ),
         jobs=[dict(kv=i // workers, lane=i % workers) for i in range(owners)],
-        scratch=320 + 64 * workers,
+        scratch=64 + 64 * workers + (2 * 16 + 1) * 128,
     )
     return program(tt, *pack)

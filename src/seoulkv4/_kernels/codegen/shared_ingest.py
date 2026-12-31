@@ -85,11 +85,14 @@ INGEST = r"""
     constexpr uint32_t WORKERS = get_compile_time_arg_val(BUILD_CT_WORKERS);
     const uint32_t kv = get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t worker=get_arg_val<uint32_t>(BUILD_RT_LANE);
-    const uint32_t part=kv*WORKERS+worker;
+    [[maybe_unused]] const uint32_t part=kv*WORKERS+worker;
     const uint32_t nc = get_arg_val<uint32_t>(BUILD_RT_NC);
     const uint32_t lo = get_arg_val<uint32_t>(BUILD_RT_LO);
     const uint32_t hi = get_arg_val<uint32_t>(BUILD_RT_HI);
     const uint32_t nr = get_arg_val<uint32_t>(BUILD_RT_RECORD_PAGES);
+#if BUILD_SCRATCH == 0
+    cb_reserve_back(0,1);
+#endif
     const uint32_t base = get_write_ptr(BUILD_SCRATCH);
     using Words = volatile tt_l1_ptr uint32_t*;
     auto meta = reinterpret_cast<Words>(base);
@@ -113,7 +116,7 @@ INGEST = r"""
     constexpr uint32_t BATCH=32;
     const uint32_t dp = tmp, rp = dp + BATCH*64;
     const uint32_t op = rp + BATCH*512;
-    static_assert(128+16384+BATCH*(64+512)+ROWS*4 <= 65536);
+    static_assert(CAP==STRIDE*ROWS);
     auto desc = reinterpret_cast<Words>(dp);
     auto out = reinterpret_cast<Words>(op);
     uint32_t cid[BATCH];
@@ -140,18 +143,18 @@ INGEST = r"""
                     error |= 8; continue;
                 }
                 if (mate<c && (mask(mate>>5) & (1u<<(mate&31u)))) continue;
-                if (n<CAP) {
-                    out[n%ROWS]=token;
-                    if ((n+1)%ROWS==0) {
-                        noc_async_write(op,pieces.get_noc_addr(part*STRIDE+n/ROWS),ROWS*4);
-                        noc_async_write_barrier();
-                    }
-                }
+                if(n<CAP) out[n]=token;
                 ++n;
             }
         }
     };
-    const uint32_t first=selected*worker/WORKERS, end=selected*(worker+1)/WORKERS;
+    const uint32_t begin=selected*worker/WORKERS, stop=selected*(worker+1)/WORKERS;
+    const uint32_t mid_rank=(begin+stop)/2;
+#if BUILD_SCRATCH == 0
+    const uint32_t first=mid_rank, end=stop;
+#else
+    const uint32_t first=begin, end=mid_rank;
+#endif
     uint32_t left=0, right=chunks;
     while(left<right) {
         const uint32_t mid=left+(right-left)/2;
@@ -176,14 +179,33 @@ INGEST = r"""
     noc_async_read_barrier();
     if (fill) flush();
     if (n>CAP || clusters!=end-first) error |= 16;
-    if (!error && n%ROWS) {
-        for (uint32_t i=n%ROWS;i<ROWS;++i) out[i]=0xffffffffu;
-        noc_async_write(op,pieces.get_noc_addr(part*STRIDE+n/ROWS),ROWS*4);
-        noc_async_write_barrier();
+#if BUILD_SCRATCH == 0
+    meta[0]=n; meta[1]=error; meta[2]=clusters;
+    cb_push_back(0,1);
+#else
+    // The reader owns the later half in global CID order.
+    cb_wait_front(0,1);
+    const uint32_t remote=get_read_ptr(0);
+    const auto previous=reinterpret_cast<Words>(remote);
+    const auto tail=reinterpret_cast<Words>(remote+op-base);
+    const uint32_t count=previous[0];
+    clusters+=previous[2]; error|=previous[1];
+    if(n+count>CAP) error|=16;
+    if(!error) {
+        #pragma GCC unroll 8
+        for(uint32_t i=0;i<count;++i) out[n+i]=tail[i];
+        n+=count;
+        for(uint32_t i=n;i%ROWS;++i) out[i]=0xffffffffu;
+        for(uint32_t i=0;i<n;i+=ROWS) {
+            noc_async_write(op+i*4,pieces.get_noc_addr(part*STRIDE+i/ROWS),ROWS*4);
+            if((i/ROWS&127)==127) noc_async_write_barrier();
+        }
     }
+    cb_pop_front(0,1);
     meta[0]=error ? 0 : n; meta[1]=error; meta[2]=clusters; meta[3]=n;
     noc_async_write(base, parts.get_noc_addr(part),64);
     noc_async_write_barrier();
+#endif
 """
 
 
@@ -199,7 +221,8 @@ COMPACT = r"""
     using Words=volatile tt_l1_ptr uint32_t*;
     auto summary=reinterpret_cast<Words>(base);
     auto meta=reinterpret_cast<Words>(base+64);
-    const uint32_t src=base+64+WORKERS*64, dst=src+128;
+    constexpr uint32_t PIPE=16;
+    const uint32_t src=base+64+WORKERS*64, dst=src+PIPE*128;
     auto input=reinterpret_cast<Words>(src);
     auto output=reinterpret_cast<Words>(dst);
     static_assert(WORKERS>0 && WORKERS<=110);
@@ -210,6 +233,7 @@ COMPACT = r"""
     for(uint32_t i=0;i<WORKERS;++i) {
         error|=meta[i*16+1];
         n+=meta[i*16];
+        meta[i*16]=n;
         clusters+=meta[i*16+2];
     }
     if(n<MINIMUM) error|=get_compile_time_arg_val(BUILD_CT_TOO_FEW);
@@ -217,28 +241,47 @@ COMPACT = r"""
     if(!error) {
         const uint32_t total=(n+31)/32;
         const uint32_t first=total*lane/WORKERS, end=total*(lane+1)/WORKERS;
-        uint32_t part=0, start=0, limit=meta[0];
-        for(uint32_t page=first;page<end;++page) {
-            uint32_t pos=page*32, used=0;
-            while(used<32 && pos<n) {
-                while(pos>=limit && part+1<WORKERS) {
-                    start=limit;
-                    ++part;
-                    limit+=meta[part*16];
-                }
-                const uint32_t row=pos-start;
-                noc_async_read(pieces.get_noc_addr((kv*WORKERS+part)*PART_PAGES+row/32),src,128);
-                noc_async_read_barrier();
-                uint32_t count=32-(row&31);
-                if(count>limit-pos) count=limit-pos;
-                if(count>32-used) count=32-used;
-                for(uint32_t i=0;i<count;++i) output[used+i]=input[(row&31)+i];
-                pos+=count;
+        // Each worker owns an aligned output interval. Read each source
+        // page once for that interval, even when it feeds two outputs.
+        const uint32_t stop=n<end*32 ? n : end*32;
+        uint32_t pos=first*32, low=0, high=WORKERS;
+        while(low<high) {
+            const uint32_t mid=(low+high)/2;
+            if(meta[mid*16]<=pos) low=mid+1;
+            else high=mid;
+        }
+        uint32_t part=low, page=first, used=0;
+        while(pos<stop) {
+            // Keep up to a page of carry across bursts. Each burst
+            // contributes at most PIPE complete output pages.
+            uint32_t ranges[PIPE], reads=0;
+            while(pos<stop && reads<PIPE) {
+                while(pos>=meta[part*16]) ++part;
+                const uint32_t row=pos-(part ? meta[(part-1)*16] : 0);
+                const uint32_t limit=meta[part*16];
+                uint32_t take=32-(row&31);
+                if(take>limit-pos) take=limit-pos;
+                if(take>stop-pos) take=stop-pos;
+                noc_async_read(pieces.get_noc_addr((kv*WORKERS+part)*PART_PAGES+row/32),
+                               src+reads*128,128);
+                ranges[reads++]=(row&31)+(take<<5);
+                pos+=take;
+            }
+            noc_async_read_barrier();
+            for(uint32_t i=0;i<reads;++i) {
+                const uint32_t start=i*32+(ranges[i]&31), count=ranges[i]>>5;
+                #pragma GCC unroll 8
+                for(uint32_t j=0;j<count;++j) output[used+j]=input[start+j];
                 used+=count;
             }
-            for(uint32_t i=used;i<32;++i) output[i]=0xffffffffu;
-            noc_async_write(dst,ids.get_noc_addr(kv*STRIDE+page),128);
+            if(pos==stop) while(used&31) output[used++]=0xffffffffu;
+            const uint32_t issued=used/32;
+            for(uint32_t i=0;i<issued;++i)
+                noc_async_write(dst+i*128,ids.get_noc_addr(kv*STRIDE+page+i),128);
             noc_async_write_barrier();
+            used%=32;
+            for(uint32_t i=0;i<used;++i) output[i]=output[issued*32+i];
+            page+=issued;
         }
     }
     if(!lane) {
