@@ -2,21 +2,26 @@
 
 from dataclasses import dataclass
 
+from seoulkv4._heads import TILE_ROWS
+
 
 HOME = (28, 28, 28, 24)
 MIN_WORKERS = 21
 
 
 def selection_partitions(layout, cells):
-    """Use one Fine split across all producers of a shared or mixed-budget pool.
+    """Use the same Fine cuts across padded, multi-tile and mixed-budget tasks.
 
     A native K512 local tie depends on its 512-lane origin. A homogeneous
-    direct handoff keeps the original index-slot boundaries. When groups
-    span tiles or use different probe budgets, the same logical job must
+    direct handoff of full operands keeps the original index-slot boundaries.
+    When we mask, split or change the probe budget, the same logical job must
     keep its boundaries even as the work moves between physical slots.
     Only the selection split changes. Every worker still scores and merges.
     """
-    if not layout.requires_tile_join and len({cell["p"] for cell in cells}) == 1:
+    full_operands = all(
+        tile.block == 0 and tile.rows == TILE_ROWS for tile in layout.tiles
+    )
+    if full_operands and len({cell["p"] for cell in cells}) == 1:
         return 0
     return min(
         min(HOME) // 4,

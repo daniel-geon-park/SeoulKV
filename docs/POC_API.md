@@ -306,6 +306,19 @@ maximum. In the full 108-worker layout, 21 to 45 workers can score one KV
 head. The original owners still select and merge the scores in the same
 order. This runs inside Fine without reading counts back to the host.
 
+For partially filled tiles, multiple tiles per KV or unequal probe budgets,
+Fine uses the same selection boundaries in every slot. A full-sized codebook
+uses six logical partitions. Extra physical workers still score and take
+part in the merge tree. The public metadata records the partition counts
+in `stage1.fine_partitions`.
+
+When every KV owns one full tile and all probe budgets match, Fine keeps
+the original per-slot K512 boundaries for compatibility with existing
+results. Tied BF16 values at the probe cutoff may resolve differently if
+you reorder the index and move a cell between slots with different
+boundaries. Keep the original KV order to reproduce the same IDs. Replays
+with a fixed order use the same boundaries.
+
 Fine reads the FP32 scale pages between each worker's first and last
 surviving centroid. The two data movers gather the upper and lower bits
 concurrently. For each tile, BRISC issues the upper block reads before
