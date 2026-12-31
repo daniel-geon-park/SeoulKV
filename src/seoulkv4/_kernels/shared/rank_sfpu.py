@@ -420,7 +420,7 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
     n = layout.n_heads
     assists, sharing = (
         rank_teams(n, layout.group, min(110, grid.x * grid.y))
-        if masks is not None
+        if scores.bits != 8
         else (0, 1)
     )
     heads = [dict(kv=i // layout.group, head=i) for i in range(n)]
