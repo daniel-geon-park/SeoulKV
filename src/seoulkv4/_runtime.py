@@ -1,4 +1,4 @@
-"""Assemble the unchanged SeoulKV4 device programs."""
+"""Assemble the SeoulKV4 device programs."""
 
 from math import prod
 import os
@@ -47,15 +47,25 @@ def update_visible_length(state, zones):
     tt.copy_host_to_device_tensor(
         _length_page(tt, zones.context - zones.padding), state["visible_end"]
     )
-    state["stage1_state"]["attention_zones"] = zones
+    for stage in state.get("stages", (state["stage1_state"],)):
+        stage["attention_zones"] = zones
     state["selector"]["attention_overlap"]["zones"] = zones.metadata()
+
+
+def _visible_end(ttnn, device, args):
+    visible_end = None
+    if args.append_enabled:
+        visible_end = ttnn.to_device(
+            _length_page(ttnn, args.visible_length),
+            device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return visible_end
 
 
 def initialize(ttnn, device, q, index, args):
     context, d = index._zones.context, index._spec.head_dim
     layout = HeadLayout(args.n_heads, args.n_kv_heads)
-    if layout.blocks > 1:
-        raise ValueError("KV union across multiple tiles is not available yet")
     group = TILE_ROWS
     slots = layout.n_kv_heads
     n = group * args.skv4_stage15_union_m
@@ -68,6 +78,22 @@ def initialize(ttnn, device, q, index, args):
     stage1_state = stage1_live.prepare(
         ttnn, device, q, args, index=index, static_buffers=static
     )
+    if layout.needs_union:
+        from seoulkv4._kernels.shared import pipeline
+
+        state = pipeline.prepare(
+            ttnn,
+            device,
+            q,
+            index,
+            args,
+            layout,
+            static,
+            stage1_state,
+            _visible_end(ttnn, device, args),
+        )
+        check_status(state)
+        return state
     candidates = stage1_state["candidates"]
     stage15_cluster_lookup = stage1_state["cluster_ids"]
 
@@ -124,13 +150,7 @@ def initialize(ttnn, device, q, index, args):
         "live_mask": layout.tiles[0].mask,
         "local_middle": selector15["local_middle"],
     }
-    visible_end = None
-    if args.append_enabled:
-        visible_end = ttnn.to_device(
-            _length_page(ttnn, args.visible_length),
-            device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+    visible_end = _visible_end(ttnn, device, args)
     selector = fused_stage16.build_full_stage16(
         ttnn,
         device,
@@ -202,6 +222,10 @@ def bind_query(state, q, args):
 
 
 def enqueue(state):
+    if "shared" in state:
+        for program in state["shared"]["programs"]:
+            program["run"]()
+        return
     state["stage1_state"]["run"]()
     _chain_mark("run A enqueue")
     state["selector15"]["run"]()
@@ -240,7 +264,7 @@ def metadata(state):
         "Stage 1.5 -> source-owned GQA union -> matrix Stage 1.6 -> "
         "union matrix Stage II -> sparse attention"
     )
-    return {
+    common = {
         "implementation": (
             "Live Stage-I coarse -> runtime-dynamic merged Fine (cluster IDs) -> "
             "Stage1.5 CSR ingestion -> " + implementation
@@ -291,6 +315,21 @@ def metadata(state):
             "stage2",
             "sparse_attention",
         ],
+    }
+    if "shared" in state:
+        from seoulkv4._kernels.shared import pipeline
+
+        stages = state["stages"]
+        common["stage1"]["program_count"] = sum(
+            stage["program_count"] for stage in stages
+        )
+        common["stage1"]["wave_slots"] = [len(stage["tasks"]) for stage in stages]
+        common["query_binding"]["derived_query_bytes"] = sum(
+            _derived_query_bytes(stage["query_prepare"]) for stage in stages
+        )
+        return {**common, **pipeline.metadata(state)}
+    return {
+        **common,
         "stage15_input": "cluster IDs/counts from Fine; deduplicate token/mate headers before reading prefix rows",
         "stage15_cluster_ingest": {
             "owner": "stage1.5",
@@ -530,22 +569,39 @@ def metadata(state):
 
 def check_status(state):
     """Read compact sticky status only at an explicit host synchronization."""
-    if "selector15" not in state:
+    if "shared" in state:
+        pools = state["shared"]["pools"]
+        counts = pools[8].counts
+    elif "selector15" in state:
+        counts = state["selector15"]["cluster_ingest"]["counts"]
+    else:
         return
     tt = state["ttnn"]
-    counts = state["selector15"]["cluster_ingest"]["counts"]
     packet = tt.to_torch(counts).reshape(-1, 16)
     if (packet[:, 1] != 0).any():
         # An error belongs to all work since the previous synchronization.
         # Acknowledge it only once the host has observed the entire packet.
         # Keep captured tensor addresses stable and leave successful runs alone.
         report = packet[:, :2].tolist()
-        clear = tt.from_torch(
-            torch.zeros(tuple(counts.shape), dtype=torch.int32),
-            dtype=tt.uint32,
-            layout=tt.ROW_MAJOR_LAYOUT,
-        )
-        tt.copy_host_to_device_tensor(clear, counts)
+        reset = [counts]
+        if "shared" in state:
+            report = (
+                tt.to_torch(pools[2].counts).long().reshape(-1, 16)[:, [3, 1]].tolist()
+            )
+            reset = [pool.counts for pool in pools.values()]
+            reset.extend(stage["query_prepare"]["status"] for stage in state["stages"])
+        for tensor in reset:
+            clear = tt.from_torch(
+                torch.zeros(tuple(tensor.shape), dtype=torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+            )
+            tt.copy_host_to_device_tensor(clear, tensor)
         tt.synchronize_device(state["device"])
         check_query_errors(report)
+        if "shared" in state:
+            raise RuntimeError(
+                f"SeoulKV4 shared selection error (candidate capacity {pools[2].capacity}, "
+                f"ingest counts/errors {report}, final status {packet[:, :4].tolist()})"
+            )
         raise RuntimeError(f"SeoulKV4 ingestion error: {report}")

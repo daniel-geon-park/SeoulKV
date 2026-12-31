@@ -1311,6 +1311,47 @@ def _stage16_groups(ttnn, device, slots, core_points=None):
     )
 
 
+def attention_compute_ct(D):
+    from seoulkv4._kernels.common.refinement_abi import SPARSE_SDPA_CT
+
+    scale_bits = struct.unpack("<I", struct.pack("<f", D**-0.5))[0]
+    return SPARSE_SDPA_CT.pack(
+        h=ROWS,
+        dht=2 * D // 32,
+        v_dht=D // 32,
+        skt=PADDED_TOPK // 32,
+        scale=scale_bits,
+        cb_q_rm=CB.ATTENTION_QUERY_ROW,
+        cb_q_in=CB.DECODED_KEYS,
+        cb_k_rm=CB.SPARSE_KV_RECORDS,
+        cb_k_in=CB.SPARSE_KV_TILES,
+        cb_neginf=CB.ATTENTION_NEG_INF,
+        cb_mask_part=CB.ATTENTION_MASK,
+        cb_scale=CB.ATTENTION_SCALE,
+        cb_qk_im=CB.ATTENTION_QK,
+        cb_max_a=CB.ATTENTION_MAX_A,
+        cb_max_b=CB.ATTENTION_MAX_B,
+        cb_sum_a=CB.ATTENTION_SUM_A,
+        cb_sum_b=CB.ATTENTION_SUM_B,
+        cb_out_a=CB.ATTENTION_OUT_A,
+        cb_out_b=CB.ATTENTION_OUT_B,
+        cb_corr=CB.ATTENTION_CORRECTION,
+        cb_out_im=CB.ATTENTION_OUT_INTERMEDIATE,
+        cb_out_rm=CB.ATTENTION_OUT_ROW,
+        cb_ctrl=CB.LIVE_CONTROL,
+        cb_col_identity=CB.ATTENTION_COLUMN_IDENTITY,
+        cb_recip_scratch=CB.ATTENTION_RECIPROCAL,
+        scaled_kv=0,
+        cb_k_rope_rm=CB.MATRIX_QUERY,
+        cb_k_scale_bcast=CB.DECODE_SCRATCH,
+        cb_k_latent_tile=CB.PACKED_CANDIDATES,
+        cb_k_rope_tile=CB.PACKED_MIDDLE,
+        math_approx_mode=0,
+        query_subblock=1,
+        packed_row_bytes=0,
+    )
+
+
 def build_full_stage16(
     ttnn,
     device,
@@ -1448,7 +1489,6 @@ def build_full_stage16(
     from seoulkv4._kernels.common.refinement_abi import (
         REFINEMENT_COMPUTE_RT,
         REFINEMENT_EXTENSION_CT,
-        SPARSE_SDPA_CT,
         refinement_abi,
     )
 
@@ -1605,42 +1645,7 @@ def build_full_stage16(
         config=ttnn.WriterConfigDescriptor(),
     )
 
-    scale_bits = struct.unpack("<I", struct.pack("<f", D**-0.5))[0]
-    compute_ct = SPARSE_SDPA_CT.pack(
-        h=ROWS,
-        dht=2 * D // 32,
-        v_dht=D // 32,
-        skt=PADDED_TOPK // 32,
-        scale=scale_bits,
-        cb_q_rm=CB.ATTENTION_QUERY_ROW,
-        cb_q_in=CB.DECODED_KEYS,
-        cb_k_rm=CB.SPARSE_KV_RECORDS,
-        cb_k_in=CB.SPARSE_KV_TILES,
-        cb_neginf=CB.ATTENTION_NEG_INF,
-        cb_mask_part=CB.ATTENTION_MASK,
-        cb_scale=CB.ATTENTION_SCALE,
-        cb_qk_im=CB.ATTENTION_QK,
-        cb_max_a=CB.ATTENTION_MAX_A,
-        cb_max_b=CB.ATTENTION_MAX_B,
-        cb_sum_a=CB.ATTENTION_SUM_A,
-        cb_sum_b=CB.ATTENTION_SUM_B,
-        cb_out_a=CB.ATTENTION_OUT_A,
-        cb_out_b=CB.ATTENTION_OUT_B,
-        cb_corr=CB.ATTENTION_CORRECTION,
-        cb_out_im=CB.ATTENTION_OUT_INTERMEDIATE,
-        cb_out_rm=CB.ATTENTION_OUT_ROW,
-        cb_ctrl=CB.LIVE_CONTROL,
-        cb_col_identity=CB.ATTENTION_COLUMN_IDENTITY,
-        cb_recip_scratch=CB.ATTENTION_RECIPROCAL,
-        scaled_kv=0,
-        cb_k_rope_rm=CB.MATRIX_QUERY,
-        cb_k_scale_bcast=CB.DECODE_SCRATCH,
-        cb_k_latent_tile=CB.PACKED_CANDIDATES,
-        cb_k_rope_tile=CB.PACKED_MIDDLE,
-        math_approx_mode=0,
-        query_subblock=1,
-        packed_row_bytes=0,
-    ) + REFINEMENT_EXTENSION_CT.pack(
+    compute_ct = attention_compute_ct(D) + REFINEMENT_EXTENSION_CT.pack(
         local16_pad=local16_pad,
         m16_pad=m16_pad,
         profile=profile_stop,

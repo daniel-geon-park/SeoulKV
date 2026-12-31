@@ -1,0 +1,170 @@
+"""Compile a single queue of producers and consumers for multi-tile KV groups."""
+
+from seoulkv4._kernels.shared import attention, ingest, pools, rank, score
+from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
+
+
+def prepare(tt, device, q, index, args, layout, static, first, visible_end):
+    """Size everything from the index and schedule. Live lengths stay on device."""
+    stages = [first]
+    for wave in range(1, len(layout.waves)):
+        stages.append(
+            stage1_live.prepare(
+                tt,
+                device,
+                q,
+                args,
+                index=index,
+                static_buffers=static,
+                wave=wave,
+                raw=first["query_prepare"]["raw"],
+            )
+        )
+    names, programs = [], []
+
+    def add(name, op):
+        names.append(name)
+        programs.append(op)
+
+    for wave, stage in enumerate(stages):
+        coarse, fine = stage["programs"]
+        add(f"query_prepare_coarse_w{wave}", coarse)
+        add(f"fine_w{wave}", fine)
+
+    # Per-KV input, in order of increasing score precision. Only the final
+    # pool needs the position of each token in the preceding FP32 cache.
+    inputs = {
+        bits: pools.allocate_pool(tt, device, layout, limit, positions=bits == 8)
+        for bits, limit in zip(
+            (2, 4, 8), pools.capacities(layout, index._zones, args), strict=True
+        )
+    }
+    add(
+        "cluster_union",
+        ingest.build(tt, device, layout, stages, index._spec, static, inputs[2]),
+    )
+    scores, frontiers = {}, {}
+    for bits, name, keep, prefix in (
+        (2, "stage15", args.skv4_stage15_m, args.skv4_stage15_union_m),
+        (4, "stage16", args.skv4_stage16_m, args.skv4_stage16_m),
+        (8, "stage2", args.topk, None),
+    ):
+        pool = inputs[bits]
+        scores[bits] = score.buffers(tt, device, layout, pool, bits)
+        for wave, stage in enumerate(stages):
+            add(
+                f"{name}_score_w{wave}",
+                score.build(
+                    tt,
+                    device,
+                    index._spec,
+                    static,
+                    stage,
+                    pool,
+                    scores[bits],
+                    inherited=scores.get(4) if bits == 8 else None,
+                ),
+            )
+        op, frontiers[bits] = rank.select(
+            tt,
+            device,
+            layout,
+            pool,
+            scores[bits],
+            page=args.skv4_stage15_candidates,
+            keep=keep,
+        )
+        add(f"{name}_select", op)
+        if prefix is not None:
+            add(
+                f"{name}_union",
+                rank.union(
+                    tt,
+                    device,
+                    layout,
+                    pool,
+                    frontiers[bits],
+                    inputs[bits * 2],
+                    prefix=prefix,
+                ),
+            )
+
+    packets = frontiers[8]
+    output = attention.outputs(tt, device, layout, index._spec.head_dim)
+    for wave, stage in enumerate(stages):
+        add(
+            f"attention_w{wave}",
+            attention.build(tt, device, stage, static, packets, output, visible_end),
+        )
+    # Stage I has already executed during preparation. Initialize the remainder
+    # before capture, without a host read between dependent programs.
+    for op in programs[2 * len(stages) :]:
+        op["run"]()
+    tt.synchronize_device(device)
+    return {
+        "ttnn": tt,
+        "device": device,
+        "layout": layout,
+        "stage1_state": first,
+        "stages": stages,
+        "shared": dict(
+            names=names,
+            programs=programs,
+            pools=inputs,
+            scores=scores,
+            frontiers=frontiers,
+            page=args.skv4_stage15_candidates,
+            m15=args.skv4_stage15_m,
+            prefix=args.skv4_stage15_union_m,
+            m16=args.skv4_stage16_m,
+        ),
+        "kv8": static["kv8"],
+        "visible_end": visible_end,
+        "group": layout.group,
+        "slots": layout.n_kv_heads,
+        "n_conc": args.n_conc,
+        "n_kv_heads": layout.n_kv_heads,
+        "head_dim": index._spec.head_dim,
+        "context": index._zones.context,
+        "topk": args.topk,
+        "selector": dict(
+            outputs=output,
+            handoff_tensor=packets,
+            debug_indices=packets if args.skv4_debug_indices else None,
+            attention_overlap=dict(zones=first["attention_zones"].metadata()),
+        ),
+    }
+
+
+def metadata(state):
+    shared, layout = state["shared"], state["layout"]
+    waves = len(state["stages"])
+    inputs = shared["pools"]
+    return {
+        "implementation": "Fine CID union per KV, paged global selection and score-reuse attention",
+        "trace_programs": list(shared["names"]),
+        "full_chain_program_count": len(shared["programs"]),
+        "query_waves": waves,
+        "stage15_candidates": inputs[2].capacity,
+        "stage15_page_size": shared["page"],
+        "stage15_program_count": waves + 3,
+        "stage15_cluster_ingest": {
+            "owner": "one per KV head",
+            "program_count": 1,
+            "dedup": "union of selected CIDs in global posting order",
+        },
+        "stage15_per_head": shared["m15"],
+        "stage15_union_per_head": shared["prefix"],
+        "stage16_candidates": inputs[4].capacity,
+        "stage16_per_head": shared["m16"],
+        "stage16_dynamic_input_count": True,
+        "stage2_candidates": inputs[8].capacity,
+        "stage2_score_dtype": "BF16",
+        "stage2_intermediate_scores": "FP32 partials in GDDR",
+        "stage2_partial_bytes": layout.n_heads * inputs[4].stride * 4,
+        "score_bytes": layout.n_heads * sum(p.stride for p in inputs.values()) * 2,
+        "candidate_pool_scope": "KV-wide across all Q tiles and waves",
+        "attention_overlap": state["selector"]["attention_overlap"],
+        "topk": state["topk"],
+        "missing_stages": [],
+    }

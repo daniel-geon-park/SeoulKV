@@ -58,6 +58,11 @@ class HeadLayout:
         return (self.group + TILE_ROWS - 1) // TILE_ROWS
 
     @property
+    def needs_union(self):
+        """At least one KV input has multiple independently scheduled producers."""
+        return self.blocks > 1
+
+    @property
     def page_rows(self):
         # Powers of two guarantee that every block has exactly this many rows.
         return gcd(self.group, TILE_ROWS)

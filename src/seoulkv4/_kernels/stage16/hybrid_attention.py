@@ -12,6 +12,8 @@ RC_GROW = CompileABI(layout("context", "handoff_bytes"), (*RC.tensors, "visible_
 RR_GROW = layout("query", "ids", "dense", "values", "slot", "head", "visible_end")
 WC = CompileABI(layout("context"), ("values", "output"))
 WR = layout("values", "output", "slot", "head")
+RESIDENT_SLOT = layout("query_slot", "packet_slot")
+OUTPUT_BLOCK = layout("block")
 MESSAGE = layout("ids_l1", "rows_l1")
 
 INCLUDES = r"""
@@ -346,7 +348,13 @@ void kernel_main() {
     experimental::CB qrows(query);
     noc.async_write_zeros(qrows,32*2*D,{.offset_bytes=0});
     noc.write_zeros_l1_barrier();
-    noc_async_read(q.get_noc_addr(slot*4+head),get_write_ptr(query)+head*2*D,2*D);
+#if SKV4_CODEGEN_PACKETS_READY
+    const uint32_t query_slot=get_arg_val<uint32_t>(RR_QUERY_SLOT);
+    const uint32_t packet_slot=get_arg_val<uint32_t>(RR_PACKET_SLOT);
+#else
+    const uint32_t query_slot=slot,packet_slot=slot;
+#endif
+    noc_async_read(q.get_noc_addr(query_slot*4+head),get_write_ptr(query)+head*2*D,2*D);
     noc_async_read_barrier();
     cb_push_back(query,32);
 #if SKV4_PROFILE
@@ -404,13 +412,15 @@ void kernel_main() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_AOV_READY_B",0);
 #endif
+#if !SKV4_CODEGEN_PACKETS_READY
     auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_ATTENTION_IDS_READY));
     noc_semaphore_wait(ready,1);
     noc_semaphore_set(ready,0);
+#endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_AOV_READY_E",0);
 #endif
-    noc_async_read(ids.get_noc_addr(slot*4+head),scratch,768);
+    noc_async_read(ids.get_noc_addr(packet_slot*4+head),scratch,768);
     noc_async_read_barrier();
     cb_reserve_back(READY,1);
     auto req=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(READY));
@@ -456,12 +466,17 @@ void kernel_main() {
     cb_pop_front(length,1);
     dense_chunks<v,false>(values,slot,N,count);
 #endif
-    // Only [0, head, head] is a query result. Clear all padding before
+#if SKV4_CODEGEN_PACKETS_READY
+    const uint32_t base=get_arg_val<uint32_t>(WR_BLOCK)*32*4;
+#else
+    constexpr uint32_t base=0;
+#endif
+    // Only [block, head, head] is a query result. Clear all padding before
     // the ID handoff so the native tensor has no uninitialized rows.
     static_assert(2 * D <= MEM_ZEROS_SIZE);
     for (uint32_t row = 0; row < 32; ++row)
         if (row != head)
-            noc_async_write(MEM_ZEROS_BASE, out.get_noc_addr(row * 4 + head), 2 * D);
+            noc_async_write(MEM_ZEROS_BASE, out.get_noc_addr(base + row * 4 + head), 2 * D);
     noc_async_write_barrier();
     cb_wait_front(READY,1);
     auto req=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(READY));
@@ -475,7 +490,7 @@ void kernel_main() {
     constexpr uint32_t output=SKV4_CB_ATTENTION_OUT_INTERMEDIATE;
     cb_wait_front(output,SKV4_TILES);
     const uint32_t source = get_read_ptr(output) + head * 32;
-    const uint64_t row = out.get_noc_addr(head * 4 + head);
+    const uint64_t row = out.get_noc_addr(base + head * 4 + head);
 #if SKV4_CODEGEN_LIVE_MASK != 15
     if (!(SKV4_CODEGEN_LIVE_MASK & (1u << head)))
         noc_async_write(MEM_ZEROS_BASE, row, 2 * D);
@@ -502,12 +517,17 @@ def default_window(zones, growing):
     return not growing and (zones.sink, zones.local, zones.padding) == (128, 256, 0)
 
 
-def sources(dim, zones, *, growing=False, profile=False, live_mask=15):
+def sources(dim, zones, *, growing=False, profile=False, live_mask=15, packets_ready=False):
     rc, rr = (RC_GROW, RR_GROW) if growing else (RC, RR)
     from seoulkv4._spec import dense_pages
 
+    wr = WR
+    if packets_ready:
+        rr = rr.then(RESIDENT_SLOT)
+        wr = wr.then(OUTPUT_BLOCK)
     defs = (
         kernel_layout(dim)
+        + f"#define SKV4_CODEGEN_PACKETS_READY {int(packets_ready)}\n"
         + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_WIDE_ACCUMULATION {int(wide_accumulation(zones))}\n"
         + f"#define SKV4_SHORT_DENSE_LIMIT {SHORT_DENSE_LIMIT}\n"
@@ -522,7 +542,7 @@ def sources(dim, zones, *, growing=False, profile=False, live_mask=15):
     return (
         dm + rc.cpp_defines("RC") + rr.cpp_defines("RR") + READER,
         cpp_defines(CB) + defs + INCLUDES + COMPUTE,
-        dm + WC.cpp_defines("WC") + WR.cpp_defines("WR") + WRITER,
+        dm + WC.cpp_defines("WC") + wr.cpp_defines("WR") + WRITER,
     )
 
 
@@ -544,7 +564,6 @@ def descriptors(
         bindings["kv"].shape
     ) != (heads, 1, context // 2, 2 * dim):
         raise ValueError("inconsistent paired FP8 records for attention zones")
-    tiles = dim // 32
     rt_r, rt_c, rt_w = tt.RuntimeArgs(), tt.RuntimeArgs(), tt.RuntimeArgs()
     rc, rr = (RC_GROW, RR_GROW) if growing else (RC, RR)
     reads = dict(
@@ -597,6 +616,13 @@ def descriptors(
             )
         )
 
+    return kernels, circular_buffers(tt, targets, dim, zones, growing)
+
+
+def circular_buffers(tt, targets, dim, zones, growing):
+    """The same ordered CB resources for both packet arrival protocols."""
+    tiles = dim // 32
+
     def cb(idx, dtype, page, count):
         return tt.CBDescriptor(
             total_size=page * count,
@@ -608,20 +634,21 @@ def descriptors(
             ],
         )
 
-    cbs = []
-    for old in desc.cbs:
-        index = old.format_descriptors[0].buffer_index
-        if CB.ATTENTION_SCALE <= index < CB.ATTENTION_OUT_ROW or index in (
-            CB.ATTENTION_COLUMN_IDENTITY,
-            CB.ATTENTION_RECIPROCAL,
-        ):
-            cbs.append(
-                tt.CBDescriptor(
-                    total_size=old.total_size,
-                    core_ranges=targets,
-                    format_descriptors=list(old.format_descriptors),
-                )
-            )
+    formats = (
+        (CB.ATTENTION_SCALE, 1),
+        (CB.ATTENTION_QK, 4),
+        (CB.ATTENTION_MAX_A, 1),
+        (CB.ATTENTION_MAX_B, 1),
+        (CB.ATTENTION_SUM_A, 1),
+        (CB.ATTENTION_SUM_B, 1),
+        (CB.ATTENTION_OUT_A, tiles),
+        (CB.ATTENTION_OUT_B, tiles),
+        (CB.ATTENTION_CORRECTION, 1),
+        (CB.ATTENTION_OUT_INTERMEDIATE, tiles),
+        (CB.ATTENTION_COLUMN_IDENTITY, 1),
+        (CB.ATTENTION_RECIPROCAL, 1),
+    )
+    cbs = [cb(idx, tt.bfloat16, 2048, count) for idx, count in formats]
     tile = tt.tile_size(tt.bfloat8_b)
     cbs.extend(
         [
@@ -649,4 +676,4 @@ def descriptors(
                 cb(CB.ATTENTION_NEG_INF, tt.bfloat16, 2048, 1),
             ]
         )
-    return kernels, cbs
+    return cbs
