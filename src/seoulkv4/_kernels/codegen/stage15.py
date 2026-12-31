@@ -2258,11 +2258,13 @@ void kernel_main() {
             for(uint32_t i=0;i<active_bitmap_bytes/4;++i) zero[i]=0;
         }
         cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+#if SKV4_CODEGEN_DEBUG
+        cb_wait_front(SKV4_CB_MERGED_VALUES,1);
+#endif
         // K2048 is untilized in native lane order. For an underfilled
         // frontier, holes are interspersed with live entries. Filter them
         // before taking the physical prefix or a short pool loses tokens.
         if (UNIQUE < K) {
-            if constexpr (DEBUG) cb_wait_front(SKV4_CB_MERGED_VALUES,1);
             auto pos = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_MERGED_INDICES));
             auto val = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(SKV4_CB_MERGED_VALUES));
             uint32_t limit[W];
@@ -2288,7 +2290,6 @@ void kernel_main() {
             noc_semaphore_set(bitmap_sync<true>(), 1);
         }
 #if SKV4_CODEGEN_DEBUG
-        cb_wait_front(SKV4_CB_MERGED_VALUES,1);
         if constexpr(DEBUG) {
             const auto ds=TensorAccessor(dhs,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_SCORES),K*2);
             const auto di=TensorAccessor(dhi,get_arg_val<uint32_t>(ADDR+SKV4_ARG_S15_IO_HEAD_INDICES),K*4);
