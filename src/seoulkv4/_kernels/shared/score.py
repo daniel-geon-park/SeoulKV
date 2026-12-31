@@ -48,16 +48,15 @@ def buffers(tt, device, layout, pool, bits):
     return Scores(bits, pool.pages, rows, partial)
 
 
-def groups(stages, bits):
+def groups(stages):
     """Fill a Q tile from consecutive producers of the same KV."""
     tiles = [
         (wave, slot, job)
         for wave, stage in enumerate(stages)
         for slot, job in enumerate(stage["tasks"])
     ]
-    # A Stage II partial face gather is bounded to 16 Q rows. The two
-    # earlier matmuls can consume every row in a full 32x32 tile.
-    limit = SLOTS if bits == 8 else ROWS // TILE_ROWS
+    # A 32x32 score tile holds two 16-row groups of FP32 cache pages.
+    limit = ROWS // TILE_ROWS
     fold = min(limit, sum(job.kv == tiles[0][2].kv for _, _, job in tiles))
     jobs = []
     for first in range(0, len(tiles), fold):
@@ -78,7 +77,7 @@ def groups(stages, bits):
 def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     dim = spec.head_dim
     bits = scores.bits
-    q_rows, tasks = groups(stages, bits)
+    q_rows, tasks = groups(stages)
     key = "stage15" if bits == 2 else "matrix"
     queries = [stage["query_prepare"][key] for stage in stages]
     grid = device.compute_with_storage_grid_size()
@@ -108,7 +107,9 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
             cache=inherited.partial,
         )
         pages.update(
-            bottom=static["residual4"].shape[-1], positions=ROWS * 4, cache=q_rows * 128
+            bottom=static["residual4"].shape[-1],
+            positions=ROWS * 4,
+            cache=min(q_rows, 16) * 128,
         )
 
     jobs = [
@@ -130,6 +131,11 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
         for lane in range(workers)
     ]
     preamble, body, compute = sources(dim=dim, bits=bits, cb=ScoreCB, q_rows=q_rows)
+    # A partial face needs a temporary scatter buffer. Full faces
+    # arrive one 64-byte token row at a time directly in the input CB.
+    scratch = 192
+    if bits == 8:
+        scratch = 320 + (ROWS * q_rows * 64 if q_rows < 16 else 0)
     io, pair = dataflow_program(
         tt,
         device,
@@ -146,7 +152,7 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
         ),
         jobs=jobs,
         writer_jobs=jobs,
-        scratch=320 + 32 * q_rows * 64 if bits == 8 else 192,
+        scratch=scratch,
         preamble=preamble,
     )
     io.extend(queries[1:])
@@ -198,7 +204,10 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     if bits == 2:
         cbs.append(cb(ScoreCB.PACKED_PREFIX, tt.uint32, dim * 8, 2, (32, 16)))
     else:
-        cbs.append(cb(ScoreCB.PACKED_CANDIDATES, tt.uint32, dim * 16, 4))
+        # The preliminary FP32 scores and the low plane occupy consecutive
+        # pages, so the page stride must accommodate either operand.
+        size = max(dim * 16, q_rows * 128) if bits == 8 else dim * 16
+        cbs.append(cb(ScoreCB.PACKED_CANDIDATES, tt.uint32, size, 4))
     if bits == 4:
         cbs.append(cb(ScoreCB.PARTIAL_CACHE, tt.uint32, 128 * q_rows, 2, (q_rows, 32)))
     return program(

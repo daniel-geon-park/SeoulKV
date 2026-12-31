@@ -76,7 +76,9 @@ TRANSFER = r"""
 #endif
 #if SKV4_CODEGEN_BITS == 8
     constexpr uint32_t CACHE=get_compile_time_arg_val(BUILD_CT_CACHE);
+#if SKV4_CODEGEN_Q_ROWS < 16
     constexpr uint32_t FACE=HEADS*64;
+#endif
 #endif
     for(uint32_t chunk=start;chunk<end;++chunk) {
         const uint32_t rows=n-chunk*32<32 ? n-chunk*32 : 32;
@@ -113,14 +115,24 @@ TRANSFER = r"""
 #else
             const uint32_t p=pos[i];
             // Global U15 position, independent of the worker that found it.
-            noc_async_read(cache.get_noc_addr((tile*4/HEADS)*CACHE+p/32)+((p/16)&1u)*FACE,
-                           base+320+i*FACE,FACE);
+#if SKV4_CODEGEN_Q_ROWS >= 16
+            // Each full face stores all 16 FP32 values for a candidate
+            // together. Gather directly into the two halves of Dst input.
+            #pragma GCC unroll 2
+            for(uint32_t f=0;f<HEADS/16;++f) {
+                const uint64_t part=cache.get_noc_addr((tile*4/16+f)*CACHE+p/32);
+                noc_async_read(part+(p%32)*64,dst+f*2048+i*64,64);
+            }
+#else
+            const uint64_t row=cache.get_noc_addr((tile*4/HEADS)*CACHE+p/32);
+            noc_async_read(row+((p/16)&1u)*FACE,base+320+i*FACE,FACE);
+#endif
 #endif
         }
         noc_async_read_barrier();
 #if SKV4_CODEGEN_BITS < 8
         high.finish(dst+top_offset,mine);
-#else
+#elif SKV4_CODEGEN_Q_ROWS < 16
         auto partial=reinterpret_cast<Words>(dst);
         for(uint32_t i=0;i<rows;++i) {
             const auto src=reinterpret_cast<Words>(base+320+i*FACE)+(pos[i]&15u);
@@ -166,7 +178,8 @@ TRANSFER = r"""
                 plane.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dest);
             }
 #else
-            const uint32_t count=rows, dest=dst+SKV4_DIM*16;
+            constexpr uint32_t PAGE=HEADS*128>SKV4_DIM*16 ? HEADS*128 : SKV4_DIM*16;
+            const uint32_t count=rows, dest=dst+PAGE;
             for(uint32_t i=0;i<count;++i) {
                 const uint32_t key=key_base+tokens[i];
                 plane.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dest);
@@ -190,7 +203,7 @@ TRANSFER = r"""
             noc_async_write(src+h*64,scores.get_noc_addr(first_page+h*STRIDE)+offset_in_run,64);
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
-        // Each 16-row face pair still belongs to one Stage II gather.
+        // Stage II reads one 64-byte row per full face group and token.
         for(uint32_t f=0;f<HEADS/FACE_ROWS;++f)
             noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE)+f*FACE_ROWS*128,
                 cache.get_noc_addr((tile*4/FACE_ROWS+f)*PAGES+chunk),FACE_ROWS*128);
@@ -206,6 +219,18 @@ TRANSFER = r"""
 
 
 COMPUTE = r"""
+#include "api/compute/transpose_dest.h"
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+inline void copy_cache_faces() {
+    #pragma GCC unroll 8
+    for(uint32_t i=0;i<SKV4_CODEGEN_Q_ROWS;++i) {
+        const sfpi::vUInt value=sfpi::dst_reg[i].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[32+i].mode<sfpi::DataLayout::U32>()=value;
+    }
+}
+}
+#endif
 void kernel_main() {
     constexpr uint32_t keys=SKV4_CB_DECODED_KEYS, q=SKV4_CB_QUERY;
     [[maybe_unused]] constexpr uint32_t output=SKV4_CB_HEAD_SCORE_ROWS, partial=SKV4_CB_PARTIAL_CACHE;
@@ -234,6 +259,10 @@ void kernel_main() {
         tile_regs_acquire();
         copy_tile_to_dst_init_short_with_dt(keys,input);
         copy_tile(input,0,0);
+#if SKV4_CODEGEN_Q_ROWS >= 16
+        transpose_dest_init<true,false>();
+        transpose_dest<true,false>(0);
+#endif
         reconfig_full_operand<SrcOrder::Reverse>(q,keys);
         matmul_init(q,keys,1);
 #else
@@ -247,12 +276,22 @@ void kernel_main() {
         }
 #endif
         for(uint32_t k=0;k<SKV4_TILES;++k) matmul_tiles(q,keys,k,k,0);
+#if SKV4_CODEGEN_BITS == 4
+#if SKV4_CODEGEN_Q_ROWS >= 16
+        // Keep the unmodified score tile for BF16 selection and transpose
+        // just the contents of each 16x16 face for later 64-byte gathers.
+        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+            copy_cache_faces,0,VectorMode::None));
+        transpose_dest_init<true,false>();
+        transpose_dest<true,false>(1);
+#endif
+#endif
         tile_regs_commit(); tile_regs_wait();
 #if SKV4_CODEGEN_BITS == 4
         cb_reserve_back(partial,1);
         pack_reconfig_data_format(partial);
         pack_init(partial);
-        pack_tile(0,partial);
+        pack_tile(SKV4_CODEGEN_Q_ROWS>=16 ? 1 : 0,partial);
         cb_push_back(partial,1);
 #endif
         cb_reserve_back(output,1);
