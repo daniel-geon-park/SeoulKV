@@ -101,7 +101,7 @@ void kernel_main() {
 
 def partial_maxima(tt, device, keys, context, shards, work, *, queue=None):
     dim = int(keys.shape[-1])
-    partials = dm.allocate(tt, device, 4 * shards, dim, tt.bfloat16)
+    partials = dm.allocate(tt, device, len(work), dim, tt.bfloat16)
     dm.launch(
         tt,
         device,

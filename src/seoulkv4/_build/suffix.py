@@ -45,7 +45,7 @@ noc_async_write_barrier();
                 value_row=h * 2 * stride + position,
                 key_row=h * 2 * key_stride + dense_position,
             )
-            for h in range(4)
+            for h in range(k.shape[0])
         ],
         scratch=1536,
     )

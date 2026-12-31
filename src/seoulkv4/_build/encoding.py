@@ -160,11 +160,11 @@ for (uint32_t i = get_arg_val<uint32_t>(BUILD_RT_FIRST); i < end; ) {
 
 def row_storage(tt, device, source):
     """Reorder BF16 words without PACK's signed-zero canonicalization."""
-    context, dim = tuple(source.shape)[-2:]
+    n_kv, context, dim = tuple(source.shape)
     row_major = source.layout == tt.ROW_MAJOR_LAYOUT
     if row_major and tuple(source.padded_shape)[-2:] == (context, dim):
-        return tt.reshape(source, (4 * context, dim))
-    out = allocate(tt, device, 4 * context, dim, tt.bfloat16)
+        return tt.reshape(source, (n_kv * context, dim))
+    out = allocate(tt, device, n_kv * context, dim, tt.bfloat16)
     if row_major:
         # Reshaping a padded view flattens the physical rows, including gaps.
         stride, pitch = tuple(source.padded_shape)[-2:]
@@ -175,7 +175,7 @@ def row_storage(tt, device, source):
             dict(source=source, output=out),
             pages=dict(source=2 * pitch, output=2 * dim),
             scalars=dict(context=context, stride=stride, dim=dim),
-            jobs=parallel_jobs(device, 4 * context),
+            jobs=parallel_jobs(device, n_kv * context),
             scratch=16 * dim * 2,
         )
     else:
@@ -246,12 +246,13 @@ noc_async_write_barrier();
 
 def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
     """Device-only encoding. Original K/V remain caller-owned."""
-    context, dim = tuple(k.shape)[-2:]
+    n_kv, context, dim = tuple(k.shape)
     k = row_storage(tt, device, k)
     v = row_storage(tt, device, v)
     grid = device.compute_with_storage_grid_size()
-    shards = min(context, grid.x * grid.y // 4)
-    packets = 4 * shards
+    available = grid.x * grid.y - int(companion is not None)
+    shards = min(context, available // n_kv)
+    packets = n_kv * shards
     status = allocate(tt, device, packets, 16, tt.uint32)
 
     work = [
@@ -261,13 +262,13 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
             first=context * s // shards,
             last=context * (s + 1) // shards,
         )
-        for h in range(4)
+        for h in range(n_kv)
         for s in range(shards)
     ]
 
     partials = _coordinate_max(tt, device, k, context, shards, work, queue=queue)
-    scales = allocate(tt, device, 4, 256, tt.float32)
-    query_scales = allocate(tt, device, *query_abi.SCALE_SHAPE, tt.uint8, l1=True)
+    scales = allocate(tt, device, n_kv, 256, tt.float32)
+    query_scales = allocate(tt, device, *query_abi.scale_shape(n_kv), tt.uint8, l1=True)
     launch(
         tt,
         device,
@@ -285,25 +286,25 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         ),
         scratch=64 * shards + query_abi.SCALE_PAGE_BYTES,
         jobs=parallel_jobs(
-            device, 4 * query_abi.SCALE_FACES_PER_GROUP, workers=grid.x * grid.y
+            device, n_kv * query_abi.SCALE_FACES_PER_GROUP, workers=grid.x * grid.y
         ),
     )
     # Write the final token-major pages directly, including the two
     # partial edges of a retrieval interval not aligned to a page.
     blocks = (r1 + PREFIX_BLOCK_ROWS - 1) // PREFIX_BLOCK_ROWS - r0 // PREFIX_BLOCK_ROWS
     block_bytes = PREFIX_BLOCK_ROWS * (dim // 4)
-    prefix = tuple(allocate(tt, device, blocks, block_bytes, tt.uint8) for _ in range(4))
+    prefix = tuple(allocate(tt, device, blocks, block_bytes, tt.uint8) for _ in range(n_kv))
     prefix_tables = {f"prefix{h}": rows for h, rows in enumerate(prefix)}
     p2, p4 = middle_page_bytes(dim // 4), page_bytes(dim // 2)
-    residual2 = allocate(tt, device, context * dim // p2, p2, tt.uint8)
-    residual4 = allocate(tt, device, 2 * context * dim // p4, p4, tt.uint8)
+    residual2 = allocate(tt, device, n_kv * context * (dim // 4) // p2, p2, tt.uint8)
+    residual4 = allocate(tt, device, n_kv * context * (dim // 2) // p4, p4, tt.uint8)
     pairs = dense_pages(context - r1 + r0)
-    kv8 = allocate(tt, device, 2 * context, 2 * dim, tt.fp8_e4m3)
-    dense_k = allocate(tt, device, 4 * pairs, 2 * dim, tt.fp8_e4m3)
-    # Lloyd uses one head at a time. Keep the four destinations as first-
+    kv8 = allocate(tt, device, n_kv * (context // 2), 2 * dim, tt.fp8_e4m3)
+    dense_k = allocate(tt, device, n_kv * pairs, 2 * dim, tt.fp8_e4m3)
+    # Lloyd uses one head at a time. Keep each destination as a first-
     # class operands so the trace owns them without a full-layer slice.
     normalized = tuple(
-        allocate(tt, device, r1 - r0, dim, tt.bfloat16) for _ in range(4)
+        allocate(tt, device, r1 - r0, dim, tt.bfloat16) for _ in range(n_kv)
     )
     heads = {f"normalized{h}": rows for h, rows in enumerate(normalized)}
     tensors = dict(
@@ -339,7 +340,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         ),
         scalars=dict(
             context=context, r0=r0, r1=r1, shards=shards, dim=dim, p2=p2, p4=p4,
-            block_rows=PREFIX_BLOCK_ROWS,
+            block_rows=PREFIX_BLOCK_ROWS, n_kv=n_kv,
         ),
         jobs=work,
         writer_jobs=work,
@@ -376,7 +377,7 @@ def prepare(tt, device, k, v, *, r0, r1, queue=None, companion=None):
         prefix=prefix,
         residual2=residual2,
         residual4=residual4,
-        kv8=tt.reshape(kv8, (4, 1, context // 2, 2 * dim)),
-        dense_k=tt.reshape(dense_k, (4, 1, pairs, 2 * dim)),
+        kv8=tt.reshape(kv8, (n_kv, 1, context // 2, 2 * dim)),
+        dense_k=tt.reshape(dense_k, (n_kv, 1, pairs, 2 * dim)),
         normalized=normalized,
     )

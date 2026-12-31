@@ -49,11 +49,12 @@ const uint32_t head = get_arg_val<uint32_t>(BUILD_RT_HEAD);
 const uint32_t first = get_arg_val<uint32_t>(BUILD_RT_FIRST);
 const uint32_t last = get_arg_val<uint32_t>(BUILD_RT_LAST);
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-// The four interleaved BF16 destinations have the same page stride.
-static_assert(BUILD_RT_NORMALIZED3 == BUILD_RT_NORMALIZED0 + 3);
+// Address arrays are dense, with one interleaved destination per KV head.
+constexpr uint32_t heads = get_compile_time_arg_val(BUILD_CT_N_KV);
+static_assert(BUILD_RT_STATUS == BUILD_RT_NORMALIZED0 + heads);
 const auto normalized = TensorAccessor(normalized0_args,
     get_arg_val<uint32_t>(BUILD_RT_NORMALIZED0 + head), 2*dim);
-static_assert(BUILD_RT_PREFIX3 == BUILD_RT_PREFIX0 + 3);
+static_assert(BUILD_RT_RESIDUAL2 == BUILD_RT_PREFIX0 + heads);
 constexpr uint32_t block = get_compile_time_arg_val(BUILD_CT_BLOCK_ROWS);
 const auto prefix = TensorAccessor(prefix0_args,
     get_arg_val<uint32_t>(BUILD_RT_PREFIX0 + head), block*plane);

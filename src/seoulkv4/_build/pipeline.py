@@ -11,7 +11,7 @@ from seoulkv4._spec import CellSpec, IndexSpec
 
 
 def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
-    context, dim = tuple(k.shape)[-2:]
+    heads, context, dim = tuple(k.shape)
     n = context - sink - local
     logger = logging.getLogger(__name__)
     start = perf_counter()
@@ -20,8 +20,8 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     workers = grid.x * grid.y
     coarse_count = min(128, nc, n)
     checkpoints = companion = None
-    # The encoder uses 4*floor(workers/4) workers. Leave it unchanged.
-    if workers % 4 and leaf_schedule.eligible(workers, coarse_count, n):
+    # Reserve the checkpoint worker before partitioning the encoder.
+    if leaf_schedule.eligible(workers, coarse_count, n):
         checkpoints, companion = checkpoint_program(tt, device, seed, workers - 1)
     encoded = encoding.prepare(
         tt, device, k, v, r0=sink, r1=context - local, queue=queue, companion=companion
@@ -64,7 +64,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     pending = [part]
     bulk = None
     if part.plan.placement is not None:
-        for head in range(1, 4):
+        for head in range(1, heads):
             pending.append(prepare_head(head))
             if pending[-1].plan.placement is None:
                 break
@@ -93,7 +93,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
     if bulk is None:
         part = pending.pop(0)
         initial = make_ids(tt, device, keys=n, leaves=nc, seed=seed, plan=part.plan)
-    for head in range(4):
+    for head in range(heads):
         if bulk is None:
             at = perf_counter()
             logger.info("head %s: leaf clustering", head)
@@ -110,7 +110,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         # quantizes its centroid rows on the remaining cores.
         next_seeds = None
         seed_cores = 0
-        if bulk is None and head < 3:
+        if bulk is None and head + 1 < heads:
             part = pending.pop(0) if pending else prepare_head(head + 1)
             seed_cores = seed_workers(device, part.plan)
             initial, next_seeds = seed_program(
@@ -148,7 +148,7 @@ def build(tt, device, k, v, *, sink, local, nc, probes, lam, seed, queue=None):
         times[f"head{head}_packing"] = perf_counter() - at
         # Bounded heads share a single planner launch. Keep the original
         # per-head residency when the input requires an unbounded fit.
-        if bulk is None or head == 3:
+        if bulk is None or head + 1 == heads:
             at = perf_counter()
             packed_heads = postings.build_heads(
                 tt,

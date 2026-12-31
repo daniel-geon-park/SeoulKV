@@ -310,13 +310,13 @@ class SeoulKV4Index:
             k.dtype != tt.bfloat16
             or v.dtype != tt.bfloat16
             or len(k.shape) != 3
-            or k.shape[0] != 4
             or k.shape[-1] not in HEAD_DIMS
             or tuple(v.shape) != tuple(k.shape)
         ):
             raise ValueError(
                 "expected matching device TTNN BF16 K/V [K,T,D] for D in (128, 192, 256)"
             )
+        validate_kv_heads(int(k.shape[0]))
         for tensor in (k, v):
             if not tt.is_tensor_storage_on_device(tensor) or not tensor.is_allocated():
                 raise ValueError("TTNN K/V require allocated device storage")

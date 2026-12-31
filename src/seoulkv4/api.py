@@ -110,7 +110,7 @@ class SeoulKV4:
         )
 
     def append(self, k, v, *, position=None) -> None:
-        """Append one CPU BF16 [4,D] post-RoPE K and unrotated V to the dense suffix."""
+        """Append one CPU BF16 [K,D] post-RoPE K and unrotated V to the dense suffix."""
         self._require_open()
         if self._append_capacity is None:
             raise RuntimeError(
@@ -129,12 +129,12 @@ class SeoulKV4:
         for row in (k, v):
             if (
                 not isinstance(row, torch.Tensor)
-                or row.shape != (4, self._index._spec.head_dim)
+                or row.shape != (self._index._spec.n_kv_heads, self._index._spec.head_dim)
                 or row.device.type != "cpu"
                 or row.dtype != torch.bfloat16
                 or not torch.isfinite(row).all()
             ):
-                raise ValueError("expected a finite CPU BF16 [4,D] K/V row")
+                raise ValueError("expected a finite CPU BF16 [K,D] K/V row")
         tt = self._tt = _runtime._ttnn()
         buffers = self._index._materialize(tt, self._device)
         zones = self._index._zones
@@ -161,7 +161,7 @@ class SeoulKV4:
                     ("kv8", position, v),
                     ("dense_k", dense_row, k),
                 ):
-                    table = self._index._payload[name].view(4, -1, k.shape[-1])
+                    table = self._index._payload[name].view(k.shape[0], -1, k.shape[-1])
                     table[:, row].copy_(fp8_bytes(data))
         self._index._inspection = None
         self._set_visible_length(position + 1)
