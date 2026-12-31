@@ -29,10 +29,11 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
     # A balanced set of adjacent score slabs per query. One independent
     # interval for each data movement RISC. No worker reads a peer's L1.
     grid = device.compute_with_storage_grid_size()
-    workers = min(110, grid.x * grid.y) // layout.n_heads
-    if not workers:
-        raise ValueError("selection needs at least one worker per query head")
-    fan = 2 * min(4, workers)
+    # A core can own two adjacent jobs from different query heads. Preserve
+    # full 32-bit source positions and derive the fan-in from the RISC budget.
+    fan = min(8, 2 * min(110, grid.x * grid.y) // layout.n_heads)
+    if fan < 2 or layout.n_heads * fan % 2:
+        raise ValueError("selection needs a complete set of paired RISC jobs")
     head = (keep + 31) // 32 * 32
     runs = layout.n_heads * fan
     keys = allocate(tt, device, runs, head, tt.uint32)
