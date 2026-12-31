@@ -90,13 +90,37 @@ SELECT = r"""
 #else
     for(uint32_t i=used;i<K;++i) positions[i]=0xffffffffu;
     noc_async_write(loc,result.get_noc_addr(h),K*4);
+#if SKV4_CODEGEN_MASKS
+    // Each selector emits its own bitmap in A coordinates. Reuse the
+    // radix workspace only after merging every live page.
+    constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
+    constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
+    static_assert(K==2048 && MASK_STRIDE*16 <= 2*(PAGE+HEAD));
+    auto bits=work+16;
+    const uint32_t pages=(n+511)/512;
+    for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
+    uint32_t marked=0;
+    for(uint32_t i=0;i<K && marked<PREFIX;++i) {
+        // Apply the physical prefix once, to the global K2048 ranks.
+        const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
+        if(rank>=used) continue;
+        ++marked;
+        const uint32_t pos=positions[rank];
+        if(pos>=n) { work[0]=32; continue; }
+        bits[pos/32]|=1u<<(pos&31);
+    }
+    const uint32_t masks_start=loc+HEAD*4;
+    for(uint32_t page=0;page<=pages;++page) {
+        noc_async_write(masks_start+page*64,masks.get_noc_addr(h*MASK_STRIDE+page),64);
+        if((page&127)==127) noc_async_write_barrier();
+    }
+#endif
 #endif
     noc_async_write_barrier();
 """
 
 
-# U15 follows the original K2048 untilized physical lane order. Apply that
-# permutation once to global ranks, never separately to each input page.
+# Stage 1.6 preserves the first (query, rank) within each source shard.
 UNION = r"""
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
@@ -122,7 +146,6 @@ UNION = r"""
     uint32_t error=meta[1]|meta[17];
     const uint32_t live_words=(n+31)/32;
     for(uint32_t i=0;i<live_words;++i) seen[i]=0;
-#if SKV4_CODEGEN_BY_SHARD
     // Stage II owns one sublist per balanced source shard. Inside that
     // list the first (query head, rank) wins, independent of timing.
     constexpr uint32_t SHARDS=4;
@@ -131,18 +154,12 @@ UNION = r"""
     uint32_t boundaries[SHARDS];
     for(uint32_t i=0;i<SHARDS;++i)
         boundaries[i]=(n/SHARDS)*(i+1)+(i<n%SHARDS ? i+1 : n%SHARDS);
-#endif
     if(n) for(uint32_t h=0;h<GROUP;++h) {
         noc_async_read(frontier.get_noc_addr(kv*GROUP+h),ranks,K*4);
         noc_async_read_barrier();
         uint32_t used=0;
         for(uint32_t i=0;i<K && used<PREFIX;++i) {
-#if SKV4_CODEGEN_BY_SHARD
             const uint32_t rank=i;
-#else
-            static_assert(K==2048);
-            const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
-#endif
             if(rank>=n) continue;
             ++used;
             const uint32_t pos=order[rank];
@@ -150,11 +167,9 @@ UNION = r"""
             const uint32_t bit=1u<<(pos&31);
             if(seen[pos/32]&bit) continue;
             seen[pos/32]|=bit;
-#if SKV4_CODEGEN_BY_SHARD
             uint32_t s=0;
             while(s+1<SHARDS && pos>=boundaries[s]) ++s;
             by_shard[s*GROUP*K+lengths[s]++]=pos;
-#endif
         }
     }
     uint32_t total=0, used=0;
@@ -170,33 +185,86 @@ UNION = r"""
         }
         const uint32_t page=kv*STRIDE+total/32;
         noc_async_write(src,next_ids.get_noc_addr(page),128);
-#if SKV4_CODEGEN_BY_SHARD
         noc_async_write(batch,positions.get_noc_addr(page),128);
-#endif
         noc_async_write_barrier();
         total+=used; used=0;
     };
-#if SKV4_CODEGEN_BY_SHARD
     for(uint32_t s=0;s<SHARDS;++s) for(uint32_t i=0;i<lengths[s];++i) {
         chosen[used++]=by_shard[s*GROUP*K+i];
         if(used==32) flush();
     }
-#else
-    for(uint32_t w=0;w<live_words;++w) {
-        uint32_t bits=seen[w];
-        while(bits) {
-            chosen[used++]=w*32+__builtin_ctz(bits);
-            bits&=bits-1;
-            if (used==32) flush();
-        }
-    }
-#endif
     if(used) flush();
     if(total<get_compile_time_arg_val(BUILD_CT_MINIMUM)) error|=128;
     meta[0]=error ? 0 : total; meta[1]=error; meta[2]=n; meta[3]=total;
-#if SKV4_CODEGEN_BY_SHARD
     for(uint32_t s=0;s<SHARDS;++s) meta[4+s]=lengths[s];
-#endif
+    noc_async_write(base,next_counts.get_noc_addr(kv),64);
+    noc_async_write_barrier();
+"""
+
+
+GATHER_PREFIX = r"""
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
+    constexpr uint32_t GROUP=get_compile_time_arg_val(BUILD_CT_GROUP);
+    constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
+    constexpr uint32_t BATCH=32;
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    using Words=volatile tt_l1_ptr uint32_t*;
+    auto meta=reinterpret_cast<Words>(base);
+    const uint32_t mark=base+128;
+    const uint32_t tmp=mark+(MASK_STRIDE-1)*64;
+    const uint32_t data=tmp+MASK_STRIDE*64;
+    const uint32_t dest=data+BATCH*128;
+    auto seen=reinterpret_cast<Words>(mark);
+    auto src=reinterpret_cast<Words>(tmp);
+    auto tokens=reinterpret_cast<Words>(dest);
+    noc_async_read(counts.get_noc_addr(kv),base,64);
+    noc_async_read(next_counts.get_noc_addr(kv),base+64,64);
+    noc_async_read_barrier();
+    const uint32_t n=meta[0], words=(n+31)/32, pages=(words+15)/16;
+    uint32_t error=meta[1]|meta[17];
+    for(uint32_t w=0;w<words;++w) seen[w]=0;
+    if(n) for(uint32_t h=0;h<GROUP;++h) {
+        const uint32_t start=(kv*GROUP+h)*MASK_STRIDE;
+        for(uint32_t p=0;p<=pages;++p) {
+            noc_async_read(masks.get_noc_addr(start+p),tmp+p*64,64);
+            if((p&127)==127) noc_async_read_barrier();
+        }
+        noc_async_read_barrier();
+        error |= src[0];
+        for(uint32_t w=0;w<words;++w) seen[w]|=src[16+w];
+    }
+    uint32_t total=0;
+    auto flush=[&](uint32_t page) {
+        if(page>=STRIDE) { error|=64; return; }
+        noc_async_write(dest,next_ids.get_noc_addr(kv*STRIDE+page),128);
+        noc_async_write_barrier();
+    };
+    // Each marked source page contributes all of its winners in place order.
+    for(uint32_t first=0;first<words;first+=BATCH) {
+        const uint32_t limit=words-first<BATCH ? words-first : BATCH;
+        for(uint32_t i=0;i<limit;++i) {
+            if(seen[first+i])
+                noc_async_read(ids.get_noc_addr(kv*PAGES+first+i),data+i*128,128);
+        }
+        noc_async_read_barrier();
+        for(uint32_t i=0;i<limit;++i) {
+            uint32_t bits=seen[first+i];
+            auto row=reinterpret_cast<Words>(data+i*128);
+            while(bits) {
+                tokens[total&31]=row[__builtin_ctz(bits)];
+                bits &= bits-1;
+                if((++total&31)==0) flush((total-1)/32);
+            }
+        }
+    }
+    if(total&31) {
+        for(uint32_t i=total&31;i<32;++i) tokens[i]=0xffffffffu;
+        flush(total/32);
+    }
+    if(total<get_compile_time_arg_val(BUILD_CT_MINIMUM)) error|=128;
+    meta[0]=error ? 0 : total; meta[1]=error; meta[2]=n; meta[3]=total;
     noc_async_write(base,next_counts.get_noc_addr(kv),64);
     noc_async_write_barrier();
 """

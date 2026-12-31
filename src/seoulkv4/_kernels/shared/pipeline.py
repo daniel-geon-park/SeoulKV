@@ -65,6 +65,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
                     inherited=scores.get(4) if bits == 8 else None,
                 ),
             )
+        masks = rank.prefix_masks(tt, device, layout, pool) if bits == 2 else None
         op, frontiers[bits] = rank.select(
             tt,
             device,
@@ -73,6 +74,8 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             scores[bits],
             page=args.skv4_stage15_candidates,
             keep=keep,
+            masks=masks,
+            prefix=prefix or 0,
         )
         add(f"{name}_select", op)
         if prefix is not None:
@@ -86,6 +89,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
                     frontiers[bits],
                     inputs[bits * 2],
                     prefix=prefix,
+                    masks=masks,
                 ),
             )
 
