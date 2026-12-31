@@ -47,27 +47,37 @@ def buffers(tt, device, layout, pool, bits):
     return Scores(bits, pool.pages, rows, partial)
 
 
-def groups(stages):
-    """Each matrix group belongs to one KV within a single Q producer."""
-    tasks = stages[0]["tasks"]
-    fold = sum(item.kv == tasks[0].kv for item in tasks)
+def groups(stages, bits):
+    """Fill a Q tile from consecutive producers of the same KV."""
+    tiles = [
+        (wave, slot, job)
+        for wave, stage in enumerate(stages)
+        for slot, job in enumerate(stage["tasks"])
+    ]
+    # A Stage II partial face gather is bounded to 16 Q rows. The two
+    # earlier matmuls can consume every row in a full 32x32 tile.
+    limit = SLOTS if bits == 8 else ROWS // TILE_ROWS
+    fold = min(limit, sum(job.kv == tiles[0][2].kv for _, _, job in tiles))
     jobs = []
-    for wave, stage in enumerate(stages):
-        for slot in range(0, len(stage["tasks"]), fold):
-            part = stage["tasks"][slot : slot + fold]
-            if len(part) != fold or any(
-                job.kv != part[0].kv or job.first != part[0].first + i * TILE_ROWS
-                for i, job in enumerate(part)
-            ):
-                raise ValueError("score tiles must be adjacent within the same KV")
-            jobs.append((wave, slot, part[0]))
+    for first in range(0, len(tiles), fold):
+        part = tiles[first : first + fold]
+        wave, slot, job = part[0]
+        if len(part) != fold or any(
+            item.kv != job.kv
+            or item.first != job.first + i * TILE_ROWS
+            or producer != wave + (slot + i) // SLOTS
+            or index != (slot + i) % SLOTS
+            for i, (producer, index, item) in enumerate(part)
+        ):
+            raise ValueError("score tiles must be adjacent within the same KV")
+        jobs.append((wave, slot, job))
     return fold * TILE_ROWS, jobs
 
 
 def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     dim = spec.head_dim
     bits = scores.bits
-    q_rows, tasks = groups(stages)
+    q_rows, tasks = groups(stages, bits)
     key = "stage15" if bits == 2 else "matrix"
     queries = [stage["query_prepare"][key] for stage in stages]
     workers = 96 // len(tasks)
@@ -83,7 +93,7 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
         pages["upper"] = dim
     if bits == 4:
         inputs.update(mid=static["residual2"], cache=scores.partial)
-        pages.update(mid=dim, cache=q_rows * 128)
+        pages.update(mid=dim, cache=min(q_rows, 16) * 128)
     if bits == 8:
         if inherited is None or inherited.partial is None or pool.positions is None:
             raise ValueError("Stage II requires U15 positions and FP32 dot products")
@@ -103,6 +113,7 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
             lane=lane,
             q_start=(slot * 8 if bits == 2 else slot * 16 + 8 * int(bits == 8)),
             operand=queries[wave].buffer_address(),
+            second=queries[wave + int(q_rows > 16)].buffer_address(),
             prefix=prefixes[i].buffer_address(),
             offset=spec.postings[job.kv]["first_token"],
         )

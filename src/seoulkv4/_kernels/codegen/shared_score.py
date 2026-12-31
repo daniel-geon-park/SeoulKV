@@ -31,7 +31,8 @@ TRANSFER = r"""
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
     constexpr uint32_t HEADS=SKV4_CODEGEN_Q_ROWS;
-    static_assert(HEADS%4==0 && HEADS<=16);
+    static_assert(HEADS%4==0 && HEADS<=32);
+    [[maybe_unused]] constexpr uint32_t FACE_ROWS=HEADS<16 ? HEADS : 16;
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     [[maybe_unused]] const uint32_t tile=get_arg_val<uint32_t>(BUILD_RT_TILE);
     const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
@@ -45,12 +46,15 @@ TRANSFER = r"""
     // Combine the live rows within each face before issuing the matmul.
     constexpr uint32_t pitch=SKV4_CODEGEN_BITS==2 ? 8 : 16;
     const auto operand=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_OPERAND),2048);
+    const auto second=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_SECOND),2048);
     for(uint32_t t=0;t<SKV4_TILES;++t) {
         const uint32_t dst=get_write_ptr(SKV4_CB_QUERY)+t*HEADS*64;
         for(uint32_t b=0;b<HEADS/4;++b) {
-            const uint64_t src=operand.get_noc_addr(q_start+b*pitch+t);
-            noc_async_read(src,dst+b*128,128);
-            noc_async_read(src+512,dst+HEADS*32+b*128,128);
+            const uint32_t page=q_start+(b%4)*pitch+t;
+            const uint64_t src=b<4 ? operand.get_noc_addr(page) : second.get_noc_addr(page);
+            const uint32_t row=dst+(b/4)*1024+(b%4)*128;
+            noc_async_read(src,row,128);
+            noc_async_read(src+512,row+FACE_ROWS*32,128);
         }
     }
 #endif
@@ -144,10 +148,10 @@ TRANSFER = r"""
             noc_async_write(src+h*64,scores.get_noc_addr((tile*4+h)*PAGES+chunk),64);
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
-        // Keep all rows in a single face pair. Each Stage II gather
-        // reads the face covering its source position across all heads.
-        noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE),
-            cache.get_noc_addr((tile*4/HEADS)*PAGES+chunk),HEADS*128);
+        // Each 16-row face pair still belongs to one Stage II gather.
+        for(uint32_t f=0;f<HEADS/FACE_ROWS;++f)
+            noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE)+f*FACE_ROWS*128,
+                cache.get_noc_addr((tile*4/FACE_ROWS+f)*PAGES+chunk),FACE_ROWS*128);
 #endif
         noc_async_write_barrier();
         cb_pop_front(SKV4_CB_HEAD_SCORE_ROWS,1);
