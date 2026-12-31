@@ -202,7 +202,7 @@ COMPACT = r"""
     const uint32_t src=base+64+WORKERS*64, dst=src+128;
     auto input=reinterpret_cast<Words>(src);
     auto output=reinterpret_cast<Words>(dst);
-    static_assert(64+WORKERS*64+256<=2048);
+    static_assert(WORKERS>0 && WORKERS<=110);
     for(uint32_t i=0;i<WORKERS;++i)
         noc_async_read(parts.get_noc_addr(kv*WORKERS+i),base+64+i*64,64);
     noc_async_read_barrier();

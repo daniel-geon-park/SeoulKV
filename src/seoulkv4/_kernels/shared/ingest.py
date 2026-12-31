@@ -12,13 +12,13 @@ from seoulkv4._kernels.shared.pools import ROWS, program
 from seoulkv4.config import STAGE16_PER_HEAD
 
 
-WORKERS_PER_KV = 24
+POSTING_WORKERS = 96
 
 
 def build(tt, device, layout, stages, spec, static, output):
     # Split by ranks of distinct CIDs, never raw CID ranges. A posting has
     # at most 64 entries, so each lane needs at most two ID pages per CID.
-    workers = WORKERS_PER_KV
+    workers = POSTING_WORKERS // layout.n_kv_heads
     capacity = max(min(c.p * layout.group, c.ncentroids) for c in spec.cells)
     pages_per_worker = 2 * ((capacity + workers - 1) // workers)
     owners = layout.n_kv_heads * workers
@@ -169,6 +169,6 @@ def compact(
             too_many=too_many,
         ),
         jobs=[dict(kv=i // workers, lane=i % workers) for i in range(owners)],
-        scratch=2048,
+        scratch=320 + 64 * workers,
     )
     return program(tt, *pack)
