@@ -80,7 +80,10 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     q_rows, tasks = groups(stages, bits)
     key = "stage15" if bits == 2 else "matrix"
     queries = [stage["query_prepare"][key] for stage in stages]
-    workers = 96 // len(tasks)
+    grid = device.compute_with_storage_grid_size()
+    workers = min(110, grid.x * grid.y) // len(tasks)
+    if workers == 0:
+        raise ValueError("a score group needs at least one available worker")
     inputs = dict(
         counts=pool.counts, ids=pool.ids, query=queries[0], scores=scores.rows
     )
