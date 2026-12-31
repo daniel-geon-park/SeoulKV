@@ -30,7 +30,7 @@ inline void local_key(uint32_t dst,uint32_t top) {
     const sfpi::vUInt lane=sfpi::as<sfpi::vUInt>(sfpi::vConstTileId);
     sfpi::vUInt tail=sfpi::vUInt(top)-sfpi::shft(lane,1);
     #pragma GCC unroll 4
-    for(uint32_t i=0;i<32;++i) {
+    for(uint32_t i=0;i<SKV4_CODEGEN_RUN/64;++i) {
         const sfpi::vUInt pair=sfpi::dst_reg[128+i].mode<sfpi::DataLayout::U32>();
         sfpi::dst_reg[dst+2*i].mode<sfpi::DataLayout::U32>()=ordered(pair)+tail;
         sfpi::dst_reg[dst+2*i+1].mode<sfpi::DataLayout::U32>()=ordered(sfpi::shft(pair,-16))+tail-1u;
@@ -41,17 +41,18 @@ inline void local_key(uint32_t dst,uint32_t top) {
 #endif
 
 void kernel_main() {
-    constexpr uint32_t ctl=2, input=3, out=4, K=2048;
+    constexpr uint32_t ctl=2, input=3, out=4, K=SKV4_CODEGEN_RUN;
+    constexpr uint32_t WIDTH=K==2048 ? 2 : 1, STEPS=16384/K;
     compute_kernel_hw_startup(input,out);
-    pack_untilize_dest_init<2,2,false,32,false,false>(out);
+    pack_untilize_dest_init<WIDTH,WIDTH,false,32,false,false>(out);
     cb_wait_front(ctl,1);
     const uint32_t chunks=ckernel::read_tile_value(ctl,0,0);
     cb_pop_front(ctl,1);
-    for(uint32_t start=0;start<chunks;start+=8) {
-        const uint32_t count=chunks-start<8 ? chunks-start : 8;
+    for(uint32_t start=0;start<chunks;start+=STEPS) {
+        const uint32_t count=chunks-start<STEPS ? chunks-start : STEPS;
         tile_regs_acquire();
         for(uint32_t c=0;c<count;++c) {
-            const uint32_t dst=c ? 2 : 0;
+            const uint32_t dst=c ? WIDTH : 0;
             cb_wait_front(input,1);
             topk_xl_copy_tile_init(input);
             topk_xl_copy_tile<1024>(input,4,0,1024);
@@ -67,7 +68,7 @@ void kernel_main() {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(out,1);
-        pack_untilize_dest<2,2>(out,1,0,0);
+        pack_untilize_dest<WIDTH,WIDTH>(out,1,0,0);
         cb_push_back(out,1);
         tile_regs_release();
     }
@@ -78,7 +79,7 @@ void kernel_main() {
 
 TRANSFER = (
     r"""
-    constexpr uint32_t K=2048, PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t K=SKV4_CODEGEN_RUN, PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_HEAD);
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
@@ -86,7 +87,7 @@ TRANSFER = (
     noc_async_read(counts.get_noc_addr(kv),base,64);
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<Words>(base);
-    const uint32_t chunks=(n+K-1)/K;
+    [[maybe_unused]] const uint32_t chunks=(n+K-1)/K;
 #if BUILD_SCRATCH == 0
     constexpr uint32_t ctl=2, input=3;
     cb_reserve_back(ctl,1);
@@ -112,7 +113,10 @@ TRANSFER = (
     constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
     static_assert(KEEP<=K);
     const uint32_t used=n<KEEP ? n : KEEP;
-    const uint32_t slabs=(chunks+7)/8;
+    const uint32_t slabs=(n+16383)/16384;
+    // A K512 run occupies the first two faces of a whole untilized page.
+    static_assert(K==512 || K==2048);
+    constexpr uint32_t STRIDE=K<1024 ? 1024 : K;
     const uint32_t loc=base+64;
     auto positions=reinterpret_cast<Words>(loc);
 #if SKV4_CODEGEN_FINAL
@@ -141,8 +145,9 @@ TRANSFER = (
     const uint32_t pages=(n+511)/512;
     for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
 #endif
-    // Inverse of the untilized K2048 rank permutation.
+    // Inverse of the untilized run permutation.
     auto physical=[](uint32_t r) {
+        if constexpr(K==512) return (r>>5)|((r&15)<<5)|(r&16);
         return (r>>7) | ((r&15)<<6) | (r&16) | ((r&64)>>1) | ((r&32)<<5);
     };
 #if SKV4_CODEGEN_MASK_ONLY
@@ -181,13 +186,13 @@ TRANSFER = (
             if(slabs==1) {
                 uint32_t i=0;
 #if !SKV4_CODEGEN_FINAL
-                // Within a group of 16 logical ranks, only physical bits 6..9
-                // change. Separate the eight loads from their dependent stores.
+                // Adjacent ranks have a constant stride inside each group
+                // of 16. Separate the eight loads from their dependent stores.
                 for(;i+8<=used;i+=8) {
                     const uint32_t base_lane=physical(i);
                     uint32_t words[8];
                     #pragma GCC unroll 8
-                    for(uint32_t j=0;j<8;++j) words[j]=packed[base_lane+64*j];
+                    for(uint32_t j=0;j<8;++j) words[j]=packed[base_lane+(K==2048 ? 64 : 32)*j];
                     #pragma GCC unroll 8
                     for(uint32_t j=0;j<8;++j) emit(i+j,0,words[j]);
                 }
@@ -198,13 +203,13 @@ TRANSFER = (
                 uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
                 for(uint32_t s=0;s<slabs;++s) {
                     cursor[s]=0;
-                    front[s]=packed[s*K];
+                    front[s]=packed[s*STRIDE];
                 }
                 for(uint32_t i=0;i<used;++i) {
                     uint32_t pick=0;
                     for(uint32_t s=1;s<slabs;++s) if((front[s]>>14)>(front[pick]>>14)) pick=s;
                     emit(i,pick,front[pick]);
-                    if(i+1<used) front[pick]=packed[pick*K+physical(++cursor[pick])];
+                    if(i+1<used) front[pick]=packed[pick*STRIDE+physical(++cursor[pick])];
                 }
             }
             cb_pop_front(out,slabs);
@@ -245,6 +250,10 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
     heads = [dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)]
     slabs = (pool.pages + 511) // 512
     final = scores.bits == 8
+    # Keep the complete Stage 1.5 physical frontier. Both later cutoffs
+    # fit within a single K512 run per slab, including all ties by position.
+    run = 2048 if masks is not None else 512
+    define = f"#define SKV4_CODEGEN_RUN {run}\n"
     keep = 2048 if masks is not None else 100 if final else result.shape[-1]
     tensors = dict(counts=pool.counts, scores=scores.rows)
     pages = dict(counts=64, scores=64)
@@ -267,7 +276,7 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         tensors,
         pages=pages,
         preamble=(
-            f"#define SKV4_CODEGEN_MASK_ONLY {int(result is None)}\n"
+            define + f"#define SKV4_CODEGEN_MASK_ONLY {int(result is None)}\n"
             f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
             f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
         ),
@@ -275,11 +284,11 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         jobs=heads,
         writer_jobs=heads,
         scratch=scratch,
-        compute=COMPUTE,
+        compute=define + COMPUTE,
         compute_cbs=[
             (2, tt.bfloat16, 16, 1),
             (3, tt.uint32, 4096, 4),
-            (4, tt.uint32, 8192, slabs),
+            (4, tt.uint32, max(1024, run) * 4, slabs),
         ],
         dst_full_sync=True,
     )
