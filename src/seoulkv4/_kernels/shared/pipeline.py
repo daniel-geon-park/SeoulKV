@@ -76,6 +76,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             keep=keep,
             masks=masks,
             prefix=prefix or 0,
+            export_ranks=getattr(args, "skv4_debug_indices", False),
         )
         (selection,) = op
         add(f"{name}_sfpu_select", selection)

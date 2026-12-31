@@ -1,32 +1,32 @@
 """KV-wide physical prefix and source shard compaction."""
 
 PREFIX_MARK = r"""
-    auto mark=[&](uint32_t pos) {
-        if(pos>=n) { work[0]=32; return; }
-        bits[pos/32]|=1u<<(pos&31);
-    };
-    if(used==K && PREFIX%64==0) {
-        // Each complete group of 64 physical lanes fixes logical rank
-        // bits 5 and 0..3. Visit those ranks in contiguous memory order.
-        constexpr uint32_t LIMIT=(PREFIX/1024)*32+(PREFIX%1024)/64;
-        for(uint32_t begin=0;begin<K;begin+=16) {
-            constexpr uint32_t mask=0x2fu;
-            const uint32_t field=begin&mask;
-            if(field>=LIMIT) continue;
-            const uint32_t count=LIMIT-field<16 ? LIMIT-field : 16;
-            #pragma GCC unroll 8
-            for(uint32_t i=0;i<count;++i) mark(positions[begin+i]);
+        auto mark=[&](uint32_t pos) {
+            if(pos>=n) { work[0]=32; return; }
+            bits[pos/32]|=1u<<(pos&31);
+        };
+        if(used==K && PREFIX%64==0) {
+            // Each complete group of 64 physical lanes fixes logical rank
+            // bits 5 and 0..3. Visit those ranks in contiguous memory order.
+            constexpr uint32_t LIMIT=(PREFIX/1024)*32+(PREFIX%1024)/64;
+            for(uint32_t begin=0;begin<K;begin+=16) {
+                constexpr uint32_t mask=0x2fu;
+                const uint32_t field=begin&mask;
+                if(field>=LIMIT) continue;
+                const uint32_t count=LIMIT-field<16 ? LIMIT-field : 16;
+                #pragma GCC unroll 8
+                for(uint32_t i=0;i<count;++i) mark(positions[begin+i]);
+            }
+        } else {
+            // A partial frontier compacts invalid physical lanes first.
+            uint32_t marked=0;
+            for(uint32_t i=0;i<K && marked<PREFIX;++i) {
+                const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
+                if(rank>=used) continue;
+                ++marked;
+                mark(positions[rank]);
+            }
         }
-    } else {
-        // A partial frontier compacts invalid physical lanes first.
-        uint32_t marked=0;
-        for(uint32_t i=0;i<K && marked<PREFIX;++i) {
-            const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
-            if(rank>=used) continue;
-            ++marked;
-            mark(positions[rank]);
-        }
-    }
 """
 
 # Stage 1.6 preserves the first (query, rank) within each source shard.

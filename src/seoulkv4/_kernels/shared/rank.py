@@ -18,12 +18,29 @@ def prefix_masks(tt, device, layout, pool):
     )
 
 
-def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0):
+def select(
+    tt,
+    device,
+    layout,
+    pool,
+    scores,
+    *,
+    page,
+    keep,
+    masks=None,
+    prefix=0,
+    export_ranks=True,
+):
     final = scores.bits == 8
     if not 12288 <= page <= 24576 or page % 768 or not 0 < keep <= 2048:
         raise ValueError("invalid page or frontier size for global selection")
     width = 192 if final else keep
-    result = allocate(tt, device, layout.n_heads, width, tt.uint32)
+    # Only diagnostic callers consume the full Stage 1.5 order.
+    result = (
+        allocate(tt, device, layout.n_heads, width, tt.uint32)
+        if export_ranks or scores.bits != 2
+        else None
+    )
     if scores.bits == 2:
         if masks is None or keep != 2048 or not 0 < prefix <= keep:
             raise ValueError("Stage 1.5 needs a physical prefix of 2048 global ranks")
