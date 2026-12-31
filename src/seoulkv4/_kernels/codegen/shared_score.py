@@ -67,25 +67,19 @@ TRANSFER = r"""
     cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
     *reinterpret_cast<Words>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=end-start;
     cb_push_back(SKV4_CB_LIVE_CONTROL,1);
-    [[maybe_unused]] constexpr uint32_t ROW=SKV4_PLANE, PAGE=SKV4_DIM*16;
+    [[maybe_unused]] constexpr uint32_t ROW=SKV4_PLANE;
 #if SKV4_CODEGEN_BITS < 8
     const auto prefix=TensorAccessor(upper_args,get_arg_val<uint32_t>(BUILD_RT_PREFIX),SKV4_DIM);
     const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET);
     ResidualRows<ROW,SKV4_CODEGEN_BITS==4> high;
 #endif
 #if SKV4_CODEGEN_BITS == 8
-    ResidualRows<2*ROW> low;
     constexpr uint32_t CACHE=get_compile_time_arg_val(BUILD_CT_CACHE);
     constexpr uint32_t FACE=HEADS*64;
 #endif
-#if SKV4_CODEGEN_BITS == 8
-    const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
-#endif
     for(uint32_t chunk=start;chunk<end;++chunk) {
         const uint32_t rows=n-chunk*32<32 ? n-chunk*32 : 32;
-#if SKV4_CODEGEN_BITS == 4
         cb_reserve_back(0,1);
-#endif
         const uint32_t page=kv*PAGES+chunk;
         noc_async_read(ids.get_noc_addr(page),base+64,128);
 #if SKV4_CODEGEN_BITS == 8
@@ -93,7 +87,7 @@ TRANSFER = r"""
         auto pos=reinterpret_cast<Words>(base+192);
 #endif
         noc_async_read_barrier();
-        auto tokens=reinterpret_cast<Words>(base+64);
+        [[maybe_unused]] auto tokens=reinterpret_cast<Words>(base+64);
 #if SKV4_CODEGEN_BITS == 2
         constexpr uint32_t input=SKV4_CB_PACKED_PREFIX, units=1;
 #elif SKV4_CODEGEN_BITS == 4
@@ -105,22 +99,18 @@ TRANSFER = r"""
         const uint32_t dst=get_write_ptr(input);
 #if SKV4_CODEGEN_BITS < 8
         constexpr uint32_t top_offset=SKV4_CODEGEN_BITS==4 ? ROW*16 : 0;
-#if SKV4_CODEGEN_BITS == 4
-        // The IDs and destination remain immutable until both planes
-        // have arrived. The writer uses the second half of row scratch.
+#endif
+        // Share the IDs and reserved destination until the two reads
+        // are complete. Use a separate half of row scratch on each RISC.
         reinterpret_cast<Words>(base)[4]=dst;
         cb_push_back(0,1);
-#endif
-#endif
-        for(uint32_t i=0;i<rows;++i) {
-            const uint32_t token=tokens[i];
+        const uint32_t mine=SKV4_CODEGEN_BITS==2 && rows>16 ? 16 : rows;
+        for(uint32_t i=0;i<mine;++i) {
 #if SKV4_CODEGEN_BITS < 8
-            const uint32_t id=token-offset;
+            const uint32_t id=tokens[i]-offset;
             high.issue(prefix.get_noc_addr(id/4)+(id%4)*ROW,i,dst+top_offset);
-#endif
-#if SKV4_CODEGEN_BITS == 8
-            const uint32_t key=key_base+token, p=pos[i];
-            low.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dst+PAGE);
+#else
+            const uint32_t p=pos[i];
             // Global U15 position, independent of the worker that found it.
             noc_async_read(cache.get_noc_addr((tile*4/HEADS)*CACHE+p/32)+((p/16)&1u)*FACE,
                            base+320+i*FACE,FACE);
@@ -128,13 +118,8 @@ TRANSFER = r"""
         }
         noc_async_read_barrier();
 #if SKV4_CODEGEN_BITS < 8
-        high.finish(dst+top_offset,rows);
-#endif
-#if SKV4_CODEGEN_BITS == 4
-        cb_wait_front(1,1);
-        cb_pop_front(1,1);
-#elif SKV4_CODEGEN_BITS == 8
-        low.finish(dst+PAGE,rows);
+        high.finish(dst+top_offset,mine);
+#else
         auto partial=reinterpret_cast<Words>(dst);
         for(uint32_t i=0;i<rows;++i) {
             const auto src=reinterpret_cast<Words>(base+320+i*FACE)+(pos[i]&15u);
@@ -143,13 +128,20 @@ TRANSFER = r"""
             for(uint32_t h=0;h<HEADS;++h) partial[col+16*h]=src[16*h];
         }
 #endif
+        cb_wait_front(1,1);
+        cb_pop_front(1,1);
         cb_push_back(input,units);
     }
 #else
-#if SKV4_CODEGEN_BITS == 4
     constexpr uint32_t ROW=SKV4_PLANE;
+#if SKV4_CODEGEN_BITS == 2
+    const auto prefix=TensorAccessor(upper_args,get_arg_val<uint32_t>(BUILD_RT_PREFIX),SKV4_DIM);
+    const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET);
+    ResidualRows<ROW,false,4096> plane;
+#else
     const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
-    ResidualRows<ROW,true,4096> middle;
+    ResidualRows<SKV4_CODEGEN_BITS==8 ? 2*ROW : ROW,SKV4_CODEGEN_BITS==4,4096> plane;
+#endif
     // Run one input ahead of the oldest score waiting for a write.
     constexpr uint32_t ahead=1;
     for(uint32_t step=0;step<end-start+ahead;++step) {
@@ -159,21 +151,34 @@ TRANSFER = r"""
             auto tokens=reinterpret_cast<Words>(job+64);
             const uint32_t dst=reinterpret_cast<Words>(job)[4];
             const uint32_t left=n-(start+step)*32, rows=left<32 ? left : 32;
-            for(uint32_t i=0;i<rows;++i) {
-                const uint32_t key=key_base+tokens[i];
-                middle.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dst);
+#if SKV4_CODEGEN_BITS == 2
+            // Read the second half of the prefix tile on the opposite NoC.
+            const uint32_t count=rows>16 ? rows-16 : 0, dest=dst+16*ROW;
+            for(uint32_t i=0;i<count;++i) {
+                const uint32_t id=tokens[i+16]-offset;
+                plane.issue(prefix.get_noc_addr(id/4)+(id%4)*ROW,i,dest);
             }
+#elif SKV4_CODEGEN_BITS == 4
+            const uint32_t count=rows, dest=dst;
+            for(uint32_t i=0;i<count;++i) {
+                const uint32_t key=key_base+tokens[i];
+                plane.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dest);
+            }
+#else
+            const uint32_t count=rows, dest=dst+SKV4_DIM*16;
+            for(uint32_t i=0;i<count;++i) {
+                const uint32_t key=key_base+tokens[i];
+                plane.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dest);
+            }
+#endif
             noc_async_read_barrier();
-            middle.finish(dst,rows);
+            plane.finish(dest,count);
             cb_pop_front(0,1);
             cb_reserve_back(1,1);
             cb_push_back(1,1);
         }
         if(step<ahead) continue;
         const uint32_t chunk=start+step-ahead;
-#else
-    for(uint32_t chunk=start;chunk<end;++chunk) {
-#endif
         cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
         for(uint32_t h=0;h<HEADS;++h)
