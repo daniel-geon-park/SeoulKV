@@ -56,37 +56,60 @@ TILE_MASK = r"""
 # A posting worker still needs the entire KV mask for nonlocal mate tests.
 DIRECTORY = r"""
     constexpr uint32_t BLOCKS=get_compile_time_arg_val(BUILD_CT_BLOCKS);
+#if BUILD_SCRATCH == 1
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_DIRECTORY_PAGES);
+#endif
     constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t nc=get_arg_val<uint32_t>(BUILD_RT_NC);
     const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
-    const uint32_t input=base+BLOCKS*64, data=input+BLOCKS*64;
+    static_assert(BLOCKS%2==0);
+    constexpr uint32_t HALF=BLOCKS/2;
+    const uint32_t input=base+BLOCKS*64, data=input+HALF*64;
     using Words=volatile tt_l1_ptr uint32_t*;
-    auto status=reinterpret_cast<Words>(base);
     auto masks_in=reinterpret_cast<Words>(input);
-    auto result=reinterpret_cast<Words>(data);
     // Every posting worker checks every live directory page. Spread
     // the validation words over the first pages, exactly once in total.
     const uint32_t live=(nc+511)/512;
     if(lane>=live) return;
+#if BUILD_SCRATCH == 0
+    cb_reserve_back(0,1);
+#else
+    auto status=reinterpret_cast<Words>(base);
     const uint32_t readers=live<WORKERS ? live : WORKERS;
     for(uint32_t b=lane;b<BLOCKS;b+=readers)
         noc_async_read(masks.get_noc_addr(kv*BLOCKS+b),base+b*64,64);
+#endif
+    // Both NoCs reduce a disjoint half of the Q masks. One local CB
+    // handoff covers even codebooks with several pages owned by a lane.
     for(uint32_t page=lane;page<live;page+=WORKERS) {
-        for(uint32_t b=0;b<BLOCKS;++b)
-            noc_async_read(masks.get_noc_addr(kv*BLOCKS+b)+(page+1)*64,input+b*64,64);
+        const uint32_t start=kv*BLOCKS+BUILD_SCRATCH*HALF;
+        for(uint32_t b=0;b<HALF;++b)
+            noc_async_read(masks.get_noc_addr(start+b)+(page+1)*64,input+b*64,64);
         noc_async_read_barrier();
+        auto result=reinterpret_cast<Words>(data+(page/WORKERS)*128);
+        for(uint32_t w=0;w<16;++w) {
+            uint32_t bits=0;
+            #pragma GCC unroll 16
+            for(uint32_t b=0;b<HALF;++b) bits|=masks_in[b*16+w];
+            result[w]=bits;
+        }
+    }
+#if BUILD_SCRATCH == 0
+    cb_push_back(0,1);
+#else
+    cb_wait_front(0,1);
+    const uint32_t other=get_read_ptr(0)+(data-base);
+    for(uint32_t page=lane;page<live;page+=WORKERS) {
+        const uint32_t offset=page/WORKERS*128;
+        auto first=reinterpret_cast<Words>(other+offset);
+        auto result=reinterpret_cast<Words>(data+offset);
         uint32_t error=0, count=0;
         if(page==lane)
             for(uint32_t b=lane;b<BLOCKS;b+=readers) error|=status[b*16+1];
         for(uint32_t w=0;w<16;++w) {
-            uint32_t bits=0;
-            if(page*512+w*32<nc) {
-                #pragma GCC unroll 16
-                for(uint32_t b=0;b<BLOCKS;++b) bits|=masks_in[b*16+w];
-            }
+            const uint32_t bits=page*512+w*32<nc ? (first[w]|result[w]) : 0;
             result[w]=bits;
             const uint32_t pairs=bits-((bits>>1)&0x55555555u);
             const uint32_t fours=(pairs&0x33333333u)+((pairs>>2)&0x33333333u);
@@ -95,9 +118,11 @@ DIRECTORY = r"""
         }
         result[16]=count;
         result[17]=error;
-        noc_async_write(data,directory.get_noc_addr(kv*PAGES+page),128);
-        noc_async_write_barrier();
+        noc_async_write(data+offset,directory.get_noc_addr(kv*PAGES+page),128);
     }
+    noc_async_write_barrier();
+    cb_pop_front(0,1);
+#endif
 """
 
 

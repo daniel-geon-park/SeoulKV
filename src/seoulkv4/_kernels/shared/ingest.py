@@ -59,6 +59,12 @@ def build(tt, device, layout, stages, spec, static, output):
     directory = allocate(
         tt, device, layout.n_kv_heads * pages_per_kv, 32, tt.uint32, l1=True
     )
+    jobs = [
+        dict(kv=kv, nc=cell.ncentroids, lane=lane)
+        for kv, cell in enumerate(spec.cells)
+        for lane in range(shards)
+    ]
+    rounds = (pages_per_kv + shards - 1) // shards
     counts = dataflow_program(
         tt,
         device,
@@ -70,12 +76,9 @@ def build(tt, device, layout, stages, spec, static, output):
             directory_pages=pages_per_kv,
             workers=shards,
         ),
-        jobs=[
-            dict(kv=kv, nc=cell.ncentroids, lane=lane)
-            for kv, cell in enumerate(spec.cells)
-            for lane in range(shards)
-        ],
-        scratch=128 * (layout.blocks * TILE_ROWS + 1),
+        jobs=jobs,
+        writer_jobs=jobs,
+        scratch=64 * (layout.group + layout.group // 2 + 2 * rounds),
     )
     for kv, (cell, posting) in enumerate(
         zip(spec.cells, static["postings"], strict=True)
