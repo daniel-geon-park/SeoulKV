@@ -127,7 +127,7 @@ def _validate_operands(cells, payload, dim):
     scales = payload.get("scales")
     if (
         not isinstance(scales, torch.Tensor)
-        or scales.shape != (4, dim)
+        or scales.shape != (len(cells), dim)
         or scales.dtype != torch.float32
         or not torch.isfinite(scales).all()
         or (scales <= 0).any()
@@ -179,7 +179,8 @@ def load(path):
         postings = payload.get("postings")
         if (
             not isinstance(postings, list)
-            or len(postings) != 4
+            or not isinstance(meta.get("cells"), list)
+            or len(postings) != len(meta["cells"])
             or not all(
                 isinstance(p, dict) and isinstance(p.get("stats"), dict)
                 for p in postings
@@ -190,7 +191,7 @@ def load(path):
             interleave_legacy_centroids(payload)
     cells, _ = load_index(path)
     dim = validate_dim(meta.get("head_dim") if meta["version"] >= 8 else 256)
-    if len(cells) != 4 or any(c["centroids"].shape[-1] != dim for c in cells):
+    if any(c["centroids"].shape[-1] != dim for c in cells):
         raise ValueError("complete archive head dimension mismatch")
     legacy = meta["version"] < 10
     wide = meta["version"] == 10

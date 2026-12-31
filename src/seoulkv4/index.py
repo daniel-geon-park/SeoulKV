@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 from seoulkv4 import _payload
+from seoulkv4._heads import validate_kv_heads
 from seoulkv4._postings import bound_cell
 from seoulkv4._spec import (
     HEAD_DIMS,
@@ -32,21 +33,22 @@ from seoulkv4._kernels.common.attention_zones import AttentionZones
 from seoulkv4.config import DEFAULT_NPROBE, _KernelOptions
 
 
-def _probe_counts(nprobe: int | Sequence[int], nc: int) -> tuple[int, ...]:
+def _probe_counts(nprobe: int | Sequence[int], nc: int, heads: int) -> tuple[int, ...]:
     if type(nprobe) is int:
-        probes = (nprobe,) * 4
+        probes = (nprobe,) * heads
     elif isinstance(nprobe, Sequence) and not isinstance(nprobe, (str, bytes)):
         probes = tuple(nprobe)
     else:
-        raise ValueError("nprobe must be an integer or four per-head integers")
-    if len(probes) != 4:
-        raise ValueError("nprobe must contain four per-head integers")
+        raise ValueError("nprobe must be an integer or a sequence of per-head integers")
+    if len(probes) != heads:
+        raise ValueError(f"nprobe must contain {heads} per-head integers")
     for p in probes:
         validate_probe_count(p, nc)
     return probes
 
 
-def _build_options(context, sink, local, nprobe, lam, seed):
+def _build_options(context, sink, local, nprobe, lam, seed, *, heads):
+    validate_kv_heads(heads)
     validate_context(context)
     if type(sink) is not int or type(local) is not int:
         raise ValueError("sink and local must be integer token counts")
@@ -59,7 +61,7 @@ def _build_options(context, sink, local, nprobe, lam, seed):
         )
     nc = centroid_count(retrieval_tokens)
     validate_centroid_count(nc)
-    probes = _probe_counts(nprobe, nc)
+    probes = _probe_counts(nprobe, nc, heads)
     validate_lam(lam)
     if type(seed) is not int or not 0 <= seed <= 2**63 - 1:
         raise ValueError("seed must be a nonnegative signed 64-bit integer")
@@ -70,8 +72,7 @@ class SeoulKV4Index:
     """Own the retrieval summary, all FP8 values and only the dense FP8 keys."""
 
     def __init__(self, cells, metadata, *, payload):
-        if len(cells) != 4:
-            raise ValueError("SeoulKV4 requires four ordered index cells")
+        heads = validate_kv_heads(len(cells))
         self._zones = AttentionZones.from_fixture(
             cells, context=int(cells[0]["context"])
         )
@@ -97,16 +98,16 @@ class SeoulKV4Index:
         context = self._zones.context
         from seoulkv4._codecs import records
 
-        records.validate(payload, self._spec.cells[0], d)
+        records.validate(payload, self._spec)
         for name, shape, dtype in (
-            ("scales", (4, d), torch.float32),
-            ("residual2", (4 * context, d // 4), torch.uint8),
-            ("residual4", (4 * context, d // 2), torch.uint8),
+            ("scales", (heads, d), torch.float32),
+            ("residual2", (heads * context, d // 4), torch.uint8),
+            ("residual4", (heads * context, d // 2), torch.uint8),
         ):
             if tuple(payload[name].shape) != shape or payload[name].dtype != dtype:
                 raise ValueError(f"invalid static payload: {name}")
-        if any(len(payload[name]) != 4 for name in ("coarse", "fine", "postings")):
-            raise ValueError("four static cell payloads required")
+        if any(len(payload[name]) != heads for name in ("coarse", "fine", "postings")):
+            raise ValueError("expected one static payload per KV head")
         self._device = self._tt = self._device_payload = None
         self._bound_provider = None
         self._bound_cache = {}
@@ -119,8 +120,6 @@ class SeoulKV4Index:
 
     @classmethod
     def _from_device(cls, spec, buffers, *, tt, device, posting_bound=None):
-        if len(spec.cells) != 4 or len(spec.postings) != 4:
-            raise ValueError("four native index cells required")
         required = {
             "coarse",
             "fine",
@@ -168,7 +167,9 @@ class SeoulKV4Index:
         if version in (6, 9, 11, 13, native.VERSION):
             spec, payload = native.load(path)
             if nprobe is not None:
-                probes = _probe_counts(nprobe, min(c.ncentroids for c in spec.cells))
+                probes = _probe_counts(
+                    nprobe, min(c.ncentroids for c in spec.cells), spec.n_kv_heads
+                )
                 spec = replace(
                     spec,
                     cells=tuple(
@@ -181,10 +182,8 @@ class SeoulKV4Index:
             return obj
         cells, metadata, payload = complete.load(path)
         if nprobe is not None:
-            if len(cells) != 4:
-                raise ValueError("SeoulKV4 requires four ordered index cells")
             probes = _probe_counts(
-                nprobe, min(len(cell["centroids"]) for cell in cells)
+                nprobe, min(len(cell["centroids"]) for cell in cells), len(cells)
             )
             cells = [dict(cell, p=p) for cell, p in zip(cells, probes, strict=True)]
             metadata = dict(metadata, nprobe_source="load override")
@@ -197,14 +196,16 @@ class SeoulKV4Index:
         cells, metadata = load_index(path)
         complete.require_grouped_version(metadata["version"])
         validate_context(k.shape[1])
-        if len(cells) != 4 or any(c["context"] != k.shape[1] for c in cells):
+        if len(cells) != k.shape[0] or any(c["context"] != k.shape[1] for c in cells):
             raise ValueError("legacy index and K/V context mismatch")
         for head, cell in enumerate(cells):
             validate_centroid_count(len(cell["centroids"]))
             if fingerprint(k[head]) != cell.get("key_hash"):
                 raise ValueError(f"Stage-I index K fingerprint mismatch at cell {head}")
         if nprobe is not None:
-            probes = _probe_counts(nprobe, min(len(c["centroids"]) for c in cells))
+            probes = _probe_counts(
+                nprobe, min(len(c["centroids"]) for c in cells), len(cells)
+            )
             cells = [dict(c, p=p) for c, p in zip(cells, probes)]
             metadata = dict(metadata, nprobe_source="load override")
         cells = [
@@ -253,7 +254,9 @@ class SeoulKV4Index:
             if build_device is not None:
                 raise ValueError("TTNN input chooses its MeshDevice; omit build_device")
         context = int(k.shape[1])
-        zones, nc, probes = _build_options(context, sink, local, nprobe, lam, seed)
+        zones, nc, probes = _build_options(
+            context, sink, local, nprobe, lam, seed, heads=int(k.shape[0])
+        )
         if not host:
             from seoulkv4._build.pipeline import build
 
@@ -301,7 +304,7 @@ class SeoulKV4Index:
     def _validate_device_kv(tt, k, v):
         if not isinstance(k, tt.Tensor) or not isinstance(v, tt.Tensor):
             raise ValueError(
-                "expected device TTNN BF16 K/V [4,T,D] for D in (128, 192, 256)"
+                "expected device TTNN BF16 K/V [K,T,D] for D in (128, 192, 256)"
             )
         if (
             k.dtype != tt.bfloat16
@@ -312,7 +315,7 @@ class SeoulKV4Index:
             or tuple(v.shape) != tuple(k.shape)
         ):
             raise ValueError(
-                "expected matching device TTNN BF16 K/V [4,T,D] for D in (128, 192, 256)"
+                "expected matching device TTNN BF16 K/V [K,T,D] for D in (128, 192, 256)"
             )
         for tensor in (k, v):
             if not tt.is_tensor_storage_on_device(tensor) or not tensor.is_allocated():
@@ -333,12 +336,12 @@ class SeoulKV4Index:
             and k.device.type == "cpu"
             and k.dtype == torch.bfloat16
             and k.ndim == 3
-            and k.shape[0] == 4
             and k.shape[2] in HEAD_DIMS
         ):
             raise ValueError(
-                "expected CPU BF16 post-RoPE K [4,T,D] for D in (128, 192, 256)"
+                "expected CPU BF16 post-RoPE K [K,T,D] for D in (128, 192, 256)"
             )
+        validate_kv_heads(k.shape[0])
         if not (
             isinstance(v, torch.Tensor)
             and v.device == k.device
@@ -497,6 +500,7 @@ class SeoulKV4Index:
             "nprobe_source": self._nprobe_source,
             "complete": True,
             "head_dim": self._spec.head_dim,
+            "n_kv_heads": self._spec.n_kv_heads,
             "build_backend": self._spec.backend,
             "build_seed": self._spec.seed,
             "build_seconds": self._build_report,

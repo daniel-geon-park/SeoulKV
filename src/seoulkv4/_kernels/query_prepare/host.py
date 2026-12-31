@@ -27,25 +27,27 @@ from seoulkv4._kernels.stage15.stage15_sfpu_native import coordinate_order
 
 def prepack_scale_tiles(scales):
     """Canonical archive format, eight zero-padded FP32 tiles per GQA group."""
-    tiles = torch.zeros(4, 8, 4, 16, 16, dtype=torch.float32)
+    heads = scales.shape[0]
+    tiles = torch.zeros(heads, 8, 4, 16, 16, dtype=torch.float32)
     # TT tile faces: top-left, top-right, bottom-left, bottom-right.
     scales = torch.nn.functional.pad(scales, (0, 256 - scales.shape[-1]), value=1e-9)
-    rows = scales.float().reshape(4, 8, 2, 16)
+    rows = scales.float().reshape(heads, 8, 2, 16)
     tiles[:, :, :2, :4, :] = rows[:, :, :, None, :]
-    return tiles.contiguous().view(torch.uint8).reshape(4, 32768)
+    return tiles.contiguous().view(torch.uint8).reshape(heads, 32768)
 
 
 def device_scale_pages(tiles):
     """Store one 256-byte page per live face, in group/tile/face order."""
-    faces = tiles.reshape(4, 8, 4, 16, 64)
-    return faces[:, :, :2, :4, :].contiguous().view(abi.SCALE_SHAPE)
+    faces = tiles.reshape(tiles.shape[0], 8, 4, 16, 64)
+    return faces[:, :, :2, :4, :].contiguous().view(abi.scale_shape(len(tiles)))
 
 
 def archive_scale_tiles(pages):
     """Restore the original tile layout on explicit device index export."""
-    tiles = torch.zeros((4, 8, 4, 16, 64), dtype=torch.uint8)
-    tiles[:, :, :2, :4, :] = pages.reshape(4, 8, 2, 4, 64)
-    return tiles.view(4, 32768)
+    heads = pages.shape[0] // abi.SCALE_FACES_PER_GROUP
+    tiles = torch.zeros((heads, 8, 4, 16, 64), dtype=torch.uint8)
+    tiles[:, :, :2, :4, :] = pages.reshape(heads, 8, 2, 4, 64)
+    return tiles.view(heads, 32768)
 
 
 def reference(q, scales, lambdas):

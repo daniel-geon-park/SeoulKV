@@ -30,11 +30,12 @@ def _check(x, shape):
             raise ValueError("nonfinite FP8 records")
 
 
-def validate(payload, cell, d):
+def validate(payload, spec):
+    cell, heads, d = spec.cells[0], spec.n_kv_heads, spec.head_dim
     count = cell.context - cell.r1 + cell.r0
-    _check(payload["kv8"], (4, 1, cell.context // 2, 2 * d))
-    _check(payload["dense_k"], (4, 1, dense_pages(count), 2 * d))
-    if payload["dense_k"].view(4, -1, d)[:, count:].count_nonzero():
+    _check(payload["kv8"], (heads, 1, cell.context // 2, 2 * d))
+    _check(payload["dense_k"], (heads, 1, dense_pages(count), 2 * d))
+    if payload["dense_k"].view(heads, -1, d)[:, count:].count_nonzero():
         raise ValueError("nonzero FP8 dense key padding")
 
 

@@ -59,17 +59,20 @@ def build(cells, k, v):
     from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
 
     codec = _stage15_key_codec(k)
-    planes = encode_planes(codec, 1, 4)
-    prefix = planes.pop("prefix2_token").reshape(4, k.shape[1], k.shape[-1] // 4)
-    packs = [pack_cluster_blocks(c, p) for c, p in zip(cells, prefix)]
+    heads = k.shape[0]
+    planes = encode_planes(codec, 1, heads)
+    prefix = planes.pop("prefix2_token").reshape(heads, k.shape[1], k.shape[-1] // 4)
+    packs = [pack_cluster_blocks(c, p) for c, p in zip(cells, prefix, strict=True)]
     # Store canonical E4M3 bytes, without retaining original BF16 K/V. Clamp
     # explicitly to match TT-Metal's saturating finite float8 conversion.
     lo, hi = cells[0]["r0"], cells[0]["r1"]
     # CPU FP16 autocast rejects even a homogeneous BF16 concatenation.
     with torch.autocast("cpu", enabled=False):
         dense = pack_dense(fp8_bytes(torch.cat((k[:, :lo], k[:, hi:]), 1)))
-    records = torch.empty_like(v, dtype=torch.uint8, memory_format=torch.contiguous_format)
-    for h in range(4):
+    records = torch.empty_like(
+        v, dtype=torch.uint8, memory_format=torch.contiguous_format
+    )
+    for h in range(heads):
         for start in range(0, k.shape[1], 4096):
             stop = min(start + 4096, k.shape[1])
             records[h, start:stop] = fp8_bytes(v[h, start:stop])
@@ -77,7 +80,7 @@ def build(cells, k, v):
         scales=codec["scales"],
         query_scales=prepack_scale_tiles(codec["scales"]),
         **planes,
-        kv8=records.view(4, 1, k.shape[1] // 2, 2 * k.shape[-1]),
+        kv8=records.view(heads, 1, k.shape[1] // 2, 2 * k.shape[-1]),
         dense_k=dense,
         coarse=[coarse_arrays(c) for c in cells],
         fine=[fine_arrays(c) for c in cells],
@@ -149,7 +152,7 @@ def upload(tt, device, payload):
 def reference_prefix(cells, payload):
     """Expand the retrieval-only token table for a debug reference."""
     width = payload["kv8"].shape[-1] // 8
-    out = torch.zeros(4, cells[0]["context"], width, dtype=torch.uint8)
+    out = torch.zeros(len(cells), cells[0]["context"], width, dtype=torch.uint8)
     for h, (cell, pack) in enumerate(zip(cells, payload["postings"], strict=True)):
         lo, hi = cell["r0"], cell["r1"]
         start = lo - pack["stats"]["first_token"]

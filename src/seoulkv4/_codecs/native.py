@@ -29,11 +29,8 @@ RECORD_CODEC = records.CODEC
 
 
 def validate(spec, payload, *, legacy=False, wide=False):
-    if (
-        len(spec.cells) != 4
-        or len(spec.postings) != 4
-        or spec.backend not in ("torch", "tt-metal")
-    ):
+    heads = spec.n_kv_heads
+    if spec.backend not in ("torch", "tt-metal"):
         raise ValueError("invalid native index specification")
     if spec.seed is not None and (
         type(spec.seed) is not int or not 0 <= spec.seed <= 2**63 - 1
@@ -72,25 +69,25 @@ def validate(spec, payload, *, legacy=False, wide=False):
 
     t = first.context
     dim = spec.head_dim
-    tensor(payload["query_scales"], (4, 32768), torch.uint8)
-    tensor(payload["residual2"], (4 * t, dim // 4), torch.uint8)
-    tensor(payload["residual4"], (4 * t, dim // 2), torch.uint8)
-    records.validate(payload, first, dim)
+    tensor(payload["query_scales"], (heads, 32768), torch.uint8)
+    tensor(payload["residual2"], (heads * t, dim // 4), torch.uint8)
+    tensor(payload["residual4"], (heads * t, dim // 2), torch.uint8)
+    records.validate(payload, spec)
     from seoulkv4._kernels.query_prepare.host import prepack_scale_tiles
 
     packet = payload["query_scales"]
     scales = (
         packet.view(torch.float32)
-        .reshape(4, 8, 4, 16, 16)[:, :, :2, 0, :]
-        .reshape(4, 256)[:, :dim]
+        .reshape(heads, 8, 4, 16, 16)[:, :, :2, 0, :]
+        .reshape(heads, 256)[:, :dim]
     )
     if not torch.isfinite(scales).all() or (scales <= 0).any():
         raise ValueError("invalid raw key scales")
     if not torch.equal(packet, prepack_scale_tiles(scales)):
         raise ValueError("invalid packed query scale layout")
     for name in ("coarse", "fine", "postings", "posting_bounds"):
-        if not isinstance(payload[name], list) or len(payload[name]) != 4:
-            raise ValueError(f"four native {name} cells required")
+        if not isinstance(payload[name], list) or len(payload[name]) != heads:
+            raise ValueError(f"expected {heads} native {name} cells")
     for info, stats, co, fi, pack, bounds in zip(
         spec.cells,
         spec.postings,

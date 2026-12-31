@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from math import lcm
 from numbers import Real
 
+from ._heads import validate_kv_heads
+
 
 HEAD_DIMS = (128, 192, 256)
 FINE_BLOCK_ROWS = 8
@@ -137,9 +139,16 @@ class IndexSpec:
 
     def __post_init__(self):
         validate_dim(self.head_dim)
+        validate_kv_heads(len(self.cells))
+        if len(self.postings) != len(self.cells):
+            raise ValueError("expected one posting table per KV head")
         for cell in self.cells:
             validate_context(cell.context)
             validate_centroid_count(cell.ncentroids)
+
+    @property
+    def n_kv_heads(self):
+        return len(self.cells)
 
     @classmethod
     def from_host(cls, cells, payload):

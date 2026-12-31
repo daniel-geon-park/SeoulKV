@@ -175,8 +175,8 @@ def inspect(spec, payload):
         payload,
         scales=payload["query_scales"]
         .view(torch.float32)
-        .reshape(4, 8, 4, 16, 16)[:, :, :2, 0, :]
-        .reshape(4, 256)[:, : spec.head_dim]
+        .reshape(spec.n_kv_heads, 8, 4, 16, 16)[:, :, :2, 0, :]
+        .reshape(spec.n_kv_heads, 256)[:, : spec.head_dim]
         .contiguous(),
     )
     return cells, payload

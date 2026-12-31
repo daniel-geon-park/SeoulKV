@@ -67,7 +67,7 @@ class SeoulKV4IndexBuilder:
             raise RuntimeError("builder is already prepared")
         tt, device = self._tt, self._device
         context = int(k.shape[1])
-        zones, nc, probes = _build_options(context, **self._options)
+        zones, nc, probes = _build_options(context, heads=int(k.shape[0]), **self._options)
         grid = device.compute_with_storage_grid_size()
         keys = zones.local_begin - zones.sink
         if nc > 32768 or not supports_layer(grid.x * grid.y, keys):
