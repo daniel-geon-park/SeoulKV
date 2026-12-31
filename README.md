@@ -24,16 +24,19 @@ entire K/V cache in GDDR at every decode step.
 
 ## Quick start
 
-The last axis of K and V selects the head dimension D (128, 192 or 256).
-Use the same D for queries and appended rows. The index stores its width
-and the runtime sets the attention scale to 1/√D.
+Use BF16 K/V of shape `[K, T, D]` and Q of shape `[1, 1, H, D]`.
+K is 1, 2 or 4. H is a power of two from K through 64. D is 128, 192
+or 256. The first successful query fixes H for that attention instance.
+To change H, create another instance with the same index and recapture
+any external trace. Each consecutive group of H/K queries shares one KV
+head and its candidate lists. The attention scale is 1/√D.
 
 ```python
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: caller-owned, single-board TTNN MeshDevice
-# k and v: CPU Torch or same-device TTNN BF16 [4, T, D]; k is post-RoPE
-# q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, 16, D], post-RoPE
+# k and v: CPU Torch or same-device TTNN BF16 [K, T, D]; k is post-RoPE
+# q0 and q1: CPU BF16 or same-device TTNN BF16 [1, 1, H, D], post-RoPE
 index = SeoulKV4Index.build(k, v, sink=128, local=256)
 del k, v  # The index owns the summaries, all FP8 V and dense FP8 K.
 # index.dump("cache_index.npz")
@@ -41,7 +44,7 @@ del k, v  # The index owns the summaries, all FP8 V and dense FP8 K.
 with SeoulKV4(device=device, index=index,
               config=SeoulKV4Config()) as attention:
     attention.run(q0)                       # builds workspace on first use
-    y = attention.run(q1).to_torch()          # CPU BF16 [1, 1, 16, D]
+    y = attention.run(q1).to_torch()          # CPU BF16 [1, 1, H, D]
 index.close()                                # after all attention instances
 ```
 
@@ -58,7 +61,7 @@ Device TTNN inputs select the TT-Metal backend on their single-board MeshDevice.
 Use interleaved BF16 row-major or tile K/V of the same shape and device; omit
 `build_device`. Clustering, key encoding, centroid packing and posting construction
 run on device. The host reads small control packets. Eligible Blackhole builds
-share a fixed set of Leaf clustering programs across four KV heads. Optional
+share a fixed set of Leaf clustering programs across all KV heads. Optional
 Metal Trace replay reduces host CPU work (see [Trace scope](docs/POC_API.md#trace-scope)).
 Run `build()` outside any caller-managed capture. Source K/V can be
 released when the synchronous call returns. The index already owns the
@@ -76,13 +79,13 @@ valid after closing the builder.
 from seoulkv4 import SeoulKV4IndexBuilder
 
 with SeoulKV4IndexBuilder(device=device) as builder:
-    first = builder.build(k0, v0)  # interleaved TTNN BF16 [4, T, D]
+    first = builder.build(k0, v0)  # interleaved TTNN BF16 [K, T, D]
     builder.capture()              # reserve trace space when opening the device
     second = builder.build(k1, v1)
 # Close first and second after their respective decode engines finish.
 ```
 
-Set one `nprobe` for all heads or pass four values. Native selectors require
+Set one `nprobe` for all heads or pass K values. Native selectors require
 multiples of 16 between 16 and 512, bounded by the centroid count. The default
 is 256. The index needs at least 2,048 retrieval keys. At decode time,
 each KV group must supply at least 256 distinct candidates after posting
@@ -127,17 +130,19 @@ PyTorch. Supply finite Q values. A nonfinite CPU input fails before dispatch.
 Device Q errors surface during initialization or at the next synchronization.
 
 Subsequent `run(q)` calls bind Q and enqueue work on the device. Use
-`synchronize()` to wait, or `to_torch()` to wait and read back. The four
-`result.device_tensors` use the kernel's native layout and borrow storage from
+`synchronize()` to wait, or `to_torch()` to wait and read back. The K tensors
+in `result.device_tensors` use the kernel's native layout and borrow storage from
 the instance. Read back or copy the result before the next run if it must
 outlive that call. Release any external trace and borrowed device tensor
 handles before closing the instance. `close()` synchronizes and releases the
 instance's buffers; the caller keeps the device and its TTNN program cache.
 
-This profile uses one request, one query token, four KV heads and 16 query
-heads with a common dimension D of 128, 192 or 256. It selects 100 retrieval tokens per query head and
-includes the index's sink and local zones. Paged attention,
-MTP and concurrent use are outside this PoC.
+This profile uses one request and one query token. It selects 100 retrieval
+tokens per query head and includes the index's sink and local zones. Up to
+four queries per KV fit in one tile. Larger groups combine all tiles on
+device, keep a shared candidate list at each precision and use additional
+programs and DRAM. See [candidate capacity and scheduling](docs/POC_API.md#candidate-capacity-and-scheduling).
+Paged attention, MTP and concurrent use are outside this PoC.
 
 For all three widths on Blackhole with TTNN/TT-Metal 0.77.0, use
 1,323,136 bytes of worker L1 per core. This leaves 204 KiB for program

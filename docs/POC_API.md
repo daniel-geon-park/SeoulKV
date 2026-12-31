@@ -2,7 +2,7 @@
 
 SeoulKV4 runs sparse decode attention over a fixed, flat K/V cache on
 Tenstorrent Blackhole. The current profile supports one request, one query
-token, four KV heads, and 16 query heads with a common dimension D of 128, 192 or 256. A separate
+token and a common head dimension D of 128, 192 or 256. A separate
 layer-cache helper appends generated tokens to a dense tail.
 
 | Public type | Purpose |
@@ -11,6 +11,23 @@ layer-cache helper appends generated tokens to a dense tail.
 | `SeoulKV4Config` | Configures candidate capacity and optional diagnostics. |
 | `SeoulKV4Index` | Owns all static summaries, posting blocks, key planes, FP8 V and dense FP8 K. |
 | `DecodeResult` | Exposes the native device outputs and an explicit CPU readback. |
+
+### Head counts and mapping
+
+K is the number of KV heads. H is the number of query heads. The library
+accepts each row of the following table at all three head dimensions.
+
+| K | H |
+|---:|---|
+| 1 | 1, 2, 4, 8, 16, 32, 64 |
+| 2 | 2, 4, 8, 16, 32, 64 |
+| 4 | 4, 8, 16, 32, 64 |
+
+The index stores K independently of H. Use `index.metadata()["n_kv_heads"]`
+to read it. The first successful `run(q)` fixes H for that engine.
+Each group of `G = H // K` consecutive Q heads shares one KV head. Query
+`i` belongs to KV head `i // G`. Changing H requires a new attention
+instance and a new external trace. The static index can be reused.
 
 ### Head dimension
 
@@ -53,7 +70,7 @@ keys scored. They trade extra bytes read for fewer GDDR requests.
 ### Appending generated tokens
 
 Build one layer cache per full-attention layer and keep it until the sequence ends.
-Supply post-RoPE K and unrotated V as CPU BF16 tensors shaped `[4,T,D]`.
+Supply post-RoPE K and unrotated V as CPU BF16 tensors shaped `[K,T,D]`.
 `capacity` is the maximum **total** length, including the prompt.
 
 ```python
@@ -62,8 +79,8 @@ from seoulkv4 import LayerDecodeCache
 cache = LayerDecodeCache.build(device, k, v, capacity=k.shape[1] + max_new_tokens)
 try:
     for q, k_row, v_row in decode_steps:
-        cache.append(k_row, v_row)  # each row is CPU BF16 [4,D]
-        output = cache.run(q)       # CPU BF16 [1,1,16,D]
+        cache.append(k_row, v_row)  # each row is CPU BF16 [K,D]
+        output = cache.run(q)       # CPU BF16 [1,1,H,D]
 finally:
     cache.close()
 ```
@@ -94,8 +111,8 @@ not store the session's visible length.
 from seoulkv4 import SeoulKV4, SeoulKV4Config, SeoulKV4Index
 
 # device: a single-board TTNN MeshDevice opened by the caller.
-# k and v: CPU Torch or same-device TTNN BF16 [4, T, D], K post-RoPE.
-# q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, 16, D].
+# k and v: CPU Torch or same-device TTNN BF16 [K, T, D], K post-RoPE.
+# q0 and q1: post-RoPE CPU Torch or device TTNN BF16 [1, 1, H, D].
 index = SeoulKV4Index.build(k, v)
 del k, v
 # Save with index.dump("cache_index.npz") and reopen with
@@ -105,7 +122,7 @@ with SeoulKV4(device=device, index=index,
               config=SeoulKV4Config()) as attention:
     attention.run(q0)                 # Builds the workspace on first use.
     attention.synchronize()
-    y = attention.run(q1).to_torch()   # CPU BF16 [1, 1, 16, D].
+    y = attention.run(q1).to_torch()   # CPU BF16 [1, 1, H, D].
 index.close()
 ```
 
@@ -138,7 +155,7 @@ class SeoulKV4Index:
 
 - `build()` clusters post-RoPE K in the retrieval range, with spill-2 posting
   lists and a shared scale per 32 centroids. CPU Torch inputs must be finite
-  BF16 `[4,T,D]`; the Torch backend returns a CPU artifact and optionally
+  BF16 `[K,T,D]`; the Torch backend returns a CPU artifact and optionally
   uses `build_device="cuda:0"` for clustering. Omitted `build_device` means CPU.
   Device TTNN K/V must be matching, allocated BF16 interleaved row-major/tile
   tensors on the same single-board MeshDevice. They select the TT-Metal backend;
@@ -178,15 +195,15 @@ class SeoulKV4Index:
   at most one tile only needs NCRISC. Each consecutive run in a four-row
   block needs one read, even across a tile boundary. The RISC that starts
   the run copies all its rows. NCRISC publishes the tiles in order on CB25.
-  On device, Q scaling uses 64 pages of 256 bytes. Each page contains
+  On device, Q scaling uses 16 pages of 256 bytes per KV head. Each page contains
   four query rows of a 16-column face. Query preparation scatters those
   pages into its existing tile buffers while computing query norms.
   The NPZ format retains the padded scale tiles for compatibility.
   On TTNN inputs the device also generates seeded row IDs, apportions the leaf
   budget, constructs packing maps and reduces validation flags. For the
   bounded path, TT generates worker ranges and argument records from the
-  bucket counts. The reusable builder gathers the 13 status packets into
-  one 1,088-byte transfer. The one-shot builder can also read full bucket
+  bucket counts. The reusable builder gathers one global and three
+  per-head status packets into one `64 + 256*K` byte transfer. The one-shot builder can also read full bucket
   boundaries for general scheduling.
   The synchronous build takes no Q.
   The borrowed MeshDevice must remain open until the index is closed.
@@ -194,7 +211,7 @@ class SeoulKV4Index:
 - `nprobe` is the number of centroids selected per query head in Stage I Fine.
   It defaults to 256 when building an index. Loading keeps the saved probe
   budget unless `nprobe` is supplied; changing it does not rebuild the index.
-  Pass one value for all KV groups or four values in KV head order. Each value
+  Pass one value for all KV groups or K values in KV head order. Each value
   must be a multiple of 16 between 16 and 512 and cannot exceed the centroid
   count. The index requires at least 2,048 retrieval keys. With a short
   codebook, Coarse activates only whole four-worker groups with at least
@@ -248,19 +265,41 @@ class SeoulKV4Config:
     debug: bool = False
 ```
 
-`stage15_capacity` sets the number of key slots available per KV group in
-Stage 1.5. It must be a multiple of 768 between 12,288 and 24,576. If the live
-pool exceeds the configured capacity, the runtime reports an error instead
-of truncating candidates.
+### Candidate capacity and scheduling
 
-The current profile uses six Stage 1.5 scorer shards, a top-2,048 frontier per
-query head with the first 1,600 entries entering the group union, 256 survivors
-per query head in Stage 1.6 with a local limit of 256 per shard, and 100 final
-retrieval keys per query head. These budgets and the kernel layouts are fixed.
-The index supplies `nprobe`, `lam`, and the sink and local ranges.
+Each tile holds up to four live Q rows. The remaining rows never contribute
+to a mask, a union or the returned values. Define `J = ceil(G/4)` tiles per
+KV, `W = ceil(K*J/4)` waves and R retrieval keys. The configuration parameter
+`L = stage15_capacity` must be a multiple of 768 between 12,288 and 24,576.
+
+| Per-KV input | Maximum live entries |
+|---|---:|
+| A, distinct retrieval tokens after Fine | `min(R, J*L)` |
+| U15, union after 2-bit scoring | `min(len(A), G*1600)` |
+| U16, union after 4-bit scoring | `min(len(U15), G*256)` |
+
+A live pool below 256 distinct tokens or above its capacity raises an error.
+Selection retains up to 2,048 entries per Q. The first 1,600 live entries
+in the native Stage 1.5 frontier order contribute to U15. Stage 1.6 keeps
+256 per Q and Stage II emits 100 IDs with their unscaled BF16 logits.
+
+* With a single tile per KV, one trace contains four programs, including
+  the fused refinement and attention program. Stage 1.5 uses six scorer
+  shards. This also covers the original 16/4 layout.
+* With multiple tiles per KV, all Fine lists are joined by cluster ID.
+  Each posting contributes only on its first encounter in the KV group.
+  All Q tiles score the same A, U15 and U16. Each head merges pages of L
+  scores using ordered BF16 keys and global source position for ties.
+  U15 follows source order. U16 follows the four source partitions, then
+  head and rank within each partition. Positions and token IDs remain
+  separate 32-bit values. The FP32 Stage 1.6 score cache uses
+  `4 * H * round_up(min(R, J*L, G*1600), 32)` bytes of DRAM. The schedule
+  has `6*W + 6` programs, independent of the live candidate counts.
+
+The index supplies `nprobe`, `lam` and the sink and local ranges.
 
 For D=128, 192 and 256, Stage I Fine distributes scoring across both NoC
-groups on every query. Each worker reads all four Coarse survivor counts.
+groups on every query. Each worker reads the active Coarse survivor counts in its wave.
 The scheduler minimizes the largest number of 32-centroid tiles assigned to
 one worker. It keeps work within each group whenever that achieves the same
 maximum. In the full 108-worker layout, 21 to 45 workers can score one KV
@@ -274,7 +313,8 @@ waiting once for the tile. Its 32-slot L1 ring uses 32, 48 or 64 KiB per
 Fine worker at D=128, 192 or 256, respectively. These buffers are temporary.
 The index format and append capacity are unchanged.
 
-For a static index, Stage 1.5 fills up to three complete 32-key tiles of
+For a static index with all four slots active and one tile per KV,
+Stage 1.5 fills up to three complete 32-key tiles of
 the middle two bits for each of the 64 refinement readers. Both data movers
 on each of the 96 Stage 1.5 workers gather one tile at most. The readers
 reuse those pages in the same L1 cache and fetch any remaining keys,
@@ -314,8 +354,8 @@ class SeoulKV4:
 ```
 
 **Inputs and ownership.** The caller opens and owns the TTNN MeshDevice.
-K and V are CPU Torch or device TTNN BF16 `[4,T,D]` inputs to the index builder. Each `run(q)` takes a
-CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, 16, D]`. Device Q
+K and V are CPU Torch or device TTNN BF16 `[K,T,D]` inputs to the index builder. Each `run(q)` takes a
+CPU Torch BF16 or device TTNN BF16 tensor of shape `[1, 1, H, D]`. Device Q
 must be allocated on the same single-board MeshDevice; row-major and tile
 layouts in DRAM or L1, including sharded inputs, are supported. Q and K must
 already have RoPE applied. Model projections, Q/K normalization, RoPE, and
@@ -349,15 +389,15 @@ initialization data. Keep it outside trace capture and latency measurements.
 `initialized` indicates whether the workspace is ready.
 
 **Later calls.** Each `run(q)` writes Q into the same GDDR buffer and enqueues
-`query_prepare_coarse → fine → stage15 → refinement_attention`. It reuses the
+the programs listed in `metadata()["trace_programs"]`. It reuses the
 device workspace and returns without reading back the result or synchronizing
-the device. CPU Q uses one host upload. Device Q is copied into four stable
-pages of `8 * D` bytes each. For tiled Q, a device kernel reads the original
+the device. CPU Q uses one host upload. Device Q is copied into K*J stable
+pages of `2 * min(G,4) * D` bytes each. For tiled Q, a device kernel reads the original
 tile and shard layout directly into these pages, preserving signed zeros
 and BF16 subnormals during the copy.
 There is no Q readback or host upload for device inputs.
 `metadata()["query_binding"]` reports the current binding source and host payload.
-Device layout and copy operations run in addition to the four retrieval
+Device layout and copy operations run in addition to the retrieval
 programs. Call `synchronize()` to wait for the work to finish.
 
 An ingestion error stays pending across enqueued queries until the next
@@ -369,7 +409,7 @@ not repeat on `close()`. Unobserved errors still propagate from `close()`.
 **Inspection.** `metadata()` returns host-side information such as the index
 configuration and program list without a device readback. With `debug=True`,
 `debug_snapshot()` synchronizes and reads the latest selected token IDs as
-`{"selected_ids": tensor}` with shape `[4, 4, 100]` in KV group, query head,
+`{"selected_ids": tensor}` with shape `[K, G, 100]` in KV group, query head,
 and retrieval rank order. Keep this call outside timed invocations.
 
 **Cleanup.** `close()` waits for pending work and releases the instance's
@@ -389,13 +429,13 @@ class DecodeResult:
     def to_torch(self) -> torch.Tensor: ...
 ```
 
-`device_tensors` returns four native output tensors, one per KV group. Each
-has shape `[1, 32, 4, D]`. For a query head with group-local index `h`,
-its result is at `tensor[0, h, h]`. The other 31 rows for that head are
-zero-filled. The four groups remain separate on the device.
+`device_tensors` returns K native output tensors, one per KV group. Each
+has shape `[J, 32, 4, D]`. For group-local query index `h`, compute
+`block, lane = divmod(h, 4)`. Its result is at `tensor[block, lane, lane]`.
+All other rows and inactive lanes are zero-filled.
 
 `to_torch()` waits for execution and reads the head diagonals into a CPU BF16
-tensor of shape `[1, 1, 16, D]`. The CPU tensor can be kept independently.
+tensor of shape `[1, 1, H, D]`. The CPU tensor can be kept independently.
 The device outputs borrow reusable storage and remain valid only until the
 next run or close. Read back or copy the output before then if needed.
 
@@ -404,7 +444,7 @@ next run or close. Read back or copy the output before then if needed.
 `SeoulKV4IndexBuilder(device=..., sink=128, local=256, nprobe=256,
 lam=0.0625, seed=0)` borrows an open 110-worker Blackhole MeshDevice.
 Enable the TTNN program cache. Supply interleaved row-major or tiled device
-BF16 K/V with shape `[4, T, D]`. Keep T, D and the device fixed. The usual
+BF16 K/V with shape `[K, T, D]`. Keep K, T, D and the device fixed. The usual
 index requirements apply. T must be a multiple of four from 6,400 through
 524,288 and the retrieval region must contain at least 2,048 tokens for
 Stage 1.5. The reusable workspace supports up to 131,072 retrieval tokens
@@ -420,9 +460,9 @@ limits.
    contiguous trace space when opening the mesh. With no capture the same
    programs are enqueued individually. This path ignores `SKV4_LEAF_TRACE`.
 3. Each subsequent `builder.build(k, v)` stages new inputs at fixed device
-   addresses. One trace covers encoding, all four coarse fits, all Leaf
+   addresses. One trace covers encoding, all K coarse fits, all Leaf
    batches, centroid packing, posting construction and status collection.
-   The host reads one 1,088-byte report after execution. The builder copies
+   The host reads one `64 + 256*K` byte report after execution. The builder copies
    only live outputs to independent device tensors, including the actual
    posting page counts. Return values are ordinary `SeoulKV4Index` instances.
    Nonfinite K/V raises `ValueError`. A capacity miss discards the bounded
@@ -449,15 +489,15 @@ to 131,072 retrieval keys for a five-batch schedule. Each batch must be
 nonempty and fit 32 buckets, 220 centroid groups and the temporary
 workspace. Each bucket is limited to 8,192 keys and 2,048 leaves in this
 path. Even a short input can miss placement if its keys concentrate in too
-few buckets. If all four heads fit, the one-shot builder retains the four
+few buckets. If all heads fit, the one-shot builder retains their
 partitions and submits the same program sequence per batch on one ordered
 queue. Otherwise it schedules heads individually, using general eager
 kernels for oversized buckets.
 
 The default minimizes single-build latency. Set `SKV4_LEAF_TRACE=1` to
-reduce CPU time spent on submissions. With four eligible heads and at
+reduce CPU time spent on submissions. With K eligible heads and at
 least 4 MiB of contiguous trace space, the builder runs one batch eagerly,
-captures once and replays the other 19 batches. With insufficient trace
+captures once and replays the remaining `5*K - 1` batches. With insufficient trace
 space it uses the same programs without capture. Each call pays for its
 own capture and upload, which can slightly increase build latency.
 No trace handle or temporary workspace survives the build.
