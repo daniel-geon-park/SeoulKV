@@ -362,6 +362,7 @@ def compute(*, cached=False, select, debug_heads, profile, head_dim=256, live_ma
     return (
         cpp_defines(CB)
         + f"#define SKV4_CODEGEN_READY_KEYS {int(cached)}\n"
+        + f"#define SKV4_CODEGEN_PAIRED {int(cached and select)}\n"
         + semaphore_defines(SEM)
         + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + coarse_defines("compute", select=select, debug_heads=debug_heads)
@@ -731,7 +732,11 @@ inline void coarse_scale_interval(
     }
     const sfpi::vFloat qn = sfpi::dst_reg[168];
     const sfpi::vFloat correction = sfpi::dst_reg[169];
-    // Dst0/Dst1 and Dst2/Dst3 are two consecutive lower/upper pairs.
+    // Two-column matmul leaves adjacent scores in Dst0/1, so emit
+    // all lower bounds first. Scalar matmul interleaves lower/upper.
+#if SKV4_CODEGEN_PAIRED
+    constexpr uint32_t stride = 32, high_offset = 64;
+#endif
     #pragma GCC unroll 2
     for (uint32_t step = 0; step < 2; ++step) {
         if (step == span) break;
@@ -746,11 +751,21 @@ inline void coarse_scale_interval(
             for (uint32_t parity = 0; parity < 2; ++parity) {
                 sfpi::vFloat norm = sfpi::dst_reg[160 + 4 * ((row + step) & 1u) + 2 * face + parity];
                 sfpi::vFloat margin = qn * norm;
+#if SKV4_CODEGEN_PAIRED
+                const uint32_t offset = stride * step + face * 8 + parity;
+                sfpi::vFloat centered = sfpi::dst_reg[offset] * 2.0f - correction;
+#else
                 sfpi::vFloat centered =
                     sfpi::dst_reg[64 * step + face * 8 + parity] * 2.0f - correction;
+#endif
                 sfpi::vFloat value = centered * scale;
+#if SKV4_CODEGEN_PAIRED
+                sfpi::dst_reg[offset] = value - margin;
+                sfpi::dst_reg[offset + high_offset] = value + margin;
+#else
                 sfpi::dst_reg[64 * step + face * 8 + parity] = value - margin;
                 sfpi::dst_reg[64 * step + 32 + face * 8 + parity] = value + margin;
+#endif
             }
         }
     }
@@ -762,8 +777,14 @@ inline void coarse_scale_interval(
 // Only one tile row is emitted per call, so the chunk offset is independent
 // of pitch. Match the BF16 row stride to this worker without specializing
 // and redistributing a different kernel binary for each shard length.
+#if SKV4_CODEGEN_PAIRED
+template <uint32_t width>
+inline void init_interval_pack(uint32_t row_elements) {
+    pack_untilize_dest_init<width, width>(SKV4_CB_LOWER_INTERVALS);
+#else
 inline void init_interval_pack(uint32_t row_elements) {
     pack_untilize_dest_init<1, 1>(SKV4_CB_LOWER_INTERVALS);
+#endif
     PACK({
         // One block row per call. The four PACK rows advance by
         // Align each head to a full raw tile for the packed comparison.
@@ -885,9 +906,17 @@ void kernel_main() {
                     copy_tile(SKV4_CB_NORMS, first / 24, 4);
                     // Matrix maps Q -> SrcB, K -> SrcA, unlike tile-copy.
                     reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
+#if SKV4_CODEGEN_PAIRED
+                    matmul_block_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1,2,1,SKV4_TILES);
+#else
                     matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
+#endif
 #if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_PAIRED
+                    if(count>1) init_interval_pack<2>(mask_tiles * SKV4_MASK_SCORES);
+#else
                     init_interval_pack(mask_tiles * SKV4_MASK_SCORES);
+#endif
 #else
                     pack_reconfig_data_format(SKV4_CB_LOWER_SCORE_TILES);
                     pack_init(SKV4_CB_LOWER_SCORE_TILES);
@@ -919,8 +948,13 @@ void kernel_main() {
                             MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                                 DST_ACCUM_MODE,clear_score,0,VectorMode::None));
                             if (span == 2)
+#if SKV4_CODEGEN_PAIRED
+                                MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
+                                    DST_ACCUM_MODE,clear_score,1,VectorMode::None));
+#else
                                 MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,
                                     DST_ACCUM_MODE,clear_score,2,VectorMode::None));
+#endif
                             reconfig_full_operand<SrcOrder::Reverse>(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
                         }
 #if SKV4_CODEGEN_SELECT
@@ -928,10 +962,38 @@ void kernel_main() {
                         uint32_t tp_CO_C_MATMUL=skv_tick();
 #endif
 #endif
+#if SKV4_CODEGEN_PAIRED
+                        if(span==2) {
+                            // Blackhole v0.77 SEC0: A is the transposed BFP4
+                            // key, and TILE_SIZE_A advances the second column
+                            // in units of 16 bytes. Leave base offsets alone.
+                            if(local==0) {
+                                UNPACK({
+                                    TT_SETDMAREG(0, LOWER_HALFWORD(SKV4_TILES*(576/16)),
+                                                 0, LO_16(p_gpr_unpack::TILE_SIZE_A));
+                                });
+                            }
+                            for(uint32_t kt=0;kt<SKV4_TILES;++kt)
+                                matmul_block(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0,1,2,1,SKV4_TILES);
+                            // Restore the native page stride before an odd
+                            // tail, the next batch or the K512 sort.
+                            if(local+3>=count) {
+                                UNPACK({
+                                    TT_SETDMAREG(0, LOWER_HALFWORD(576/16),
+                                                 0, LO_16(p_gpr_unpack::TILE_SIZE_A));
+                                });
+                            }
+                        } else {
+                            matmul_init(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,1);
+                            for(uint32_t kt=0;kt<SKV4_TILES;++kt)
+                                matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
+                        }
+#else
                         for(uint32_t kt=0;kt<SKV4_TILES;++kt) matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,kt,0);
                         if (span == 2)
                             for(uint32_t kt=0;kt<SKV4_TILES;++kt)
                                 matmul_tiles(SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS,kt,SKV4_TILES+kt,2);
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
                         skv_sum_CO_C_MATMUL+=skv_tick()-tp_CO_C_MATMUL;
@@ -950,12 +1012,24 @@ void kernel_main() {
 #endif
                         tile_regs_commit(); tile_regs_wait();
 #if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_PAIRED
+                        if(span==2) {
+                            pack_untilize_dest<2, 2>(SKV4_CB_LOWER_INTERVALS, 1, chunk/2, 0);
+                            pack_untilize_dest<2, 2>(SKV4_CB_UPPER_INTERVALS, 1, chunk/2, 2);
+                        } else {
+                            // Never emit the unused column into the mask tail.
+                            init_interval_pack<1>(mask_tiles * SKV4_MASK_SCORES);
+                            pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk, 0);
+                            pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk, 2);
+                        }
+#else
                         pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk, 0);
                         pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk, 1);
                         if (span == 2) {
                             pack_untilize_dest<1, 1>(SKV4_CB_LOWER_INTERVALS, 1, chunk+1, 2);
                             pack_untilize_dest<1, 1>(SKV4_CB_UPPER_INTERVALS, 1, chunk+1, 3);
                         }
+#endif
                         release_interval(local+span==count);
 #else
                         pack_tile(0,SKV4_CB_LOWER_SCORE_TILES);
