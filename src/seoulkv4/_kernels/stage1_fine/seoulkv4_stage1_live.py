@@ -83,7 +83,12 @@ def _selected_clusters(tt, fine_state):
         raise RuntimeError(f"Fine status={status}")
     if not 0 <= count <= packet.numel() - 16:
         raise RuntimeError(f"invalid Fine cluster count={count}")
-    return packet[16 : 16 + count].clone()
+    ids = packet[16 : 16 + count].clone()
+    if fine_state.get("direct_cids"):
+        if torch.any(ids >= fine_state["cell"]["ncentroids"]):
+            raise RuntimeError("invalid Fine cluster in direct packet")
+        ids = ids.unique(sorted=True)
+    return ids
 
 
 def _read_handoff(tt, cells, coarse_states, fine_states, args):
@@ -197,6 +202,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         external_queries=prepared_query["fine"],
         capture_scores=False,
         partitions=partitions,
+        direct_cids=layout.requires_tile_join,
         static_buffers=[static_buffers["fine"][job.kv] for job in tasks],
         scratch_in_dram=getattr(args, "append_enabled", False),
     )

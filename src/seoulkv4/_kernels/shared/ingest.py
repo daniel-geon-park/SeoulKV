@@ -1,7 +1,7 @@
 """Join resident Fine lists in global CID order before the first key read."""
 
 from seoulkv4._build.dm import dataflow_program, allocate
-from seoulkv4._heads import SLOTS
+from seoulkv4._heads import SLOTS, TILE_ROWS
 from seoulkv4._kernels.codegen.shared_ingest import (
     TILE_MASK,
     DIRECTORY,
@@ -28,20 +28,20 @@ def build(tt, device, layout, stages, spec, static, output):
     fine = [tensor for stage in stages for tensor in stage["cluster_ids"]]
     checks = [stage["query_prepare"]["status"] for stage in stages]
     width = 16 * (1 + (max(c.ncentroids for c in spec.cells) + 511) // 512)
-    masks = allocate(tt, device, len(fine), width, tt.uint32)
+    masks = allocate(tt, device, len(fine) * TILE_ROWS, width, tt.uint32)
     mask_bytes = width * 4
-    # Convert each independent Fine packet once. Its mask and validation
-    # status are then immutable throughout the posting pass.
+    # Split each packet into independent page ranges. The directory
+    # combines their masks before any posting or mate is examined.
     handles, desc = dataflow_program(
         tt,
         device,
         TILE_MASK,
         dict(fine=fine[0], errors=checks[0], masks=masks),
         pages=dict(fine=64, errors=64, masks=mask_bytes),
-        scalars=dict(mask_bytes=mask_bytes),
+        scalars=dict(mask_bytes=mask_bytes, slices=TILE_ROWS),
         jobs=[
             dict(
-                tile=i,
+                tile=i * TILE_ROWS + lane,
                 slot=i % SLOTS,
                 nc=spec.cells[job.kv].ncentroids,
                 fine_pages=fine[i].shape[0],
@@ -49,6 +49,7 @@ def build(tt, device, layout, stages, spec, static, output):
                 check=checks[i // SLOTS].buffer_address(),
             )
             for i, job in enumerate(layout.tiles)
+            for lane in range(TILE_ROWS)
         ],
         scratch=mask_bytes + max(t.shape[0] for t in fine) * 64,
     )
@@ -63,14 +64,16 @@ def build(tt, device, layout, stages, spec, static, output):
         dict(masks=masks, directory=directory),
         pages=dict(masks=mask_bytes, directory=128),
         scalars=dict(
-            blocks=layout.blocks, directory_pages=pages_per_kv, workers=shards
+            blocks=layout.blocks * TILE_ROWS,
+            directory_pages=pages_per_kv,
+            workers=shards,
         ),
         jobs=[
             dict(kv=kv, nc=cell.ncentroids, lane=lane)
             for kv, cell in enumerate(spec.cells)
             for lane in range(shards)
         ],
-        scratch=128 * (layout.blocks + 1),
+        scratch=128 * (layout.blocks * TILE_ROWS + 1),
     )
     for kv, (cell, posting) in enumerate(
         zip(spec.cells, static["postings"], strict=True)

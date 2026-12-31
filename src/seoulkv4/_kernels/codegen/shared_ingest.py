@@ -14,16 +14,37 @@ TILE_MASK = r"""
     auto packet=reinterpret_cast<Words>(tmp);
     auto bitmap=meta+16;
     noc_async_read(status.get_noc_addr(slot),base,64);
-    for(uint32_t i=0;i<nf;++i) noc_async_read(list.get_noc_addr(i),tmp+i*64,64);
-    for(uint32_t w=0;w<(nc+31)/32;++w) bitmap[w]=0;
+    constexpr uint32_t SLICES=get_compile_time_arg_val(BUILD_CT_SLICES);
+    const uint32_t slice=tile%SLICES;
+    const uint32_t first=(nf-1)*slice/SLICES, last=(nf-1)*(slice+1)/SLICES;
+    noc_async_read(list.get_noc_addr(0),tmp,64);
+    for(uint32_t i=first;i<last;++i)
+        noc_async_read(list.get_noc_addr(i+1),tmp+(i-first+1)*64,64);
+    // Clear complete destination pages, including the last partial word.
+    // These reads can overlap the incoming Fine lists and query status.
+    for(uint32_t off=64;off<BYTES;off+=MEM_ZEROS_SIZE) {
+        const uint32_t span=BYTES-off<MEM_ZEROS_SIZE ? BYTES-off : MEM_ZEROS_SIZE;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE),base+off,span);
+    }
     noc_async_read_barrier();
-    const uint32_t n=packet[0];
+    const uint32_t total=packet[0];
     uint32_t error=meta[1];
-    if(packet[1] || n>(nf-1)*16) error|=1;
-    else for(uint32_t i=0;i<n;++i) {
-        const uint32_t cid=packet[16+i];
-        if(cid>=nc) { error|=2; continue; }
-        bitmap[cid>>5]|=1u<<(cid&31u);
+    if(packet[1] || total>(nf-1)*16) error|=1;
+    else if(total>first*16) {
+        const uint32_t n=(total<last*16 ? total : last*16)-first*16;
+        auto mark=[&](uint32_t cid) {
+            if(cid>=nc) { error|=2; return; }
+            bitmap[cid>>5]|=1u<<(cid&31u);
+        };
+        uint32_t i=0;
+        for(;i+8<=n;i+=8) {
+            uint32_t ids[8];
+            #pragma GCC unroll 8
+            for(uint32_t j=0;j<8;++j) ids[j]=packet[16+i+j];
+            #pragma GCC unroll 8
+            for(uint32_t j=0;j<8;++j) mark(ids[j]);
+        }
+        for(;i<n;++i) mark(packet[16+i]);
     }
     meta[1]=error;
     noc_async_write(base,masks.get_noc_addr(tile),BYTES);
@@ -46,16 +67,20 @@ DIRECTORY = r"""
     auto status=reinterpret_cast<Words>(base);
     auto masks_in=reinterpret_cast<Words>(input);
     auto result=reinterpret_cast<Words>(data);
-    for(uint32_t b=0;b<BLOCKS;++b)
+    // Every posting worker checks every live directory page. Spread
+    // the validation words over the first pages, exactly once in total.
+    const uint32_t live=(nc+511)/512;
+    if(lane>=live) return;
+    const uint32_t readers=live<WORKERS ? live : WORKERS;
+    for(uint32_t b=lane;b<BLOCKS;b+=readers)
         noc_async_read(masks.get_noc_addr(kv*BLOCKS+b),base+b*64,64);
-    noc_async_read_barrier();
-    uint32_t error=0;
-    for(uint32_t b=0;b<BLOCKS;++b) error|=status[b*16+1];
-    for(uint32_t page=lane;page<(nc+511)/512;page+=WORKERS) {
+    for(uint32_t page=lane;page<live;page+=WORKERS) {
         for(uint32_t b=0;b<BLOCKS;++b)
             noc_async_read(masks.get_noc_addr(kv*BLOCKS+b)+(page+1)*64,input+b*64,64);
         noc_async_read_barrier();
-        uint32_t count=0;
+        uint32_t error=0, count=0;
+        if(page==lane)
+            for(uint32_t b=lane;b<BLOCKS;b+=readers) error|=status[b*16+1];
         for(uint32_t w=0;w<16;++w) {
             uint32_t bits=0;
             if(page*512+w*32<nc) {

@@ -568,6 +568,7 @@ def prepare(
     direct_rows=False,
     score_capacity=None,
     partitions=0,
+    direct_cids=False,
 ):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
@@ -611,7 +612,9 @@ def prepare(
     chunks = max(math.ceil(width / 512) for _, width in cohorts)
     if partitions:
         if not direct_rows or not 1 <= partitions <= len(cohorts):
-            raise ValueError("Fine selection split must fit every physical cohort group")
+            raise ValueError(
+                "Fine selection split must fit every physical cohort group"
+            )
         # 32-key tiles are divided at floor(i * tiles / partitions).
         # The busiest selector needs ceil(tiles / partitions) whole tiles.
         chunks = math.ceil(n / (partitions * 512))
@@ -626,7 +629,8 @@ def prepare(
     control_off = math.ceil((list_off + (max_owner_keys + 16) * 4) / 64) * 64
     offsets_off = control_off + 4 * 64
     header_off = offsets_off + 64
-    union_bytes = header_off + 64
+    # Tile joins map each Top-P directly through the compact Coarse tags.
+    union_bytes = (n + p) * 4 + 64 if direct_cids else header_off + 64
     specs = [
         (CB.LOCAL_SCORE_TILES, tt.bfloat16, 2048, chunks),
         (CB.FRONTIER_VALUES, tt.uint32, 4096, 1),

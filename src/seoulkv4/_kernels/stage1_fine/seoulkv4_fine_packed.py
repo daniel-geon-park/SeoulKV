@@ -36,6 +36,7 @@ def sources(
     direct_rows=False,
     score_workers=HOME,
     partitions=0,
+    direct_cids=False,
     live_mask=15,
 ):
     """Generate all roles from their explicit input and selection contract."""
@@ -71,9 +72,14 @@ def sources(
         direct_rows=direct_rows,
     )
     return (
-        fine.reader(**options, score_workers=score_workers, partitions=partitions),
+        fine.reader(
+            **options,
+            score_workers=score_workers,
+            partitions=partitions,
+            direct_cids=direct_cids,
+        ),
         fine.compute(**options),
-        fine.writer(**options, live_mask=live_mask),
+        fine.writer(**options, live_mask=live_mask, direct_cids=direct_cids),
     )
 
 
@@ -338,6 +344,7 @@ def build(
     slot=None,
     routes=None,
     partitions=0,
+    direct_cids=False,
 ):
     """Contiguous32-key worker shards. Decode exports are diagnostic only."""
     direct_rows = not capture_scores
@@ -345,6 +352,8 @@ def build(
         select and score and dynamic_external and shared_upper is not None
     ):
         raise ValueError("direct head rows require live dual-reader Fine selection")
+    if direct_cids and (not direct_rows or cell.get("live_mask", 15) != 15):
+        raise ValueError("direct CIDs need a full live tile and direct rows")
     native = static_buffers is not None and dynamic_external
     if native:
         if (
@@ -601,6 +610,7 @@ def build(
             direct_rows=direct_rows,
             score_capacity=max_local,
             partitions=partitions,
+            direct_cids=direct_cids,
         )
         cbs.extend(selection["cbs"])
         semaphores = selection["semaphores"]
@@ -618,6 +628,7 @@ def build(
         head_dim=plan.dim,
         score_workers=routes.workers if direct_rows else HOME,
         partitions=partitions,
+        direct_cids=direct_cids,
         live_mask=cell.get("live_mask", 15),
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
@@ -749,6 +760,7 @@ def build(
         scores=output,
         heads=None if selection is None else selection["heads"],
         heads_are_positions=selection is not None,
+        direct_cids=direct_cids,
         tt=tt,
         cell=cell,
         decoded=None,
@@ -782,6 +794,7 @@ def build_all(
     scratch_in_dram=False,
     capture_scores=True,
     partitions=0,
+    direct_cids=False,
 ):
     """Single-program, disjoint-cell scorer/decoder correctness checkpoint."""
     if len(cells) != len(groups):
@@ -830,6 +843,7 @@ def build_all(
             slot=index,
             routes=routes,
             partitions=partitions,
+            direct_cids=direct_cids,
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]

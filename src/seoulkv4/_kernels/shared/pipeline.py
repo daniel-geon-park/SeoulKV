@@ -183,7 +183,7 @@ def metadata(state):
             name.startswith(("cluster_", "stage15_")) for name in shared["names"]
         ),
         "stage15_cluster_ingest": {
-            "owner": f"one mask per tile and {ingest.POSTING_WORKERS // layout.n_kv_heads} posting workers per KV head",
+            "owner": f"one mask per query row and {ingest.POSTING_WORKERS // layout.n_kv_heads} posting workers per KV head",
             "program_count": 4,
             "dedup": "union of selected CIDs in global posting order",
         },

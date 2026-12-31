@@ -28,6 +28,7 @@ def reader(
     head_dim=256,
     score_workers=HOME,
     partitions=0,
+    direct_cids=False,
 ):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if external_tags and (not select):
@@ -53,6 +54,7 @@ def reader(
         raise ValueError("cleanup clocks require the selector")
     return (
         f"#define SKV4_CODEGEN_DIRECT_ROWS {int(direct_rows)}\n"
+        f"#define SKV4_CODEGEN_DIRECT_CIDS {int(direct_cids)}\n"
         f"#define SKV4_CODEGEN_PARTITIONS {partitions}\n"
         f"#define SKV4_FINE_BLOCK_ROWS {FINE_BLOCK_ROWS}\n"
         + kernel_layout(head_dim)
@@ -1218,6 +1220,7 @@ void kernel_main() {
     }
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_DIRECT_ROWS
+#if !SKV4_CODEGEN_DIRECT_CIDS
     if (!cohort) {
         // Upper-plane handshakes have drained. BRISC now lends the
         // second half of the frontier and the unused bitmap inbox.
@@ -1274,6 +1277,7 @@ void kernel_main() {
         __sync_synchronize();
         cb_push_back(SKV4_CB_UPPER_JOB, 1);
     }
+#endif
 #endif
     }
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -1941,6 +1945,7 @@ void kernel_main() {
 def writer(
     *,
     live_mask=15,
+    direct_cids=False,
     select,
     shared_upper,
     external_tags,
@@ -1977,6 +1982,7 @@ def writer(
         + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
+        + f"#define SKV4_CODEGEN_DIRECT_CIDS {int(direct_cids)}\n"
         + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_CODEGEN_PADDED_ROWS {int(live_mask != 15)}\n"
         + fine_defines(
@@ -2109,8 +2115,10 @@ void kernel_main() {
 #endif
     const uint32_t cohort = get_arg_val<uint32_t>(SKV4_ARG_RT_COHORT);
     const uint32_t head = get_arg_val<uint32_t>(SKV4_ARG_RT_HEAD);
+#if !SKV4_CODEGEN_DIRECT_CIDS
     const uint32_t root_x = get_arg_val<uint32_t>(SKV4_ARG_RT_ROOT_X);
     const uint32_t root_y = get_arg_val<uint32_t>(SKV4_ARG_RT_ROOT_Y);
+#endif
     const uint32_t parent_x = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_X);
     const uint32_t parent_y = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_Y);
     const uint32_t parent_level = get_arg_val<uint32_t>(SKV4_ARG_RT_PARENT_LEVEL);
@@ -2124,7 +2132,9 @@ void kernel_main() {
     const uint32_t FIRST_CHUNK = route[2], END_CHUNK = route[3], TOTAL_CHUNKS = route[4];
     const uint32_t WORKER = route[5], WORKERS = route[6], groups = route[7];
     const uint32_t score_slot = route[8];
+#if !SKV4_CODEGEN_DIRECT_CIDS
     const uint32_t union_xy_base = SKV4_ARG_RT_SCORE_XY + route[9] * 14;
+#endif
     cb_pop_front(SKV4_CB_SCORE_ROUTE, 1);
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_UPPER+score_slot), 16 * SKV4_DIM);
     const uint32_t N = (END_CHUNK - FIRST_CHUNK) * 32;
@@ -2435,6 +2445,20 @@ void kernel_main() {
 #endif
 #endif
 #if SKV4_CODEGEN_SELECT
+#if SKV4_CODEGEN_DIRECT_CIDS
+    // Read the immutable remap from our selector (not the scoring slot)
+    // while the local SFPU and the cohort tree finish the Top-P.
+    const uint32_t table = get_write_ptr(SKV4_CB_UNION_SCRATCH);
+    if (!cohort) {
+        for (uint32_t offset=0; offset<TOTAL*4;) {
+            const uint32_t src=remap_base*4+offset;
+            const uint32_t tail=4096-src%4096;
+            const uint32_t bytes=TOTAL*4-offset<tail ? TOTAL*4-offset : tail;
+            noc_async_read(tags.get_noc_addr(src/4096)+src%4096,table+offset,bytes);
+            offset+=bytes;
+        }
+    }
+#endif
     cb_wait_front(SKV4_CB_FRONTIER_VALUES, 1);
     if (cohort) {
         // One bulk packet carries the native fused K512 frontier. The low
@@ -2457,6 +2481,50 @@ void kernel_main() {
 #if SKV4_PROFILE_PACKED_CLOCKS
     } // FINE_FRONTIER_WAIT_SEND
 #endif
+#if SKV4_CODEGEN_DIRECT_CIDS
+    // The downstream KV bitmap deduplicates all tiles, including repeats
+    // within this tile. Each root writes one disjoint P-entry row.
+    if (!cohort) {
+        static_assert(P%16==0 && P<=512 && OUT>=16+4*P);
+        using Words = volatile tt_l1_ptr uint32_t*;
+        const auto native=reinterpret_cast<Words>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
+        const auto tags_in=reinterpret_cast<Words>(table);
+        auto positions=reinterpret_cast<Words>(scratch);
+        const uint32_t dest=table+MAX_TOTAL*4;
+        auto cids=reinterpret_cast<Words>(dest);
+        noc_async_read_barrier();
+        for(uint32_t first=0;first<P;first+=8) {
+            const uint32_t lane=(first/32)+(first%32)*16;
+            uint32_t pos[8], entry[8];
+            #pragma GCC unroll 8
+            for(uint32_t j=0;j<8;++j) pos[j]=native[lane+16*j]&65535u;
+            #pragma GCC unroll 8
+            for(uint32_t j=0;j<8;++j) {
+                positions[first+j]=pos[j];
+                entry[j]=pos[j]<LIVE ? tags_in[pos[j]] : 0;
+            }
+            // Invalid positions and ineligible heads must still poison the
+            // downstream status, even when another Q selected the same CID.
+            #pragma GCC unroll 8
+            for(uint32_t j=0;j<8;++j)
+                cids[first+j]=(entry[j]&(1u<<(28+head))) ? entry[j]&0xfffffff : 0xffffffffu;
+        }
+        cb_pop_front(SKV4_CB_FRONTIER_VALUES,1);
+        if (!head) {
+            auto header=cids+P;
+            for(uint32_t i=0;i<16;++i) header[i]=0;
+            header[0]=4*P;
+            __sync_synchronize();
+            noc_async_write(dest+P*4,output.get_noc_addr(0),64);
+        }
+        noc_async_write(scratch,heads.get_noc_addr(head),P*4);
+        for(uint32_t i=0;i<P/16;++i)
+            noc_async_write(dest+64*i,output.get_noc_addr(1+head*(P/16)+i),64);
+        noc_async_write_barrier();
+    }
+    for(uint32_t sem=SKV4_SEM_COHORT_SCORES_READY;sem<=SKV4_SEM_UNION_OFFSETS_READY;++sem)
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),0);
+#else
 #if SKV4_CODEGEN_DIRECT_ROWS
     const uint32_t selectors = get_arg_val<uint32_t>(SKV4_ARG_RT_WORKERS);
     const uint32_t owners = selectors >= 16 ? 16 : (selectors >= 8 ? 8 : 4);
@@ -2848,6 +2916,7 @@ void kernel_main() {
 #endif
 #endif
     /*@FN_DU_EXPORT_E*/
+#endif
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_DUAL_RISC
