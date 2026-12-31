@@ -3,7 +3,7 @@
 from seoulkv4._build.dm import dataflow_program
 from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS
 from seoulkv4._kernels.codegen.shared_rank import PREFIX_MARK
-from seoulkv4._kernels.shared.pools import program
+from seoulkv4._kernels.shared.pools import program, score_pages
 
 # The sort sees a positive, normal FP32 bit pattern. Each key has 16
 # comparison bits and 14 bits for a complemented position within a slab.
@@ -133,7 +133,7 @@ void kernel_main() {
 
 TRANSFER = (
     r"""
-    constexpr uint32_t K=SKV4_CODEGEN_RUN, PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t K=SKV4_CODEGEN_RUN;
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_HEAD);
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
@@ -202,8 +202,8 @@ TRANSFER = (
             cb_reserve_back(input,1);
             const uint32_t addr=get_write_ptr(input);
             const uint32_t live=n-chunk*K<K ? n-chunk*K : K;
-            for(uint32_t i=0;i<live;i+=32)
-                noc_async_read(scores.get_noc_addr(source*PAGES+(chunk*K+i)/32),addr+i*2,64);
+            constexpr uint32_t score_stride=get_compile_time_arg_val(BUILD_CT_SCORE_STRIDE);
+            noc_async_read(scores.get_noc_addr(source*score_stride+chunk),addr,((live+31)/32)*64);
             noc_async_read_barrier();
             if(live<K) {
                 // 0xffff has the smallest ordered key. Its larger source
@@ -240,6 +240,7 @@ TRANSFER = (
 #endif
 #endif
 #if BUILD_SCRATCH != 0 || SKV4_CODEGEN_FINAL
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
     static_assert(KEEP<=K);
     const uint32_t used=n<KEEP ? n : KEEP;
@@ -450,12 +451,12 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
     final = scores.bits == 8
     # Keep the complete Stage 1.5 physical frontier. Both later cutoffs
     # fit within a single K512 run per slab, including all ties by position.
-    run = 2048 if masks is not None else 512
+    stride, run = score_pages(scores.bits, pool.stride)
     define = f"#define SKV4_CODEGEN_RUN {run}\n"
     define += f"#define SKV4_CODEGEN_ASSISTS {assists}\n#define SKV4_CODEGEN_SHARING {sharing}\n"
     keep = 2048 if masks is not None else 100 if final else result.shape[-1]
     tensors = dict(counts=pool.counts, scores=scores.rows)
-    pages = dict(counts=64, scores=64)
+    pages = dict(counts=64, scores=run * 2)
     if result is not None:
         tensors["result"] = result
         pages["result"] = keep * 4
@@ -487,7 +488,7 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
             f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
             f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
         ),
-        scalars=dict(pages=pool.pages, prefix=prefix, keep=keep),
+        scalars=dict(pages=pool.pages, prefix=prefix, keep=keep, score_stride=stride),
         jobs=heads,
         writer_jobs=heads,
         scratch=scratch,

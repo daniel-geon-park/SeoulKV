@@ -182,8 +182,12 @@ TRANSFER = r"""
         const uint32_t chunk=start+step-ahead;
         cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
+        constexpr uint32_t PER_RUN=get_compile_time_arg_val(BUILD_CT_SCORE_CHUNKS);
+        constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_SCORE_STRIDE);
+        const uint32_t first_page=tile*4*STRIDE+chunk/PER_RUN;
+        const uint32_t offset_in_run=chunk%PER_RUN*64;
         for(uint32_t h=0;h<HEADS;++h)
-            noc_async_write(src+h*64,scores.get_noc_addr((tile*4+h)*PAGES+chunk),64);
+            noc_async_write(src+h*64,scores.get_noc_addr(first_page+h*STRIDE)+offset_in_run,64);
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
         // Each 16-row face pair still belongs to one Stage II gather.

@@ -22,6 +22,14 @@ class Pool:
         return self.stride // ROWS
 
 
+def score_pages(bits, tokens):
+    """Page count per query and BF16 values per page for an SFPU run."""
+    if bits not in (2, 4, 8):
+        raise ValueError("expected a two, four or eight bit key")
+    run = 2048 if bits == 2 else 512
+    return ((tokens + run - 1) // run) | 1, run
+
+
 def allocate_pool(tt, device, layout, capacity, *, positions=False):
     stride = (capacity + ROWS - 1) // ROWS * ROWS
     pages = layout.n_kv_heads * (stride // ROWS)

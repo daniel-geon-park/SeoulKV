@@ -1,5 +1,7 @@
 """Compile a single queue of producers and consumers for multi-tile KV groups."""
 
+from math import prod
+
 from seoulkv4._kernels.shared import attention, ingest, pools, rank, score
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import launch_descriptor
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
@@ -194,7 +196,9 @@ def metadata(state):
         "stage2_score_dtype": "BF16",
         "stage2_intermediate_scores": "FP32 partials in GDDR",
         "stage2_partial_bytes": layout.n_heads * inputs[4].stride * 4,
-        "score_bytes": layout.n_heads * sum(p.stride for p in inputs.values()) * 2,
+        "score_bytes": sum(
+            prod(item.rows.shape) * 2 for item in shared["scores"].values()
+        ),
         "candidate_pool_scope": "KV-wide across all Q tiles and waves",
         "attention_overlap": state["selector"]["attention_overlap"],
         "topk": state["topk"],

@@ -7,7 +7,7 @@ from typing import Any
 from seoulkv4._build.dm import allocate, dataflow_program
 from seoulkv4._heads import SLOTS, TILE_ROWS
 from seoulkv4._kernels.codegen.shared_score import sources
-from seoulkv4._kernels.shared.pools import ROWS, program
+from seoulkv4._kernels.shared.pools import ROWS, program, score_pages
 
 
 @unique
@@ -32,11 +32,12 @@ class Scores:
 
 
 def buffers(tt, device, layout, pool, bits):
-    if bits not in (2, 4, 8):
-        raise ValueError("expected a two, four or eight bit key")
     tiles = len(layout.tiles)
     fold = min(layout.blocks, SLOTS)
-    rows = allocate(tt, device, tiles * TILE_ROWS * pool.pages, ROWS, tt.bfloat16)
+    # The rank reader consumes a complete BF16 run in one transaction.
+    # An odd page stride distributes simultaneous heads over DRAM banks.
+    stride, run = score_pages(bits, pool.stride)
+    rows = allocate(tt, device, tiles * TILE_ROWS * stride, run, tt.bfloat16)
     partial = (
         allocate(
             tt, device, tiles // fold * pool.pages, ROWS * TILE_ROWS * fold, tt.uint32
@@ -88,7 +89,7 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     inputs = dict(
         counts=pool.counts, ids=pool.ids, query=queries[0], scores=scores.rows
     )
-    pages = dict(counts=64, ids=ROWS * 4, query=2048, scores=ROWS * 2)
+    pages = dict(counts=64, ids=ROWS * 4, query=2048, scores=scores.rows.shape[-1] * 2)
     prefixes = [static["postings"][job.kv]["token_rows"] for _, _, job in tasks]
     if bits < 8:
         # Same interleaved format in all slots. The actual prefix base and
@@ -137,6 +138,8 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
         pages=pages,
         scalars=dict(
             pages=pool.pages,
+            score_stride=score_pages(bits, pool.stride)[0],
+            score_chunks=scores.rows.shape[-1] // ROWS,
             workers=workers,
             context=spec.cells[0].context,
             cache=0 if inherited is None else inherited.pages,
