@@ -406,13 +406,7 @@ def build_all(
         )
         for index, (cell, group) in enumerate(zip(cells, groups))
     ]
-    launches = _merge_launch_groups(tt, [state["launch_groups"] for state in states])
-    cbs, semaphores = consolidate(tt, states, groups)
-    descriptor = tt.ProgramDescriptor(
-        kernels=_descriptors(tt, launches),
-        cbs=cbs,
-        semaphores=semaphores,
-    )
+    descriptor = launch_descriptor(tt, states)
     io = [tensor for state in states for tensor in state["io"]]
 
     def run():
@@ -426,3 +420,16 @@ def build_all(
         workers=sum(state["workers"] for state in states),
         program_count=1,
     )
+
+
+def launch_descriptor(tt, states):
+    """Share launch handles and matching CB prefixes across all active slots."""
+    groups = [[coord for coord, _, _ in state["shards"]] for state in states]
+    launches = _merge_launch_groups(tt, [state["launch_groups"] for state in states])
+    cbs, semaphores = consolidate(tt, states, groups)
+    descriptor = tt.ProgramDescriptor(
+        kernels=_descriptors(tt, launches),
+        cbs=cbs,
+        semaphores=semaphores,
+    )
+    return descriptor

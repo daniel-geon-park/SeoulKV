@@ -93,6 +93,7 @@ def build(
     lambdas,
     *,
     profile=False,
+    writers=abi.WRITERS_PER_GROUP,
     core_points=None,
     consumer_groups=None,
     consumer_ready_semaphore=0,
@@ -167,7 +168,8 @@ def build(
     matrix = allocate((1, slots, 64, 256), tiled=True)
     compact = allocate((1, 1, slots * TILE_ROWS, head_dim))
     grid = device.compute_with_storage_grid_size()
-    writer_count = slots * abi.WRITERS_PER_GROUP
+    writer_count = slots * writers
+    scratch_bytes = 5 * abi.packet_bytes(writers) + 64
     points = (
         [(x, y) for y in range(grid.y) for x in range(grid.x)][:writer_count]
         if core_points is None
@@ -192,6 +194,7 @@ def build(
     sources = {
         role: emit(
             role=role,
+            writers=writers,
             profile=profile,
             page_rows=layout.page_rows,
             coarse_order=plane_order(head_dim),
@@ -220,7 +223,7 @@ def build(
         for index, dtype, page, count, cores in (
             (cb.RAW_QUERY, tt.uint8, 2048, 1, all_cores),
             (cb.PRODUCT_TILES, tt.float32, 4096, plan.tiles, all_cores),
-            (cb.OUTPUT_SCRATCH, tt.uint8, abi.SCRATCH_BYTES, 1, all_cores),
+            (cb.OUTPUT_SCRATCH, tt.uint8, scratch_bytes, 1, all_cores),
             (cb.QUERY_TILES, tt.bfloat16, 2048, plan.tiles, owner_cores),
             (cb.SCALE_TILES, tt.float32, 4096, plan.tiles, owner_cores),
             (cb.NORM_TILE, tt.float32, 4096, 2, owner_cores),
@@ -241,6 +244,8 @@ def build(
             for point in groups[group][1:]
             for coord in (physical[point].x, physical[point].y)
         ]
+        # The launch ABI reserves all peer slots, including when only the owner writes.
+        peers.extend([0] * (2 * (abi.WRITERS_PER_GROUP - writers)))
         lambda_bits = struct.unpack(
             "<I", struct.pack("<f", float(lambdas[tasks[group].kv]))
         )[0]

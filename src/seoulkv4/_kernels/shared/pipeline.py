@@ -1,6 +1,7 @@
 """Compile a single queue of producers and consumers for multi-tile KV groups."""
 
 from seoulkv4._kernels.shared import attention, ingest, pools, rank, score
+from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import launch_descriptor
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
 
 
@@ -26,10 +27,30 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
         names.append(name)
         programs.append(op)
 
-    for wave, stage in enumerate(stages):
-        coarse, fine = stage["programs"]
+    parallel = first["coarse_parallel"]
+    for wave in range(0, len(stages), parallel):
+        batch = stages[wave : wave + parallel]
+        launches = [stage["programs"][0] for stage in batch]
+        coarse = launches[0]
+        if len(launches) > 1:
+            # Disjoint Q producers and Coarse trees keep their own signals.
+            # Fine consumes each wave with all of its original workers.
+            ops = [stage["query_prepare"]["program"] for stage in batch]
+            cells = [cell for stage in batch for cell in stage["coarse"]["states"]]
+            ops.append(launch_descriptor(tt, cells))
+            coarse = pools.program(
+                tt,
+                [v for item in launches for v in item["io"]],
+                tt.ProgramDescriptor(
+                    kernels=[v for op in ops for v in op.kernels],
+                    cbs=[v for op in ops for v in op.cbs],
+                    semaphores=[v for op in ops for v in op.semaphores],
+                ),
+            )
         add(f"query_prepare_coarse_w{wave}", coarse)
-        add(f"fine_w{wave}", fine)
+        for i, stage in enumerate(batch, wave):
+            add(f"fine_w{i}", stage["programs"][1])
+    start = len(programs) if parallel == 1 else 0
 
     # Per-KV input, in order of increasing score precision. Only the final
     # pool needs the position of each token in the preceding FP32 cache.
@@ -102,7 +123,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
     )
     # Stage I has already executed during preparation. Initialize the remainder
     # before capture, without a host read between dependent programs.
-    for op in programs[2 * len(stages) :]:
+    for op in programs[start:]:
         op["run"]()
     tt.synchronize_device(device)
     return {
@@ -151,6 +172,9 @@ def metadata(state):
         "trace_programs": list(shared["names"]),
         "full_chain_program_count": len(shared["programs"]),
         "query_waves": waves,
+        "coarse_launches": sum(
+            x.startswith("query_prepare_coarse_w") for x in shared["names"]
+        ),
         "stage15_candidates": inputs[2].capacity,
         "stage15_page_size": shared["page"],
         "stage15_program_count": sum(

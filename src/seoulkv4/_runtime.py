@@ -320,9 +320,24 @@ def metadata(state):
         from seoulkv4._kernels.shared import pipeline
 
         stages = state["stages"]
+        parallel = stages[0]["coarse_parallel"]
         common["stage1"]["program_count"] = sum(
-            stage["program_count"] for stage in stages
+            name.startswith(("query_prepare_coarse_w", "fine_w"))
+            for name in state["shared"]["names"]
         )
+        # Keep the first-launch placement and expose all per-wave counts
+        # separately. Uneven codebooks can clip different slot groups.
+        common["stage1"]["query_prepare_workers"] = sum(
+            len(stage["query_prepare"]["core_points"]) for stage in stages[:parallel]
+        )
+        common["stage1"]["coarse_worker_groups"] = [
+            size
+            for stage in stages[:parallel]
+            for size in stage["coarse_worker_groups"]
+        ]
+        common["stage1"]["wave_coarse_worker_groups"] = [
+            stage["coarse_worker_groups"] for stage in stages
+        ]
         common["stage1"]["wave_slots"] = [len(stage["tasks"]) for stage in stages]
         common["query_binding"]["derived_query_bytes"] = sum(
             _derived_query_bytes(stage["query_prepare"]) for stage in stages

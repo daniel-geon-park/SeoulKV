@@ -83,7 +83,9 @@ inline void qp_clear(uint32_t dst) {
 """
 
 
-READER = _LOCAL_ZEROS + r"""
+READER = (
+    _LOCAL_ZEROS
+    + r"""
 void kernel_main() {
     QP_BEGIN(R_SETUP)
     constexpr auto qa = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();
@@ -184,6 +186,7 @@ void kernel_main() {
     QP_DUMP(R_SCALE)
 }
 """
+)
 
 COMPUTE = r"""
 #include "api/compute/compute_kernel_api.h"
@@ -332,7 +335,9 @@ void kernel_main() {
 }
 """
 
-WRITER = _LOCAL_ZEROS + r"""
+WRITER = (
+    _LOCAL_ZEROS
+    + r"""
 // Divide finite FP32 by an exact power of two, including gradual underflow.
 inline uint32_t downscale(uint32_t bits, uint32_t shift) {
     const uint32_t exp = (bits >> 23) & 255, sign = bits & 0x80000000u;
@@ -490,14 +495,14 @@ void kernel_main() {
     if (worker == 0) {
         cb_wait_front(SKV4_CB_RAW_QUERY, 1);
         // Raw-only outputs must not depend on later-stage product tiles.
-        for (uint32_t peer = 0; peer < SKV4_QP_WRITERS - 1; ++peer) {
+        for (uint32_t peer = 0; peer+1 < SKV4_QP_WRITERS; ++peer) {
             const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2);
             const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2 + 1);
             noc_async_write(get_read_ptr(SKV4_CB_RAW_QUERY),
                             get_noc_addr(x, y, get_read_ptr(SKV4_CB_RAW_QUERY)), 2048);
         }
         noc_async_write_barrier();
-        for (uint32_t peer = 0; peer < SKV4_QP_WRITERS - 1; ++peer) {
+        for (uint32_t peer = 0; peer+1 < SKV4_QP_WRITERS; ++peer) {
             const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2);
             const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2 + 1);
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SKV4_QP_SEM_RAW_READY)), 1);
@@ -574,14 +579,14 @@ void kernel_main() {
         // All peers own uniformly allocated common CBs. Copy bulk inputs once;
         // readiness is sent only AFTER the write barrier. No helper reads live
         // owner CBs, so owner release needs no delayed acknowledgement.
-        for (uint32_t peer = 0; peer < SKV4_QP_WRITERS - 1; ++peer) {
+        for (uint32_t peer = 0; peer+1 < SKV4_QP_WRITERS; ++peer) {
             const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2);
             const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2 + 1);
             noc_async_write(get_read_ptr(SKV4_CB_PRODUCT_TILES),
                             get_noc_addr(x, y, get_read_ptr(SKV4_CB_PRODUCT_TILES)), SKV4_TILES * 4096);
         }
         noc_async_write_barrier();
-        for (uint32_t peer = 0; peer < SKV4_QP_WRITERS - 1; ++peer) {
+        for (uint32_t peer = 0; peer+1 < SKV4_QP_WRITERS; ++peer) {
             const uint32_t x = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2);
             const uint32_t y = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PEERS + peer * 2 + 1);
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SKV4_QP_SEM_OPERANDS_READY)), 1);
@@ -670,6 +675,7 @@ void kernel_main() {
     QP_DUMP(W_RELEASE)
 }
 """
+)
 
 
 def writer_offsets(coarse_order, fine_order, matrix_order):
@@ -694,45 +700,44 @@ def writer_offsets(coarse_order, fine_order, matrix_order):
     return tables
 
 
-def writer_worklists(tables):
+def writer_worklists(tables, writers=abi.WRITERS_PER_GROUP):
     """Canonical coordinates touching each disjoint output-tile packet."""
+    elements = abi.packet_bytes(writers) // 2
     return [
         tuple(
             c
             for c in range(256)
             if any(
-                tables[name + "_DEST"][c] // abi.PACKET_ELEMENTS == worker
+                tables[name + "_DEST"][c] // elements == worker
                 for name in ("COARSE", "MATRIX")
             )
         )
-        for worker in range(abi.WRITERS_PER_GROUP)
+        for worker in range(writers)
     ]
 
 
-def writer_schedules(tables, head_dim=256):
+def writer_schedules(tables, head_dim=256, writers=abi.WRITERS_PER_GROUP):
     """Pre-resolve ownership, product offsets and packet-local destinations."""
+    elements = abi.packet_bytes(writers) // 2
     schedules = {
-        name: [[] for _ in range(abi.WRITERS_PER_GROUP)]
-        for name in ("BOTH", "COARSE", "MATRIX")
+        name: [[] for _ in range(writers)] for name in ("BOTH", "COARSE", "MATRIX")
     }
-    for worker, coordinates in enumerate(writer_worklists(tables)):
+    for worker, coordinates in enumerate(writer_worklists(tables, writers)):
         for c in coordinates:
             if c >= head_dim:
                 continue
             product = tables["PRODUCT_OFFSET"][c]
             cd, md = tables["COARSE_DEST"][c], tables["MATRIX_DEST"][c]
-            coarse = cd // abi.PACKET_ELEMENTS == worker
-            matrix = md // abi.PACKET_ELEMENTS == worker
+            coarse = cd // elements == worker
+            matrix = md // elements == worker
             if coarse and matrix:
                 schedules["BOTH"][worker].append(
-                    (product, c, cd % abi.PACKET_ELEMENTS, md % abi.PACKET_ELEMENTS)
+                    (product, c, cd % elements, md % elements)
                 )
             elif coarse:
-                schedules["COARSE"][worker].append(
-                    (product, c, cd % abi.PACKET_ELEMENTS)
-                )
+                schedules["COARSE"][worker].append((product, c, cd % elements))
             else:
-                schedules["MATRIX"][worker].append((product, md % abi.PACKET_ELEMENTS))
+                schedules["MATRIX"][worker].append((product, md % elements))
     return schedules
 
 
@@ -746,8 +751,11 @@ def emit(
     head_dim=256,
     upper_order=None,
     page_rows=4,
+    writers=abi.WRITERS_PER_GROUP,
 ):
     """Emit a complete kernel from explicit ABI and static layout tables."""
+    packet = abi.packet_bytes(writers)
+    elements = packet // 2
     rt, ct = {
         "reader": (abi.READER_RT, abi.READER_CT),
         "compute": (None, abi.COMPUTE_CT),
@@ -759,13 +767,13 @@ def emit(
         + "#define SKV4_QP_DIM SKV4_DIM\n"
         + f"#define SKV4_QP_ROWS {page_rows}\n"
         + f"#define SKV4_QP_PROFILE {int(bool(profile))}\n"
-        + f"#define SKV4_QP_SCRATCH_BYTES {abi.SCRATCH_BYTES}\n"
+        + f"#define SKV4_QP_SCRATCH_BYTES {5 * packet + 64}\n"
         + f"#define SKV4_QP_SCALE_FACES {abi.SCALE_FACES_PER_GROUP}\n"
         + f"#define SKV4_QP_SCALE_PAGE_BYTES {SCALE_PAGE_BYTES}\n"
-        + f"#define SKV4_QP_PACKET_BYTES {abi.PACKET_BYTES}\n"
-        + f"#define SKV4_QP_PACKET_ELEMENTS {abi.PACKET_ELEMENTS}\n"
-        + f"#define SKV4_QP_COLUMNS {256 // abi.WRITERS_PER_GROUP}\n"
-        + f"#define SKV4_QP_WRITERS {abi.WRITERS_PER_GROUP}\n"
+        + f"#define SKV4_QP_PACKET_BYTES {packet}\n"
+        + f"#define SKV4_QP_PACKET_ELEMENTS {elements}\n"
+        + f"#define SKV4_QP_COLUMNS {256 // writers}\n"
+        + f"#define SKV4_QP_WRITERS {writers}\n"
         + query_metadata_defines()
         + PROFILE_MACROS
         + cpp_defines(abi.QueryPrepareCB)
@@ -797,7 +805,7 @@ def emit(
         )
         for sem in abi.QueryPrepareSemaphore:
             prefix += f"#define SKV4_QP_SEM_{sem.name} {int(sem)}\n"
-        schedules = writer_schedules(tables, head_dim)
+        schedules = writer_schedules(tables, head_dim, writers)
         for name, fields in (("BOTH", 4), ("COARSE", 3), ("MATRIX", 2)):
             lists = schedules[name]
             prefix += f"constexpr uint16_t SKV4_QP_{name}_COUNT[SKV4_QP_WRITERS] = {{"

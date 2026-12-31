@@ -54,6 +54,28 @@ def _overlap_groups(device):
     return groups, points[at : at + query_count]
 
 
+def _coarse_wave(device, layout, wave):
+    """Reserve three four-worker cohorts per cell before packing waves."""
+    grid = device.compute_with_storage_grid_size()
+    size = min(grid.x * grid.y, 110)
+    parallel = min(len(layout.waves), size // (SLOTS * (1 + 12)))
+    if parallel <= 1:
+        return (*_overlap_groups(device), 1)
+    # Each wave has four owners. The longer Coarse computation hides
+    # their full-packet writes, so the usual Q helpers can score centroids.
+    groups, queries = _overlap_groups(device)
+    points = [point for group in groups for point in group]
+    n = len(points) // 4
+    which = wave % parallel
+    queries = queries[which * SLOTS : (which + 1) * SLOTS]
+    groups = []
+    for slot in range(which * SLOTS, (which + 1) * SLOTS):
+        end = 4 * ((slot + 1) * n // (parallel * SLOTS))
+        start = 4 * (slot * n // (parallel * SLOTS))
+        groups.append(points[start:end])
+    return groups, queries, parallel
+
+
 def _selected_clusters(tt, fine_state):
     packet = tt.to_torch(fine_state["output"]).flatten().long()
     count, status = int(packet[0]), int(packet[1])
@@ -108,9 +130,10 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
     live_cells = [dict(cells[job.kv], live_mask=job.mask) for job in tasks]
 
     groups = _worker_groups(device)[:slots]
-    coarse_groups, query_points = _overlap_groups(device)
+    coarse_groups, query_points, parallel = _coarse_wave(device, layout, wave)
     coarse_groups = coarse_groups[:slots]
-    query_points = query_points[: slots * query_prepare.abi.WRITERS_PER_GROUP]
+    writers = len(query_points) // SLOTS
+    query_points = query_points[: slots * writers]
     # Short codebooks have fewer chunks than reserved Coarse workers.
     # Notify exactly the cohorts that participate in this launch.
     coarse_groups = selector_groups(live_cells, coarse_groups)
@@ -124,6 +147,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         raw=raw,
         profile=os.environ.get("SKV4_QUERY_PREPARE_PROFILE", "0") == "1",
         core_points=query_points,
+        writers=writers,
         consumer_groups=coarse_groups,
         consumer_ready_semaphore=int(CoarseSemaphore.QUERY_READY),
         static_scale=static_buffers["query_scales"],
@@ -206,6 +230,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         programs=(dict(descriptor=combined, io=combined_io, run=run_coarse), fine),
         query_prepare=prepared_query,
         query_prepare_overlapped=True,
+        coarse_parallel=parallel,
         worker_groups=[len(group) for group in groups],
         fine_partitions=[partitions or item["workers"] // 4 for item in fine["states"]],
         coarse_worker_groups=[len(group) for group in coarse_groups],
@@ -237,7 +262,11 @@ def refresh_handoff(tt, state, args, *, q=None):
 
 def verify_initial(tt, state, stage15):
     """Verify the initialization query before any per-run Q replacement."""
-    packet = tt.to_torch(stage15["cluster_ingest"]["counts"]).reshape(len(state["cells"]), 16).long()
+    packet = (
+        tt.to_torch(stage15["cluster_ingest"]["counts"])
+        .reshape(len(state["cells"]), 16)
+        .long()
+    )
     if (packet[:, 1] != 0).any():
         check_query_errors(packet[:, :2].tolist())
         raise RuntimeError(f"Stage1.5 ingestion failed: {packet[:, :2].tolist()}")

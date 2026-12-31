@@ -36,7 +36,14 @@ def scale_shape(heads):
     return (heads * SCALE_FACES_PER_GROUP, SCALE_PAGE_BYTES)
 
 
-PACKET_BYTES = 16384 // WRITERS_PER_GROUP
+def packet_bytes(writers):
+    """Size of one writer-owned portion of the aligned output packet."""
+    if writers not in (1, WRITERS_PER_GROUP):
+        raise ValueError("invalid QueryPrepare writer count")
+    return 16384 // writers
+
+
+PACKET_BYTES = packet_bytes(WRITERS_PER_GROUP)
 PACKET_ELEMENTS = PACKET_BYTES // 2
 SCRATCH_BYTES = 5 * PACKET_BYTES + 64
 MAX_COARSE_CONSUMERS = 28
