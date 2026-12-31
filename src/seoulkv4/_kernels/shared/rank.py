@@ -2,9 +2,6 @@
 
 from seoulkv4._build.dm import allocate, dataflow_program
 from seoulkv4._kernels.codegen.shared_rank import (
-    RANK_PAGE,
-    LOCAL_SELECT,
-    SELECT,
     FILTER_SHARDS,
     PACK_SHARDS,
     GATHER_PREFIX,
@@ -27,73 +24,16 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         raise ValueError("invalid page or frontier size for global selection")
     width = 192 if final else keep
     result = allocate(tt, device, layout.n_heads, width, tt.uint32)
-    if not final:
-        if scores.bits == 2 and (
-            masks is None or keep != 2048 or not 0 < prefix <= keep
-        ):
+    if scores.bits == 2:
+        if masks is None or keep != 2048 or not 0 < prefix <= keep:
             raise ValueError("Stage 1.5 needs a physical prefix of 2048 global ranks")
-        if scores.bits == 4 and (keep != STAGE16_PER_HEAD or masks is not None):
-            raise ValueError("Stage 1.6 needs the complete per-head frontier")
-        op = rank_sfpu.build(tt, device, layout, pool, scores, result, masks, prefix)
-        return (op,), result
-    # A balanced set of adjacent score slabs per query. One independent
-    # interval for each data movement RISC. No worker reads a peer's L1.
-    grid = device.compute_with_storage_grid_size()
-    # A core can own two adjacent jobs from different query heads. Preserve
-    # full 32-bit source positions and derive the fan-in from the RISC budget.
-    fan = min(8, 2 * min(110, grid.x * grid.y) // layout.n_heads)
-    if fan < 2 or layout.n_heads * fan % 2:
-        raise ValueError("selection needs a complete set of paired RISC jobs")
-    head = (keep + 31) // 32 * 32
-    runs = layout.n_heads * fan
-    keys = allocate(tt, device, runs, head, tt.uint32)
-    offsets = allocate(tt, device, runs, head, tt.uint32)
-    tensors = dict(counts=pool.counts, run_keys=keys, run_pos=offsets)
-    pages = dict(counts=64, run_keys=4 * head, run_pos=4 * head)
-    jobs = [
-        dict(kv=i // layout.group, head=i, lane=lane)
-        for i in range(layout.n_heads)
-        for lane in range(fan)
-    ]
-    local = dataflow_program(
-        tt,
-        device,
-        LOCAL_SELECT,
-        dict(**tensors, scores=scores.rows),
-        pages=dict(**pages, scores=64),
-        preamble=RANK_PAGE,
-        scalars=dict(page=page, keep=keep, pages=pool.pages, fan=fan),
-        jobs=jobs[0::2],
-        writer_jobs=jobs[1::2],
-        # BF16 input, retained positions, output keys, links, carry,
-        # occupied keys and one slot index per possible BF16 bit pattern.
-        scratch=64 + (page + head) * 6 + head * 12 + 4 * (2048 + 65536),
-    )
-    tensors["result"] = result
-    pages["result"] = 4 * width
-    if final:
-        tensors["ids"] = pool.ids
-        pages["ids"] = 128
-    scratch = (
-        64
-        + 6 * head
-        + max(
-            fan * head * 8,
-            768 + 128 * keep if final else 0,
-        )
-    )
-    pair = dataflow_program(
-        tt,
-        device,
-        SELECT,
-        tensors,
-        pages=pages,
-        preamble=f"#define SKV4_CODEGEN_FINAL {int(final)}\n",
-        scalars=dict(keep=keep, pages=pool.pages, fan=fan),
-        jobs=[dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)],
-        scratch=scratch,
-    )
-    return (program(tt, *local), program(tt, *pair)), result
+    elif masks is not None or (scores.bits, keep) not in (
+        (4, STAGE16_PER_HEAD),
+        (8, 100),
+    ):
+        raise ValueError("unexpected refinement score width, cutoff or mask")
+    op = rank_sfpu.build(tt, device, layout, pool, scores, result, masks, prefix)
+    return (op,), result
 
 
 def _prefix(tt, device, layout, pool, output, masks):

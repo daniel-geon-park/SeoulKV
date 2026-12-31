@@ -115,6 +115,22 @@ TRANSFER = (
     const uint32_t slabs=(chunks+7)/8;
     const uint32_t loc=base+64;
     auto positions=reinterpret_cast<Words>(loc);
+#if SKV4_CODEGEN_FINAL
+    static_assert(KEEP==100);
+    const uint32_t packet=loc+512, tmp=packet+768;
+    auto tokens=reinterpret_cast<Words>(packet);
+    auto logits=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(packet+512);
+#endif
+    auto emit=[&](uint32_t rank,uint32_t slab,uint32_t word) {
+        const uint32_t pos=slab*16384+16383u-(word&16383u);
+        positions[rank]=pos;
+#if SKV4_CODEGEN_FINAL
+        // Undo the positive FP32 offset and sign ordering in integer space.
+        const uint32_t key=word>>14;
+        logits[rank]=uint16_t(key ^ ((key&65536u) ? 0u : 0x7fffu));
+        noc_async_read(ids.get_noc_addr(kv*PAGES+pos/32)+(pos&16)*4,tmp+rank*64,64);
+#endif
+    };
 #if SKV4_CODEGEN_MASKS
     static_assert(KEEP==K);
     constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
@@ -134,7 +150,7 @@ TRANSFER = (
         cb_wait_front(out,slabs);
         auto packed=reinterpret_cast<Words>(get_read_ptr(out));
         if(slabs==1) {
-            for(uint32_t i=0;i<used;++i) positions[i]=16383u-(packed[physical(i)]&16383u);
+            for(uint32_t i=0;i<used;++i) emit(i,0,packed[physical(i)]);
         } else {
             constexpr uint32_t MAX_SLABS=(PAGES+511)/512;
             uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
@@ -145,13 +161,26 @@ TRANSFER = (
             for(uint32_t i=0;i<used;++i) {
                 uint32_t pick=0;
                 for(uint32_t s=1;s<slabs;++s) if((front[s]>>14)>(front[pick]>>14)) pick=s;
-                positions[i]=pick*16384+16383u-(front[pick]&16383u);
+                emit(i,pick,front[pick]);
                 if(i+1<used) front[pick]=packed[pick*K+physical(++cursor[pick])];
             }
         }
         cb_pop_front(out,slabs);
     }
+#if SKV4_CODEGEN_FINAL
+    // An upstream sticky error can leave a short or empty input. Preserve
+    // the safe dummy IDs consumed before the host observes that error.
+    noc_async_read_barrier();
+    for(uint32_t i=0;i<used;++i)
+        tokens[i]=reinterpret_cast<Words>(tmp+i*64)[positions[i]&15];
+    for(uint32_t i=used;i<128;++i) {
+        tokens[i]=i<KEEP ? 0 : 0xffffffffu;
+        logits[i]=0xff80u;
+    }
+    noc_async_write(packet,result.get_noc_addr(h),768);
+#else
     noc_async_write(loc,result.get_noc_addr(h),KEEP*4);
+#endif
 #if SKV4_CODEGEN_MASKS
 """
     + PREFIX_MARK
@@ -170,10 +199,15 @@ TRANSFER = (
 def build(tt, device, layout, pool, scores, result, masks, prefix):
     heads = [dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)]
     slabs = (pool.pages + 511) // 512
-    keep = result.shape[-1]
+    final = scores.bits == 8
+    keep = 100 if final else result.shape[-1]
     tensors = dict(counts=pool.counts, scores=scores.rows, result=result)
     pages = dict(counts=64, scores=64, result=keep * 4)
     scratch = 64 + keep * 4
+    if final:
+        pages.update(ids=128, result=768)
+        tensors["ids"] = pool.ids
+        scratch = 64 + 512 + 768 + keep * 64
     if masks is not None:
         tensors["masks"] = masks
         pages["masks"] = 64
@@ -184,7 +218,10 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         TRANSFER,
         tensors,
         pages=pages,
-        preamble=f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n",
+        preamble=(
+            f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
+            f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
+        ),
         scalars=dict(pages=pool.pages, prefix=prefix, keep=keep),
         jobs=heads,
         writer_jobs=heads,
