@@ -42,7 +42,7 @@ PACKET_ELEMENTS = PACKET_BYTES // 2
 SCRATCH_BYTES = 5 * PACKET_BYTES + 64
 MAX_COARSE_CONSUMERS = 28
 
-READER_RT = layout("raw_query", "scales", "group", "status")
+READER_RT = layout("raw_query", "scales", "group", "status", "page", "kv")
 READER_CT = CompileABI(layout(), ("raw_query", "scales", "status"))
 COMPUTE_CT = CompileABI(layout("lambda_bits"), ())
 WRITER_RT = layout(

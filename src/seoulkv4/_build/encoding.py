@@ -54,34 +54,39 @@ for (uint32_t b = get_arg_val<uint32_t>(BUILD_RT_FIRST); b < get_arg_val<uint32_
 
 
 _TILED_QUERY = r"""
-// Q occupies the top half of a single row of normal 32x32 BF16 tiles.
-// Each worker gathers four rows for one 8*D-byte GQA input page.
+// Read both faces at the actual logical row, including lower faces and
+// later tiles. Cover whole aligned pairs even for one live BF16 row.
 constexpr uint32_t dim = get_compile_time_arg_val(BUILD_CT_DIM);
-const uint32_t group = get_arg_val<uint32_t>(BUILD_RT_GROUP);
+constexpr uint32_t pitch = get_compile_time_arg_val(BUILD_CT_TILES_PER_ROW);
+constexpr uint32_t rows = get_compile_time_arg_val(BUILD_CT_ROWS_PER_PAGE);
+constexpr uint32_t gather = ((rows + 1) / 2) * 64;
+const uint32_t page = get_arg_val<uint32_t>(BUILD_RT_GROUP);
+const uint32_t first = page * rows;
 const uint32_t base = get_write_ptr(BUILD_SCRATCH);
-const uint32_t dst = base + 8 * dim;
+const uint32_t dst = base + dim / 16 * gather;
+const uint32_t face_offset = ((first / 16) % 2) * 1024 + (first % 16) / 2 * 64;
 for (uint32_t t = 0; t < dim / 32; ++t) {
-    const auto addr = source.get_noc_addr(t) + group * 128;
-    noc_async_read(addr,       base + 256 * t,       128);
-    noc_async_read(addr + 512, base + 256 * t + 128, 128);
+    const auto addr = source.get_noc_addr((first/32) * pitch + t) + face_offset;
+    noc_async_read(addr,       base + 2*t*gather,     gather);
+    noc_async_read(addr + 512, base + (2*t+1)*gather, gather);
 }
 noc_async_read_barrier();
-auto src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-auto rows = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+const auto src = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(base) + (first % 2) * 8;
+auto packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
 for (uint32_t face = 0; face < dim / 16; ++face) {
-    for (uint32_t r = 0; r < 4; ++r) {
+    for (uint32_t r = 0; r < rows; ++r) {
         #pragma GCC unroll 8
         for (uint32_t pair = 0; pair < 8; ++pair)
-            rows[r * (dim / 2) + 8 * face + pair] = src[32 * face + 8 * r + pair];
+            packed[r * (dim / 2) + 8 * face + pair] = src[gather/4 * face + 8 * r + pair];
     }
 }
-noc_async_write(dst, output.get_noc_addr(group), 8 * dim);
+noc_async_write(dst, output.get_noc_addr(page), 2 * rows * dim);
 noc_async_write_barrier();
 """
 
 
 def untilize_into(tt, device, source, out, *, defer_sync=False):
-    """Copy BF16 tile words into K/V rows or the four persistent Q pages."""
+    """Copy BF16 tile words into K/V rows or persistent Q pages."""
     context, dim = tuple(source.shape)[-2:]
     heads = prod(tuple(source.shape)[:-2])
     page_words = int(out.shape[-1])
@@ -89,10 +94,13 @@ def untilize_into(tt, device, source, out, *, defer_sync=False):
         raise ValueError("destination must hold whole BF16 input rows")
     tile = source.tile
     height, width = tile.tile_shape
+    rows_per_page = page_words // dim
+    padded_rows, padded_cols = tuple(source.padded_shape)[-2:]
+    pitch = padded_cols // width
     if (
-        heads == 1
-        and context == 16
-        and page_words == 4 * dim
+        len(out.shape) == 4
+        and heads == 1
+        and 16 % rows_per_page == 0
         and (height, width) == (32, 32)
         and not tile.transpose_of_faces
         and not tile.transpose_within_face
@@ -102,16 +110,14 @@ def untilize_into(tt, device, source, out, *, defer_sync=False):
             device,
             _TILED_QUERY,
             dict(source=source, output=out),
-            pages=dict(source=2048, output=8 * dim),
-            scalars=dict(dim=dim),
-            jobs=[dict(group=i) for i in range(4)],
-            scratch=16 * dim,
+            pages=dict(source=2048, output=2 * page_words),
+            scalars=dict(dim=dim, rows_per_page=rows_per_page, tiles_per_row=pitch),
+            jobs=[dict(group=i) for i in range(context // rows_per_page)],
+            scratch=4 * dim * max(2, rows_per_page),
             defer_sync=defer_sync,
         )
         return
     face_h, face_w = tile.face_shape
-    padded_rows, padded_cols = tuple(source.padded_shape)[-2:]
-    pitch = padded_cols // width
     launch(
         tt,
         device,

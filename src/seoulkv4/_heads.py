@@ -14,6 +14,11 @@ def _check_power(value, limit, name):
         raise ValueError(f"{name} must be a power of two in [1, {limit}]")
 
 
+def validate_q_heads(count):
+    _check_power(count, 64, "number of Q heads")
+    return count
+
+
 def validate_kv_heads(count):
     _check_power(count, 4, "number of KV heads")
     return count
@@ -37,7 +42,7 @@ class HeadLayout:
     n_kv_heads: int
 
     def __post_init__(self):
-        _check_power(self.n_heads, 64, "number of Q heads")
+        validate_q_heads(self.n_heads)
         validate_kv_heads(self.n_kv_heads)
         if self.n_heads % self.n_kv_heads:
             raise ValueError(

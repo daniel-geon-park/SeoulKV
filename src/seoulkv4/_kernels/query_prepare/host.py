@@ -6,6 +6,7 @@ import struct
 
 import torch
 
+from seoulkv4._heads import TILE_ROWS, HeadLayout, validate_q_heads
 from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.codegen.plane_tiles import plane_order
 from seoulkv4._kernels.codegen.query_prepare import emit
@@ -54,7 +55,11 @@ def reference(q, scales, lambdas):
     """Independent host operands used only by offline/readback checks."""
     dim = q.shape[-1]
     scales = torch.nn.functional.pad(scales, (0, 256 - dim))
-    qg = torch.nn.functional.pad(q, (0, 256 - dim)).reshape(4, 4, 256).bfloat16()
+    qg = (
+        torch.nn.functional.pad(q, (0, 256 - dim))
+        .reshape(len(lambdas), TILE_ROWS, 256)
+        .bfloat16()
+    )
     coarse, fine = [], []
     for group in qg:
         qc = torch.zeros(1, 1, 32, 256, dtype=torch.bfloat16)
@@ -77,7 +82,7 @@ def reference(q, scales, lambdas):
         query_sum=query_sum(qg),
         stage15=prepare_matrix_query(q15, dim),
         matrix=matrix_query(qs, dim),
-        compact=q.reshape(1, 1, 16, dim).bfloat16(),
+        compact=q.reshape(1, 1, len(lambdas) * TILE_ROWS, dim).bfloat16(),
     )
 
 
@@ -93,20 +98,31 @@ def build(
     consumer_ready_semaphore=0,
     static_scale=None,
     head_dim=256,
+    layout=None,
+    wave=0,
+    raw=None,
 ):
-    if len(lambdas) != 4 or (
-        scales is not None and tuple(scales.shape) != (4, head_dim)
+    if layout is None:
+        layout = HeadLayout(len(lambdas) * TILE_ROWS, len(lambdas))
+    tasks = layout.waves[wave]
+    slots = len(tasks)
+    if len(lambdas) != layout.n_kv_heads or (
+        scales is not None and tuple(scales.shape) != (layout.n_kv_heads, head_dim)
     ):
-        raise ValueError("QueryPrepare supports GQA4x4, matching scale width required")
+        raise ValueError("expected one scale and lambda per KV head")
     if scales is None and static_scale is None:
         raise ValueError("key scale tiles required")
-    if static_scale is not None and tuple(static_scale.shape) != abi.SCALE_SHAPE:
+    if static_scale is not None and tuple(static_scale.shape) != abi.scale_shape(
+        layout.n_kv_heads
+    ):
         raise ValueError("expected compact QueryPrepare scale pages")
     if scales is not None and (not torch.isfinite(scales).all() or (scales <= 0).any()):
         raise ValueError("positive finite key scales required")
 
-    consumers = [[] for _ in range(4)] if consumer_groups is None else consumer_groups
-    if len(consumers) != 4 or any(len(g) > abi.MAX_COARSE_CONSUMERS for g in consumers):
+    consumers = [[] for _ in tasks] if consumer_groups is None else consumer_groups
+    if len(consumers) != slots or any(
+        len(g) > abi.MAX_COARSE_CONSUMERS for g in consumers
+    ):
         raise ValueError("one bounded Coarse consumer group per Q group required")
 
     def allocate(shape, *, tiled=False, dram=False, dtype=None):
@@ -118,10 +134,13 @@ def build(
             tt.DRAM_MEMORY_CONFIG if dram else tt.L1_MEMORY_CONFIG,
         )
 
-    # A physical page is a whole four-head group, not one head. The public Q
-    # view is unchanged; this storage-only reshape makes the bulk read legal.
-    raw = allocate((1, 1, 4, 4 * head_dim), dram=True)
-    status = allocate_status(tt, device, 4)
+    # All waves bind the same packed input once. Only the internal tile has padding.
+    raw_shape = (1, 1, len(layout.tiles), layout.page_rows * head_dim)
+    if raw is None:
+        raw = allocate(raw_shape, dram=True)
+    elif tuple(raw.shape) != raw_shape:
+        raise ValueError("raw Q page count or stride changed")
+    status = allocate_status(tt, device, slots)
     scale = (
         static_scale
         if static_scale is not None
@@ -142,13 +161,13 @@ def build(
         else allocate((1, 1, 32, plan.dim), tiled=True)
         for group in consumers
     ]
-    fine = [allocate((1, 1, 32, 256), tiled=True) for _ in range(4)]
-    norm = [allocate((1, 64), dtype=tt.uint8) for _ in range(4)]
-    stage15 = allocate((1, 4, 32, 256), tiled=True)
-    matrix = allocate((1, 4, 64, 256), tiled=True)
-    compact = allocate((1, 1, 16, head_dim))
+    fine = [allocate((1, 1, 32, 256), tiled=True) for _ in tasks]
+    norm = [allocate((1, 64), dtype=tt.uint8) for _ in tasks]
+    stage15 = allocate((1, slots, 32, 256), tiled=True)
+    matrix = allocate((1, slots, 64, 256), tiled=True)
+    compact = allocate((1, 1, slots * TILE_ROWS, head_dim))
     grid = device.compute_with_storage_grid_size()
-    writer_count = 4 * abi.WRITERS_PER_GROUP
+    writer_count = slots * abi.WRITERS_PER_GROUP
     points = (
         [(x, y) for y in range(grid.y) for x in range(grid.x)][:writer_count]
         if core_points is None
@@ -163,8 +182,8 @@ def build(
         consumer_points
     ):
         raise ValueError("QueryPrepare and Coarse consumers must use disjoint cores")
-    owners = points[:4]
-    groups = [[owners[g], points[4 + g]] for g in range(4)]
+    owners = points[:slots]
+    groups = [points[g::slots] for g in range(slots)]
     physical = {
         point: device.worker_core_from_logical_core(tt.CoreCoord(*point))
         for point in points + consumer_points
@@ -174,6 +193,7 @@ def build(
         role: emit(
             role=role,
             profile=profile,
+            page_rows=layout.page_rows,
             coarse_order=plane_order(head_dim),
             fine_order=fine_coordinate_order(head_dim),
             head_dim=head_dim,
@@ -221,7 +241,9 @@ def build(
             for point in groups[group][1:]
             for coord in (physical[point].x, physical[point].y)
         ]
-        lambda_bits = struct.unpack("<I", struct.pack("<f", float(lambdas[group])))[0]
+        lambda_bits = struct.unpack(
+            "<I", struct.pack("<f", float(lambdas[tasks[group].kv]))
+        )[0]
         owner_fields = dict(
             lambda_bits=lambda_bits,
             owner_x=physical[(x, y)].x,
@@ -240,7 +262,11 @@ def build(
                 abi.READER_RT,
                 abi.READER_CT,
                 input_tensors,
-                dict(group=group),
+                dict(
+                    group=group,
+                    page=tasks[group].first // layout.page_rows,
+                    kv=tasks[group].kv,
+                ),
                 {},
                 tt.ReaderConfigDescriptor(),
             ),
@@ -331,6 +357,8 @@ def build(
     io = [raw, scale, *coarse, *fine, *norm, stage15, matrix, compact, status]
     return dict(
         raw=raw,
+        page_rows=layout.page_rows,
+        tasks=tasks,
         status=status,
         scales=scale,
         coarse=coarse,
@@ -347,12 +375,19 @@ def build(
     )
 
 
-def validate_device_query(tt, q, *, device=None, head_dim=256):
+def validate_device_query(tt, q, *, device=None, head_dim=256, n_heads=None):
     """Metadata checks only; do not synchronize, upload or read back a query."""
     if not isinstance(q, tt.Tensor):
-        raise ValueError("expected a CPU Torch or device TTNN BF16 Q [1,1,16,D]")
-    if tuple(q.shape) != (1, 1, 16, head_dim) or q.dtype != tt.bfloat16:
-        raise ValueError("expected device BF16 Q [1,1,16,D]")
+        raise ValueError("expected a CPU Torch or device TTNN BF16 Q [1,1,H,D]")
+    if (
+        len(q.shape) != 4
+        or tuple(q.shape) != (1, 1, q.shape[2], head_dim)
+        or q.dtype != tt.bfloat16
+    ):
+        raise ValueError("expected device BF16 Q [1,1,H,D]")
+    validate_q_heads(int(q.shape[2]))
+    if n_heads is not None and q.shape[2] != n_heads:
+        raise ValueError("Q head count changed after initialization")
     if not tt.is_tensor_storage_on_device(q) or not q.is_allocated():
         raise ValueError("TTNN Q must have allocated device storage")
     source = q.device()
@@ -364,34 +399,37 @@ def validate_device_query(tt, q, *, device=None, head_dim=256):
         raise ValueError("TTNN Q must use row-major or tile layout")
 
 
-def _host_query_buffer(tt, head_dim):
-    # Own one unpinned TTNN host tensor per engine. Its single BF16 shard
-    # consists of the four raw pages, without alignment or tile padding.
+def _host_query_buffer(tt, raw_shape, shape):
+    # Own one unpinned host tensor per engine, without tile padding.
     with torch.inference_mode(False):
         host = tt.from_torch(
-            torch.zeros((1, 1, 4, 4 * head_dim), dtype=torch.bfloat16, device="cpu"),
+            torch.zeros(raw_shape, dtype=torch.bfloat16, device="cpu"),
             dtype=tt.bfloat16,
             layout=tt.ROW_MAJOR_LAYOUT,
         )
         shard = host.host_buffer().get_shard(tt.MeshCoordinate([0, 0]))
         words = torch.from_dlpack(shard).view(torch.bfloat16)
-        return host, words.view(1, 1, 16, head_dim)
+        return host, words.view(shape)
 
 
 def bind(tt, state, q):
-    head_dim = int(state["raw"].shape[-1]) // 4
+    page_rows = state.get("page_rows", TILE_ROWS)
+    raw_shape = tuple(state["raw"].shape)
+    head_dim = raw_shape[-1] // page_rows
+    n_heads = raw_shape[-2] * page_rows
+    shape = (1, 1, n_heads, head_dim)
     if isinstance(q, torch.Tensor):
         if (
-            tuple(q.shape) != (1, 1, 16, head_dim)
+            tuple(q.shape) != shape
             or q.dtype != torch.bfloat16
             or q.device.type != "cpu"
         ):
-            raise ValueError("expected CPU BF16 Q [1,1,16,D]")
+            raise ValueError("expected CPU BF16 Q [1,1,H,D]")
         if "host_query" not in state:
-            state["host_query"] = _host_query_buffer(tt, head_dim)
+            state["host_query"] = _host_query_buffer(tt, raw_shape, shape)
         host, rows = state["host_query"]
         # copy_ reads logical values, including strided and lazy negative Q.
-        # TT-Metal 0.77 copies unpinned 4-8 KiB writes into the command queue
+        # TT-Metal 0.77 copies these unpinned writes into the command queue
         # before returning, so the next bind can reuse this storage.
         rows.copy_(q.detach())
         tt.copy_host_to_device_tensor(host, state["raw"])
@@ -399,8 +437,10 @@ def bind(tt, state, q):
         state.pop("device_query_buffers", None)
         return
 
-    validate_device_query(tt, q, device=state["raw"].device(), head_dim=head_dim)
-    # Keep the accessor's four 8*D-byte pages stable across layouts and traces.
+    validate_device_query(
+        tt, q, device=state["raw"].device(), head_dim=head_dim, n_heads=n_heads
+    )
+    # Keep the raw page addresses stable across layouts and traces.
     if q.layout == tt.TILE_LAYOUT:
         # Even ordinary 32x32 tiles lose signed zeros and subnormals through
         # v0.77 to_layout. Read the original words before any unsharding.
@@ -415,7 +455,7 @@ def bind(tt, state, q):
     if tt.is_sharded(source):
         source = tt.to_memory_config(source, tt.DRAM_MEMORY_CONFIG)
         buffers.append(source)
-    source = tt.reshape(source, (1, 1, 4, 4 * head_dim))
+    source = tt.reshape(source, raw_shape)
     buffers.append(source)
     tt.copy(source, state["raw"])
     # Preserve intermediate allocations for externally captured device copies.

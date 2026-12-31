@@ -88,18 +88,22 @@ void kernel_main() {
     QP_BEGIN(R_SETUP)
     constexpr auto qa = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();
     constexpr auto sa = TensorAccessorArgs<qa.next_compile_time_args_offset()>();
-    const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 8 * SKV4_QP_DIM);
+    const auto q = TensorAccessor(qa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_RAW_QUERY), 2 * SKV4_QP_ROWS * SKV4_QP_DIM);
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_QP_RT_SCALES), SKV4_QP_SCALE_PAGE_BYTES);
     const uint32_t group = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_GROUP);
+    const uint32_t input_page = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_PAGE);
+    const uint32_t kv = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_KV);
     cb_reserve_back(SKV4_CB_RAW_QUERY, 1);
     QP_END(R_SETUP)
     QP_BEGIN(R_FETCH)
+    constexpr uint32_t live_bytes = 512 * SKV4_QP_ROWS;
+    qp_clear<2048 - live_bytes>(get_write_ptr(SKV4_CB_RAW_QUERY) + live_bytes);
     if constexpr (SKV4_QP_DIM == 256) {
-        noc_async_read(q.get_noc_addr(group), get_write_ptr(SKV4_CB_RAW_QUERY), 2048);
+        noc_async_read(q.get_noc_addr(input_page), get_write_ptr(SKV4_CB_RAW_QUERY), live_bytes);
     } else {
-        for (uint32_t h = 0; h < 4; ++h) {
+        for (uint32_t h = 0; h < SKV4_QP_ROWS; ++h) {
             const uint32_t dst = get_write_ptr(SKV4_CB_RAW_QUERY) + 512*h;
-            noc_async_read(q.get_noc_addr(group) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
+            noc_async_read(q.get_noc_addr(input_page) + h*2*SKV4_QP_DIM, dst, 2*SKV4_QP_DIM);
             qp_clear<512 - 2*SKV4_QP_DIM>(dst + 2*SKV4_QP_DIM);
         }
     }
@@ -164,7 +168,7 @@ void kernel_main() {
     noc_async_read_barrier();
     for (uint32_t tile = 0; tile < SKV4_TILES; ++tile) {
         for (uint32_t face = 0; face < 2; ++face) {
-            const uint32_t page = group * SKV4_QP_SCALE_FACES + tile * 2 + face;
+            const uint32_t page = kv * SKV4_QP_SCALE_FACES + tile * 2 + face;
             const uint32_t dst = scale_base + tile * 4096 + face * 1024;
             noc_async_read(scales.get_noc_addr(page), dst, SKV4_QP_SCALE_PAGE_BYTES);
         }
@@ -741,6 +745,7 @@ def emit(
     profile=False,
     head_dim=256,
     upper_order=None,
+    page_rows=4,
 ):
     """Emit a complete kernel from explicit ABI and static layout tables."""
     rt, ct = {
@@ -752,6 +757,7 @@ def emit(
         "#include <cstdint>\n"
         + TilePlan(head_dim).defines()
         + "#define SKV4_QP_DIM SKV4_DIM\n"
+        + f"#define SKV4_QP_ROWS {page_rows}\n"
         + f"#define SKV4_QP_PROFILE {int(bool(profile))}\n"
         + f"#define SKV4_QP_SCRATCH_BYTES {abi.SCRATCH_BYTES}\n"
         + f"#define SKV4_QP_SCALE_FACES {abi.SCALE_FACES_PER_GROUP}\n"
