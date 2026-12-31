@@ -1,4 +1,4 @@
-"""Stable SFPU partial Top-2048 with ordered BF16 scores and source positions."""
+"""Stable SFPU selection with ordered BF16 scores and source positions."""
 
 from seoulkv4._build.dm import dataflow_program
 from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS
@@ -109,22 +109,27 @@ TRANSFER = (
         cb_push_back(input,1);
     }
 #else
-    constexpr uint32_t out=4;
+    constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
+    static_assert(KEEP<=K);
+    const uint32_t used=n<KEEP ? n : KEEP;
+    const uint32_t slabs=(chunks+7)/8;
+    const uint32_t loc=base+64;
+    auto positions=reinterpret_cast<Words>(loc);
+#if SKV4_CODEGEN_MASKS
+    static_assert(KEEP==K);
     constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
     constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
-    const uint32_t used=n<K ? n : K;
-    const uint32_t slabs=(chunks+7)/8;
-    const uint32_t loc=base+64, masks_start=loc+K*4;
-    auto positions=reinterpret_cast<Words>(loc);
+    const uint32_t masks_start=loc+K*4;
     auto work=reinterpret_cast<Words>(masks_start);
     auto bits=work+16;
     const uint32_t pages=(n+511)/512;
     for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
     // Inverse of the untilized K2048 rank permutation.
+#endif
     auto physical=[](uint32_t r) {
         return (r>>7) | ((r&15)<<6) | (r&16) | ((r&64)>>1) | ((r&32)<<5);
     };
-    for(uint32_t i=used;i<K;++i) positions[i]=0xffffffffu;
+    for(uint32_t i=used;i<KEEP;++i) positions[i]=0xffffffffu;
     if(slabs) {
         cb_wait_front(out,slabs);
         auto packed=reinterpret_cast<Words>(get_read_ptr(out));
@@ -137,16 +142,17 @@ TRANSFER = (
                 cursor[s]=0;
                 front[s]=packed[s*K];
             }
-            for(uint32_t i=0;i<K;++i) {
+            for(uint32_t i=0;i<used;++i) {
                 uint32_t pick=0;
                 for(uint32_t s=1;s<slabs;++s) if((front[s]>>14)>(front[pick]>>14)) pick=s;
                 positions[i]=pick*16384+16383u-(front[pick]&16383u);
-                if(i+1<K) front[pick]=packed[pick*K+physical(++cursor[pick])];
+                if(i+1<used) front[pick]=packed[pick*K+physical(++cursor[pick])];
             }
         }
         cb_pop_front(out,slabs);
     }
-    noc_async_write(loc,result.get_noc_addr(h),K*4);
+    noc_async_write(loc,result.get_noc_addr(h),KEEP*4);
+#if SKV4_CODEGEN_MASKS
 """
     + PREFIX_MARK
     + r"""
@@ -154,6 +160,7 @@ TRANSFER = (
         noc_async_write(masks_start+page*64,masks.get_noc_addr(h*MASK_STRIDE+page),64);
         if((page&127)==127) noc_async_write_barrier();
     }
+#endif
     noc_async_write_barrier();
 #endif
 """
@@ -163,16 +170,25 @@ TRANSFER = (
 def build(tt, device, layout, pool, scores, result, masks, prefix):
     heads = [dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)]
     slabs = (pool.pages + 511) // 512
+    keep = result.shape[-1]
+    tensors = dict(counts=pool.counts, scores=scores.rows, result=result)
+    pages = dict(counts=64, scores=64, result=keep * 4)
+    scratch = 64 + keep * 4
+    if masks is not None:
+        tensors["masks"] = masks
+        pages["masks"] = 64
+        scratch += 64 * (1 + (pool.pages + 15) // 16)
     local = dataflow_program(
         tt,
         device,
         TRANSFER,
-        dict(counts=pool.counts, scores=scores.rows, result=result, masks=masks),
-        pages=dict(counts=64, scores=64, result=8192, masks=64),
-        scalars=dict(pages=pool.pages, prefix=prefix),
+        tensors,
+        pages=pages,
+        preamble=f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n",
+        scalars=dict(pages=pool.pages, prefix=prefix, keep=keep),
         jobs=heads,
         writer_jobs=heads,
-        scratch=64 + 8192 + 64 * (1 + (pool.pages + 15) // 16),
+        scratch=scratch,
         compute=COMPUTE,
         compute_cbs=[
             (2, tt.bfloat16, 16, 1),
