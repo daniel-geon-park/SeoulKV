@@ -14,7 +14,12 @@ from seoulkv4.config import STAGE16_PER_HEAD
 
 def prefix_masks(tt, device, layout, pool):
     return allocate(
-        tt, device, layout.n_heads * (1 + (pool.pages + 15) // 16), 16, tt.uint32
+        tt,
+        device,
+        layout.n_heads * (1 + (pool.pages + 15) // 16),
+        16,
+        tt.uint32,
+        l1=True,
     )
 
 
@@ -37,7 +42,7 @@ def select(
     width = 192 if final else keep
     # Only diagnostic callers consume the full Stage 1.5 order.
     result = (
-        allocate(tt, device, layout.n_heads, width, tt.uint32)
+        allocate(tt, device, layout.n_heads, width, tt.uint32, l1=scores.bits != 2)
         if export_ranks or scores.bits != 2
         else None
     )
@@ -58,7 +63,7 @@ def _prefix(tt, device, layout, pool, output, masks):
     owners = layout.n_kv_heads * workers
     stride = (pool.pages + workers - 1) // workers
     max_mask = (stride + 30) // 16
-    parts = allocate(tt, device, owners, 16, tt.uint32)
+    parts = allocate(tt, device, owners, 16, tt.uint32, l1=True)
     pieces = allocate(tt, device, owners * stride, ROWS, tt.uint32)
     # Control, all head slices including headers, OR, source batch, ID page.
     scratch = 128 + (layout.group * (max_mask + 1) + max_mask) * 64 + 32 * 128 + 128
@@ -113,8 +118,8 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     assert keep == prefix == STAGE16_PER_HEAD
     group = layout.group
     workers = POSTING_WORKERS // layout.n_kv_heads
-    parts = allocate(tt, device, layout.n_heads, 16, tt.uint32)
-    pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32)
+    parts = allocate(tt, device, layout.n_heads, 16, tt.uint32, l1=True)
+    pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32, l1=True)
     # Use a power-of-two mark table with an extra sentinel. Invalid
     # positions are reported by their own query before the join publishes.
     marks = 1 << max(6, pool.stride.bit_length())

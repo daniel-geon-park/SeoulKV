@@ -22,13 +22,13 @@ def build(tt, device, layout, stages, spec, static, output):
     capacity = max(min(c.p * layout.group, c.ncentroids) for c in spec.cells)
     pages_per_worker = 2 * ((capacity + workers - 1) // workers)
     owners = layout.n_kv_heads * workers
-    parts = allocate(tt, device, owners, 16, tt.uint32)
+    parts = allocate(tt, device, owners, 16, tt.uint32, l1=True)
     pieces = allocate(tt, device, owners * pages_per_worker, ROWS, tt.uint32)
     io, kernels, cbs = [], [], []
     fine = [tensor for stage in stages for tensor in stage["cluster_ids"]]
     checks = [stage["query_prepare"]["status"] for stage in stages]
     width = 16 * (1 + (max(c.ncentroids for c in spec.cells) + 511) // 512)
-    masks = allocate(tt, device, len(fine) * TILE_ROWS, width, tt.uint32)
+    masks = allocate(tt, device, len(fine) * TILE_ROWS, width, tt.uint32, l1=True)
     mask_bytes = width * 4
     # Split each packet into independent page ranges. The directory
     # combines their masks before any posting or mate is examined.
@@ -56,7 +56,9 @@ def build(tt, device, layout, stages, spec, static, output):
     bitmap = program(tt, [*handles, *fine[1:], *checks[1:]], desc)
     pages_per_kv = width // 16 - 1
     shards = min(96 // layout.n_kv_heads, pages_per_kv)
-    directory = allocate(tt, device, layout.n_kv_heads * pages_per_kv, 32, tt.uint32)
+    directory = allocate(
+        tt, device, layout.n_kv_heads * pages_per_kv, 32, tt.uint32, l1=True
+    )
     counts = dataflow_program(
         tt,
         device,
