@@ -2249,6 +2249,31 @@ void kernel_main() {
             for(uint32_t i=0;i<active_bitmap_bytes/4;++i) zero[i]=0;
         }
         cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+        // K2048 is untilized in native lane order. For an underfilled
+        // frontier, holes are interspersed with live entries. Filter them
+        // before taking the physical prefix or a short pool loses tokens.
+        if (UNIQUE < K) {
+            if constexpr (DEBUG) cb_wait_front(SKV4_CB_MERGED_VALUES,1);
+            auto pos = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_MERGED_INDICES));
+            auto val = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(SKV4_CB_MERGED_VALUES));
+            uint32_t limit[W];
+            for (uint32_t w=0; w<W; ++w) {
+                const uint32_t lo = chunks*w/W*32;
+                const uint32_t hi = chunks*(w+1)/W*32;
+                limit[w] = (hi < UNIQUE ? hi : UNIQUE) - lo;
+            }
+            uint32_t dst = 0;
+            for (uint32_t i=0; i<K; ++i) {
+                const uint32_t p = pos[i];
+                if (p/1024 >= W || p%1024 >= limit[p/1024]) continue;
+                if constexpr (DEBUG) val[dst] = val[i];
+                pos[dst++] = p;
+            }
+            for (; dst<K; ++dst) {
+                if constexpr (DEBUG) val[dst] = 0xff80u;
+                pos[dst] = 0xffffffffu;
+            }
+        }
         if (compact_pair) {
             __sync_synchronize();
             noc_semaphore_set(bitmap_sync<true>(), 1);
