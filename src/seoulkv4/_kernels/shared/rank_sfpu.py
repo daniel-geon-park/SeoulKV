@@ -135,7 +135,8 @@ TRANSFER = (
         cb_push_back(0,1);
     }
 #endif
-#else
+#endif
+#if BUILD_SCRATCH != 0 || SKV4_CODEGEN_FINAL
     constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
     static_assert(KEEP<=K);
     const uint32_t used=n<KEEP ? n : KEEP;
@@ -143,10 +144,21 @@ TRANSFER = (
     // A K512 run occupies the first two faces of a whole untilized page.
     static_assert(K==512 || K==2048);
     constexpr uint32_t STRIDE=K<1024 ? 1024 : K;
+#if BUILD_SCRATCH == 0
+    // Only split a complete result from one sorted slab. The reader
+    // writes the high ranks directly into the writer's static scratch.
+    if(slabs!=1 || used<KEEP) return;
+    cb_reserve_back(0,1);
+    const uint32_t loc=get_write_ptr(1)+64;
+#else
     const uint32_t loc=base+64;
+#endif
     auto positions=reinterpret_cast<Words>(loc);
 #if SKV4_CODEGEN_FINAL
     static_assert(KEEP==100);
+    constexpr uint32_t cut=KEEP/2;
+    const uint32_t first=BUILD_SCRATCH==0 ? cut : 0;
+    const uint32_t end=BUILD_SCRATCH==0 || slabs!=1 || used<KEEP ? used : cut;
     const uint32_t packet=loc+512, tmp=packet+768;
     auto tokens=reinterpret_cast<Words>(packet);
     auto logits=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(packet+512);
@@ -211,8 +223,10 @@ TRANSFER = (
             cb_wait_front(out,slabs);
             auto packed=reinterpret_cast<Words>(get_read_ptr(out));
             if(slabs==1) {
+#if SKV4_CODEGEN_FINAL
+                for(uint32_t i=first;i<end;++i) emit(i,0,packed[physical(i)]);
+#else
                 uint32_t i=0;
-#if !SKV4_CODEGEN_FINAL
                 // Adjacent ranks have a constant stride inside each group
                 // of 16. Separate the eight loads from their dependent stores.
                 for(;i+8<=used;i+=8) {
@@ -223,8 +237,8 @@ TRANSFER = (
                     #pragma GCC unroll 8
                     for(uint32_t j=0;j<8;++j) emit(i+j,0,words[j]);
                 }
-#endif
                 for(;i<used;++i) emit(i,0,packed[physical(i)]);
+#endif
             } else {
                 constexpr uint32_t MAX_SLABS=(PAGES+511)/512;
                 uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
@@ -239,19 +253,32 @@ TRANSFER = (
                     if(i+1<used) front[pick]=packed[pick*STRIDE+physical(++cursor[pick])];
                 }
             }
+#if !SKV4_CODEGEN_FINAL
             cb_pop_front(out,slabs);
+#endif
         }
 #if SKV4_CODEGEN_FINAL
         // An upstream sticky error can leave a short or empty input. Preserve
         // the safe dummy IDs consumed before the host observes that error.
         noc_async_read_barrier();
-        for(uint32_t i=0;i<used;++i)
+        for(uint32_t i=first;i<end;++i)
             tokens[i]=reinterpret_cast<Words>(tmp+i*64)[positions[i]&15];
+#if BUILD_SCRATCH == 0
+        __sync_synchronize();
+        cb_push_back(0,1);
+#else
+        if(end<used) {
+            cb_wait_front(0,1);
+            __sync_synchronize();
+            cb_pop_front(0,1);
+        }
+        if(slabs) cb_pop_front(out,slabs);
         for(uint32_t i=used;i<128;++i) {
             tokens[i]=i<KEEP ? 0 : 0xffffffffu;
             logits[i]=0xff80u;
         }
         noc_async_write(packet,result.get_noc_addr(h),768);
+#endif
 #elif !SKV4_CODEGEN_MASK_ONLY
         noc_async_write(loc,result.get_noc_addr(h),KEEP*4);
 #endif
