@@ -21,6 +21,7 @@ per-candidate or tree-shaped communication in either topology.
 
 from __future__ import annotations
 
+from seoulkv4._heads import TILE_ROWS
 from seoulkv4._kernels.stage2.abi import Stage2ShardedSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
 
@@ -28,7 +29,7 @@ import struct
 
 
 ROWS = 32
-GQA_GROUP = 4
+GQA_GROUP = TILE_ROWS  # Physical operand width in the fused kernels.
 D = 256
 TOPK = 100
 PADDED_TOPK = 128

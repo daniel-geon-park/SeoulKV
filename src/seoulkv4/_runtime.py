@@ -78,7 +78,7 @@ def initialize(ttnn, device, q, index, args):
     stage1_state = stage1_live.prepare(
         ttnn, device, q, args, index=index, static_buffers=static
     )
-    if layout.needs_union:
+    if layout.requires_tile_join:
         from seoulkv4._kernels.shared import pipeline
 
         state = pipeline.prepare(

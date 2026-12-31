@@ -1387,7 +1387,7 @@ def build_full_stage16(
     """Build sharded Stage 1.6 / Stage II / attention program chain."""
     D = kv.shape[-1] // 2
     if group != GQA_GROUP or workers != 4:
-        raise ValueError("spatial Stage 1.6 requires G=4 and four candidate shards")
+        raise ValueError("spatial Stage 1.6 requires four-row query operands and four candidate shards")
     if profile_stop not in range(1, 11):
         raise ValueError("profile_stop must be in [1,10]")
     if sfpu_planes not in range(1, 9):

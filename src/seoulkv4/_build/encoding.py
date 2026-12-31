@@ -88,9 +88,9 @@ noc_async_write_barrier();
 def untilize_into(tt, device, source, out, *, defer_sync=False):
     """Copy BF16 tile words into K/V rows or persistent Q pages."""
     context, dim = tuple(source.shape)[-2:]
-    heads = prod(tuple(source.shape)[:-2])
+    matrices = prod(tuple(source.shape)[:-2])
     page_words = int(out.shape[-1])
-    if page_words % dim or prod(tuple(out.shape)) != heads * context * dim:
+    if page_words % dim or prod(tuple(out.shape)) != matrices * context * dim:
         raise ValueError("destination must hold whole BF16 input rows")
     tile = source.tile
     height, width = tile.tile_shape
@@ -99,7 +99,7 @@ def untilize_into(tt, device, source, out, *, defer_sync=False):
     pitch = padded_cols // width
     if (
         len(out.shape) == 4
-        and heads == 1
+        and matrices == 1  # one [H,D] query matrix, independent of H
         and 16 % rows_per_page == 0
         and (height, width) == (32, 32)
         and not tile.transpose_of_faces
@@ -137,7 +137,7 @@ def untilize_into(tt, device, source, out, *, defer_sync=False):
             swap_faces=int(tile.transpose_of_faces),
             transpose=int(tile.transpose_within_face),
         ),
-        jobs=parallel_jobs(device, heads * ((context + height - 1) // height)),
+        jobs=parallel_jobs(device, matrices * ((context + height - 1) // height)),
         defer_sync=defer_sync,
     )
 

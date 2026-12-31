@@ -119,8 +119,8 @@ def build_stage15(
         cell["context"] != context for cell in posting_lists
     ):
         raise ValueError("CSR cell count/context mismatch")
-    if workers < group or group != 4:
-        raise ValueError("Stage 1.5 requires G=4 and at least four shards")
+    if workers < group or group != GQA_GROUP:
+        raise ValueError("Stage 1.5 requires four-row query operands and at least four shards")
     if context % 4 or n15 % (workers * group * 32) or m15 > n15:
         raise ValueError(
             "require context divisible by 4, N15 divisible by W*G*32, and M15<=N15"

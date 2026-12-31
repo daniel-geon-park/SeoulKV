@@ -131,7 +131,9 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             outputs=output,
             handoff_tensor=packets,
             debug_indices=packets if args.skv4_debug_indices else None,
-            attention_overlap=dict(zones=first["attention_zones"].metadata()),
+            attention_overlap=dict(
+                enabled=False, zones=first["attention_zones"].metadata()
+            ),
         ),
     }
 
