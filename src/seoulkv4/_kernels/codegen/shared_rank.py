@@ -37,13 +37,21 @@ FILTER_SHARDS = r"""
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_LANE);
     constexpr uint32_t CAP=GROUP/2+1;
+#if SKV4_CODEGEN_SPLIT
+    const uint32_t part_id=get_arg_val<uint32_t>(BUILD_RT_PART);
+    const uint32_t paired=get_arg_val<uint32_t>(BUILD_RT_SLICES)-1;
+    const uint32_t first=part_id ? h/2 : 0, last=paired && !part_id ? h/2 : h;
+#else
+    const uint32_t first=0, last=h;
+#endif
+    const uint32_t middle=(first+last+1)/2;
     // Both RISCs initialize only the positions used by this head.
     // The writer also partitions the survivors and issues the output.
 #if BUILD_SCRATCH == 0
     cb_reserve_back(0,1);
-    const uint32_t begin=0, heads=(h+1)/2;
+    const uint32_t begin=first, heads=middle-begin;
 #else
-    const uint32_t begin=(h+1)/2, heads=h-begin;
+    const uint32_t begin=middle, heads=last-begin;
 #endif
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
     using Words=volatile tt_l1_ptr uint32_t*;
@@ -85,11 +93,37 @@ FILTER_SHARDS = r"""
     const uint32_t other=get_read_ptr(0);
     const auto previous=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(other+64+(CAP+SHARDS)*K*4);
     error|=reinterpret_cast<Words>(other)[1];
+#if SKV4_CODEGEN_SPLIT
+    // Every worker has the same scratch base. A helper publishes one
+    // byte per original rank followed by a signal after the write barrier.
+    const uint32_t message=dst+SHARDS*K*4+MARKS;
+    auto flags=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(message+64);
+    if(part_id) {
+        *reinterpret_cast<Words>(message)=error;
+        if(!error) for(uint32_t i=0;i<live;++i)
+            flags[i]=seen[own[i]]|previous[own[i]];
+        __sync_synchronize();
+        const uint32_t x=get_arg_val<uint32_t>(BUILD_RT_X), y=get_arg_val<uint32_t>(BUILD_RT_Y);
+        noc_async_write(message,get_noc_addr(x,y,message),K+64);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(x,y,get_semaphore(0)),1);
+        cb_pop_front(0,1);
+        return;
+    }
+    if(paired) {
+        noc_semaphore_wait(reinterpret_cast<Words>(get_semaphore(0)),1);
+        __sync_synchronize();
+        error|=*reinterpret_cast<Words>(message);
+    }
+#endif
     auto chosen=reinterpret_cast<Words>(dst);
     uint32_t lengths[SHARDS]={};
     const uint32_t a=(n+3)/4, b=(n/4)*2+(n%4<2 ? n%4 : 2), c=n-n/4;
     if(!error) for(uint32_t i=0;i<live;++i) {
         const uint32_t pos=own[i];
+#if SKV4_CODEGEN_SPLIT
+        if(paired && flags[i]) continue;
+#endif
         if(seen[pos]|previous[pos]) continue;
         seen[pos]=1;
         const uint32_t s=(pos>=a)+(pos>=b)+(pos>=c);

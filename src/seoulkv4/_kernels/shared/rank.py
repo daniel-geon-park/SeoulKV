@@ -94,6 +94,17 @@ def _prefix(tt, device, layout, pool, output, masks):
     return program(tt, *gather), pack
 
 
+def filter_counts(group, workers, keep):
+    """Split long prefixes subject to an equal per-KV core budget."""
+    # A second worker saves little until each RISC has at least 8 KiB
+    # of earlier positions. Only split the longest prefixes.
+    if workers < group:
+        raise ValueError("every query needs its own union writer")
+    grain = (16384 + 4 * keep - 1) // (4 * keep)
+    cut = max(grain, group // 2, 2 * group - workers)
+    return [1 + int(lane >= cut) for lane in range(group)]
+
+
 def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     if output.positions is None:
         assert masks is not None
@@ -109,8 +120,30 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     marks = 1 << max(6, pool.stride.bit_length())
     # The two dataflow processors own disjoint mark tables. The reader
     # hands off a completed table through its single scratch page.
-    jobs = [dict(kv=i // group, lane=i % group) for i in range(layout.n_heads)]
-    gather = dataflow_program(
+    grid = device.compute_with_storage_grid_size()
+    counts = filter_counts(group, min(110, grid.x * grid.y) // layout.n_kv_heads, keep)
+    paired = max(counts) > 1
+    jobs = []
+    for i in range(layout.n_heads):
+        lane = i % group
+        count = counts[lane]
+        slot = len(jobs)
+        if count > 1:
+            xy = device.worker_core_from_logical_core(
+                tt.CoreCoord(slot % grid.x, slot // grid.x)
+            )
+        for part in range(count):
+            job = dict(kv=i // group, lane=lane)
+            if paired:
+                job.update(
+                    slices=count,
+                    part=part,
+                    x=xy.x if count > 1 else 0,
+                    y=xy.y if count > 1 else 0,
+                )
+            jobs.append(job)
+    scratch = 64 + (group // 2 + 5) * keep * 4 + marks
+    io, desc = dataflow_program(
         tt,
         device,
         FILTER_SHARDS,
@@ -119,8 +152,20 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         scalars=dict(keep=keep, group=group, marks=marks),
         jobs=jobs,
         writer_jobs=jobs,
-        scratch=64 + (group // 2 + 5) * keep * 4 + marks,
+        scratch=scratch + (64 + keep if paired else 0),
+        preamble=f"#define SKV4_CODEGEN_SPLIT {int(paired)}\n",
     )
+    if paired:
+        desc = tt.ProgramDescriptor(
+            kernels=desc.kernels,
+            cbs=desc.cbs,
+            semaphores=[
+                tt.SemaphoreDescriptor(
+                    id=0, core_ranges=desc.kernels[0].core_ranges, initial_value=0
+                )
+            ],
+        )
+    gather = (io, desc)
     # Pack pages independently. Preserve the coordinates used by the FP32 cache.
     rows = (output.pages + workers - 1) // workers * ROWS
     pack = dataflow_program(
