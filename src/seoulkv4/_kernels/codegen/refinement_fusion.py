@@ -488,6 +488,7 @@ def compute(*, local, id_bits, head_dim=256):
         + header("compute", local=local, id_bits=id_bits)
         + COMPUTE_HEADERS
         + COMPACT_PLANE
+        + "#define SKV4_CODEGEN_CONSTANT_LEVELS 0\n"
         + native_helpers()
         + LOW_NIBBLE
         + TOPK

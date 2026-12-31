@@ -3,7 +3,7 @@
 from seoulkv4._spec import FINE_BLOCK_ROWS, kernel_layout
 from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
 from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
-from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PAIR, COMPACT_PLANE
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PAIR, COMPACT_PLANE, LEVEL_CONSTANTS
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -1291,6 +1291,7 @@ void kernel_main() {
 
 def compute(
     *,
+    shared_levels=False,
     select,
     shared_upper,
     external_tags,
@@ -1329,6 +1330,8 @@ def compute(
         + semaphore_defines(SEM)
         + COMPACT_PLANE
         + COMPACT_PAIR
+        + f"#define SKV4_CODEGEN_CONSTANT_LEVELS {int(shared_levels)}\n"
+        + LEVEL_CONSTANTS
         + fine_defines("compute", select=select, dynamic=dynamic, dual_risc=dual_risc)
         + profile_defines(
             profile=profile,
@@ -1413,7 +1416,11 @@ inline void clear_score() {
 __attribute__((noinline,noclone)) void expand_eight_planes() {
     // Keep each input pair live through every live plane. The last output
     // overwrites only this already-loaded pair in Dst0, never a future input.
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+    #pragma GCC unroll 16
+#else
     #pragma GCC unroll 1
+#endif
     for (uint32_t source = 0; source < 16; ++source) {
         const uint32_t face = source / 8, v = source % 8;
         sfpi::vUInt lo = sfpi::dst_reg[face * 16 + v].mode<sfpi::DataLayout::U32>();
@@ -1427,9 +1434,13 @@ __attribute__((noinline,noclone)) void expand_eight_planes() {
         #pragma GCC unroll 16
         for (uint32_t output = 0; output < 2*SKV4_TILES; ++output) {
             const uint32_t plane = output / 2, half = output % 2;
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+            const sfpi::vFloat val = shared_level(sfpi::shft(half ? odd : even, 19 - int(4 * plane)));
+#else
             const sfpi::vUInt bits = sfpi::shft(half ? odd : even, 19 - int(4 * plane))
                                     & 0x00780000u;
             const sfpi::vFloat val = sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 47.0f;
+#endif
             sfpi::dst_reg[((plane + 1) & 7u) * 32 + face * 16 + half * 8 + v]
                 .mode<sfpi::DataLayout::F32>() = val;
         }
@@ -1718,6 +1729,9 @@ void kernel_main() {
         // Unfused TopK-XL leaves SFPU index tracking enabled across programs.
         // Custom SFPI execute calls do not initialize this state themselves.
         MATH(SFPU_UNARY_INIT(unused));
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+        MATH(ckernel::sfpu::init_shared_levels<4>());
+#endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_EXTERNAL_TAGS
 #if SKV4_CODEGEN_DYNAMIC

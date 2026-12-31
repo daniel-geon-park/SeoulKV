@@ -78,7 +78,7 @@ def sources(
             partitions=partitions,
             direct_cids=direct_cids,
         ),
-        fine.compute(**options),
+        fine.compute(**options, shared_levels=direct_cids),
         fine.writer(**options, live_mask=live_mask, direct_cids=direct_cids),
     )
 

@@ -147,10 +147,15 @@ inline void dense_low() {
             for (int t = 0; t < SKV4_TILES; ++t) {
                 #pragma GCC unroll 2
                 for (int fc = 0; fc < 2; ++fc) {
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+                    sfpi::dst_reg[((1+t)&7)*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
+                        shared_level(sfpi::shft(fc ? right : left, 19 - 4*t));
+#else
                     sfpi::vUInt bits = sfpi::shft(fc ? right : left, 19 - 4*t)
                                      & 0x00780000u;
                     sfpi::dst_reg[((1+t)&7)*32+fr*16+fc*8+v].mode<sfpi::DataLayout::F32>() =
                         sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 47.0f;
+#endif
                 }
             }
         }

@@ -23,6 +23,30 @@ def plane_order(dim, bits=2):
     return torch.cat((out.T.flatten(), torch.arange(dim, 256)))
 
 
+LEVEL_CONSTANTS = r"""
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template<uint32_t bits>
+inline void init_shared_levels() {
+    // All decoded levels equal (32 + 2*code) minus the midpoint bias.
+    // Use one set of constants for all chunks on this worker.
+    sfpi::vConstIntPrgm0 = bits==2 ? 0x00180000 : 0x00780000;
+    sfpi::vConstIntPrgm1 = 0x42000000;
+    sfpi::vConstFloatPrgm2 = bits==2 ? 35.0f : 47.0f;
+}
+inline sfpi::vFloat shared_level(sfpi::vUInt word) {
+    const sfpi::vUInt mask(sfpi::vInt(sfpi::vConstIntPrgm0));
+    const sfpi::vUInt exponent(sfpi::vInt(sfpi::vConstIntPrgm1));
+    const sfpi::vFloat bias = sfpi::vConstFloatPrgm2;
+    return sfpi::as<sfpi::vFloat>((word & mask) | exponent) - bias;
+}
+}
+#endif
+#endif
+"""
+
+
 COMPACT_PLANE = r"""
 // Full Dst holds eight FP32 tiles. Reserve two inputs, then use one
 // batch whenever all outputs fit or two equal batches otherwise.

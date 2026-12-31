@@ -1365,9 +1365,13 @@ inline void expand_prefix_planes() {
             for(uint32_t half=0;half<2;++half) {
                 // 0x42000000 encodes 32. Bits 19 and 20 add 2*c,
                 // giving the exact levels -3, -1, 1, 3 after subtracting 35.
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+                const sfpi::vFloat val = shared_level(sfpi::shft(packed, 19-int(4*plane+2*half)));
+#else
                 const sfpi::vUInt bits =
                     sfpi::shft(packed, 19-int(4*plane+2*half)) & 0x00180000u;
                 const sfpi::vFloat val = sfpi::as<sfpi::vFloat>(bits | 0x42000000u) - 35.0f;
+#endif
                 sfpi::dst_reg[((plane+1)&7u)*32+face_row*16+half*8+v]
                     .mode<sfpi::DataLayout::F32>()=val;
             }
@@ -1425,6 +1429,7 @@ def compute(*, profile, n, head_dim=256, debug=False):
 template<typename T> inline T s15_compute_0_arg(uint32_t i) { return get_arg_val<T>(SKV4_ARG_S15_RT_CHUNKS+i); }
 #define get_arg_val s15_compute_0_arg
 """
+            + "#define SKV4_CODEGEN_CONSTANT_LEVELS 0\n"
             + PREFIX_EXPAND
             + r"""__attribute__((noinline)) void s15_compute_0() {
     constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_S15_CT_N), PHASE=get_compile_time_arg_val(SKV4_ARG_S15_CT_PHASE);

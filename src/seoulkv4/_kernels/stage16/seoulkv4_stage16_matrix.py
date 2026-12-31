@@ -52,9 +52,13 @@ inline void s16_expand_four_planes() {
                 // 0x42000000 encodes 32. Each of the four nibble bits
                 // contributes to a mantissa with unit 2: (32 + 2*c) - 47.
                 const sfpi::vUInt word = half ? odd : even;
+#if SKV4_CODEGEN_CONSTANT_LEVELS
+                const sfpi::vFloat val = shared_level(sfpi::shft(word, 19 - int(4 * plane)));
+#else
                 const sfpi::vUInt mantissa =
                     sfpi::shft(word, 19 - int(4 * plane)) & 0x00780000u;
                 sfpi::vFloat val = sfpi::as<sfpi::vFloat>(mantissa | 0x42000000u) - 47.0f;
+#endif
                 sfpi::dst_reg[((plane+1)&7u)*32+face_row*16+half*8+v]
                     .mode<sfpi::DataLayout::F32>()=val;
             }

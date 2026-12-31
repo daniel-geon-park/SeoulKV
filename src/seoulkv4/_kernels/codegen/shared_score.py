@@ -2,7 +2,7 @@
 
 from seoulkv4._spec import kernel_layout
 from seoulkv4._kernels.common.cb_layout import cpp_defines
-from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE
+from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PLANE, LEVEL_CONSTANTS
 from seoulkv4._kernels.codegen.stage15 import DENSE_PREFIX_UNPACK, PREFIX_EXPAND
 from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS, HEAD_ROW_PACK
 from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROWS
@@ -17,6 +17,8 @@ def sources(*, dim, bits, cb, q_rows):
         TRANSFER,
         defs
         + COMPUTE_HEADERS
+        + "#define SKV4_CODEGEN_CONSTANT_LEVELS 1\n"
+        + LEVEL_CONSTANTS
         + COMPACT_PLANE
         + DENSE_PREFIX_UNPACK
         + PREFIX_EXPAND
@@ -243,6 +245,7 @@ void kernel_main() {
     cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
     cb_wait_front(q,SKV4_TILES);
     MATH(SFPU_UNARY_INIT(unused));
+    MATH(ckernel::sfpu::init_shared_levels<SKV4_CODEGEN_BITS>());
     for(uint32_t c=0;c<chunks;++c) {
         cb_wait_front(input,units);
         copy_tile_to_dst_init_short_with_dt(keys,input);
