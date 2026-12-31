@@ -1,0 +1,184 @@
+"""Stable SFPU partial Top-2048 with ordered BF16 scores and source positions."""
+
+from seoulkv4._build.dm import dataflow_program
+from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS
+from seoulkv4._kernels.codegen.shared_rank import PREFIX_MARK
+from seoulkv4._kernels.shared.pools import program
+
+# The sort sees a positive, normal FP32 bit pattern. Each key has 16
+# comparison bits and 14 bits for a complemented position within a slab.
+# The final rank order breaks cross-slab score ties in favor of earlier slabs.
+COMPUTE = (
+    COMPUTE_HEADERS
+    + r"""
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Keep signed zeros distinct. Load the pair as opaque UInt32 all the
+// way to Dst. Float expansion would canonicalize the sign before sorting.
+inline sfpi::vUInt ordered(sfpi::vUInt raw) {
+    sfpi::vUInt key=sfpi::shft(raw,14) & 0x1fffc000u;
+    v_if ((raw&32768u)!=0) {
+        key=sfpi::vUInt(0x3fffc000u)-key;
+    } v_else {
+        key+=0x40000000u;
+    } v_endif;
+    return key;
+}
+inline void local_key(uint32_t dst,uint32_t top) {
+    // One vector addresses even or odd pair indices from four face rows.
+    // The next vector starts two scores later, then advances to the next 128.
+    const sfpi::vUInt lane=sfpi::as<sfpi::vUInt>(sfpi::vConstTileId);
+    sfpi::vUInt tail=sfpi::vUInt(top)-sfpi::shft(lane,1);
+    #pragma GCC unroll 4
+    for(uint32_t i=0;i<32;++i) {
+        const sfpi::vUInt pair=sfpi::dst_reg[128+i].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[dst+2*i].mode<sfpi::DataLayout::U32>()=ordered(pair)+tail;
+        sfpi::dst_reg[dst+2*i+1].mode<sfpi::DataLayout::U32>()=ordered(sfpi::shft(pair,-16))+tail-1u;
+        tail-=i%2 ? 126u : 2u;
+    }
+}
+}
+#endif
+
+void kernel_main() {
+    constexpr uint32_t ctl=2, input=3, out=4, K=2048;
+    compute_kernel_hw_startup(input,out);
+    pack_untilize_dest_init<2,2,false,32,false,false>(out);
+    cb_wait_front(ctl,1);
+    const uint32_t chunks=ckernel::read_tile_value(ctl,0,0);
+    cb_pop_front(ctl,1);
+    for(uint32_t start=0;start<chunks;start+=8) {
+        const uint32_t count=chunks-start<8 ? chunks-start : 8;
+        tile_regs_acquire();
+        for(uint32_t c=0;c<count;++c) {
+            const uint32_t dst=c ? 2 : 0;
+            cb_wait_front(input,1);
+            topk_xl_copy_tile_init(input);
+            topk_xl_copy_tile<1024>(input,4,0,1024);
+            cb_pop_front(input,1);
+            MATH(SFPU_UNARY_INIT(unused));
+            MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE,DST_ACCUM_MODE,
+                local_key,0,VectorMode::None,dst*32,16383-c*K));
+            topk_xl_init<K,true>();
+            topk_xl_local_sort<K>(dst,c!=0);
+            if(c) topk_xl_merge<K,true>(0);
+            if(c || count==1) topk_xl_rebuild<K,true>(0,false);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(out,1);
+        pack_untilize_dest<2,2>(out,1,0,0);
+        cb_push_back(out,1);
+        tile_regs_release();
+    }
+    pack_untilize_uninit(out);
+}
+"""
+)
+
+TRANSFER = (
+    r"""
+    constexpr uint32_t K=2048, PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_HEAD);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    using Words=volatile tt_l1_ptr uint32_t*;
+    noc_async_read(counts.get_noc_addr(kv),base,64);
+    noc_async_read_barrier();
+    const uint32_t n=*reinterpret_cast<Words>(base);
+    const uint32_t chunks=(n+K-1)/K;
+#if BUILD_SCRATCH == 0
+    constexpr uint32_t ctl=2, input=3;
+    cb_reserve_back(ctl,1);
+    *reinterpret_cast<Words>(get_write_ptr(ctl))=chunks;
+    cb_push_back(ctl,1);
+    for(uint32_t chunk=0;chunk<chunks;++chunk) {
+        cb_reserve_back(input,1);
+        const uint32_t addr=get_write_ptr(input);
+        const uint32_t live=n-chunk*K<K ? n-chunk*K : K;
+        for(uint32_t i=0;i<live;i+=32)
+            noc_async_read(scores.get_noc_addr(h*PAGES+(chunk*K+i)/32),addr+i*2,64);
+        noc_async_read_barrier();
+        if(live<K) {
+            // 0xffff has the smallest ordered key. Its larger source
+            // index places padding after any live key with the same bits.
+            if(live&1) reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)[live]=65535;
+            auto data=reinterpret_cast<Words>(addr);
+            for(uint32_t i=(live+1)/2;i<K/2;++i) data[i]=0xffffffffu;
+        }
+        cb_push_back(input,1);
+    }
+#else
+    constexpr uint32_t out=4;
+    constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
+    constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
+    const uint32_t used=n<K ? n : K;
+    const uint32_t slabs=(chunks+7)/8;
+    const uint32_t loc=base+64, masks_start=loc+K*4;
+    auto positions=reinterpret_cast<Words>(loc);
+    auto work=reinterpret_cast<Words>(masks_start);
+    auto bits=work+16;
+    const uint32_t pages=(n+511)/512;
+    for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
+    // Inverse of the untilized K2048 rank permutation.
+    auto physical=[](uint32_t r) {
+        return (r>>7) | ((r&15)<<6) | (r&16) | ((r&64)>>1) | ((r&32)<<5);
+    };
+    for(uint32_t i=used;i<K;++i) positions[i]=0xffffffffu;
+    if(slabs) {
+        cb_wait_front(out,slabs);
+        auto packed=reinterpret_cast<Words>(get_read_ptr(out));
+        if(slabs==1) {
+            for(uint32_t i=0;i<used;++i) positions[i]=16383u-(packed[physical(i)]&16383u);
+        } else {
+            constexpr uint32_t MAX_SLABS=(PAGES+511)/512;
+            uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
+            for(uint32_t s=0;s<slabs;++s) {
+                cursor[s]=0;
+                front[s]=packed[s*K];
+            }
+            for(uint32_t i=0;i<K;++i) {
+                uint32_t pick=0;
+                for(uint32_t s=1;s<slabs;++s) if((front[s]>>14)>(front[pick]>>14)) pick=s;
+                positions[i]=pick*16384+16383u-(front[pick]&16383u);
+                if(i+1<K) front[pick]=packed[pick*K+physical(++cursor[pick])];
+            }
+        }
+        cb_pop_front(out,slabs);
+    }
+    noc_async_write(loc,result.get_noc_addr(h),K*4);
+"""
+    + PREFIX_MARK
+    + r"""
+    for(uint32_t page=0;page<=pages;++page) {
+        noc_async_write(masks_start+page*64,masks.get_noc_addr(h*MASK_STRIDE+page),64);
+        if((page&127)==127) noc_async_write_barrier();
+    }
+    noc_async_write_barrier();
+#endif
+"""
+)
+
+
+def build(tt, device, layout, pool, scores, result, masks, prefix):
+    heads = [dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)]
+    slabs = (pool.pages + 511) // 512
+    local = dataflow_program(
+        tt,
+        device,
+        TRANSFER,
+        dict(counts=pool.counts, scores=scores.rows, result=result, masks=masks),
+        pages=dict(counts=64, scores=64, result=8192, masks=64),
+        scalars=dict(pages=pool.pages, prefix=prefix),
+        jobs=heads,
+        writer_jobs=heads,
+        scratch=64 + 8192 + 64 * (1 + (pool.pages + 15) // 16),
+        compute=COMPUTE,
+        compute_cbs=[
+            (2, tt.bfloat16, 16, 1),
+            (3, tt.uint32, 4096, 4),
+            (4, tt.uint32, 8192, slabs),
+        ],
+        dst_full_sync=True,
+    )
+    return program(tt, *local)

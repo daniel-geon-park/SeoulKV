@@ -10,6 +10,7 @@ from seoulkv4._kernels.codegen.shared_rank import (
     GATHER_PREFIX,
 )
 from seoulkv4._kernels.shared.ingest import compact
+from seoulkv4._kernels.shared import rank_sfpu
 from seoulkv4._kernels.shared.pools import program, ROWS
 from seoulkv4.config import STAGE16_PER_HEAD
 
@@ -26,6 +27,11 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         raise ValueError("invalid page or frontier size for global selection")
     width = 192 if final else keep
     result = allocate(tt, device, layout.n_heads, width, tt.uint32)
+    if scores.bits == 2:
+        if masks is None or keep != 2048 or not 0 < prefix <= keep:
+            raise ValueError("Stage 1.5 needs a physical prefix of 2048 global ranks")
+        op = rank_sfpu.build(tt, device, layout, pool, scores, result, masks, prefix)
+        return (op,), result
     # A balanced set of adjacent score slabs per query. One independent
     # interval for each data movement RISC. No worker reads a peer's L1.
     grid = device.compute_with_storage_grid_size()
@@ -61,10 +67,6 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
     )
     tensors["result"] = result
     pages["result"] = 4 * width
-    if masks is not None:
-        assert scores.bits == 2 and 0 < prefix <= keep
-        tensors["masks"] = masks
-        pages["masks"] = 64
     if final:
         tensors["ids"] = pool.ids
         pages["ids"] = 128
@@ -74,7 +76,6 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         + max(
             fan * head * 8,
             768 + 128 * keep if final else 0,
-            64 * (1 + (pool.pages + 15) // 16) if masks is not None else 0,
         )
     )
     pair = dataflow_program(
@@ -83,9 +84,8 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
         SELECT,
         tensors,
         pages=pages,
-        preamble=f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
-        + f"#define SKV4_CODEGEN_FINAL {int(final)}\n",
-        scalars=dict(keep=keep, pages=pool.pages, prefix=prefix, fan=fan),
+        preamble=f"#define SKV4_CODEGEN_FINAL {int(final)}\n",
+        scalars=dict(keep=keep, pages=pool.pages, fan=fan),
         jobs=[dict(kv=i // layout.group, head=i) for i in range(layout.n_heads)],
         scratch=scratch,
     )

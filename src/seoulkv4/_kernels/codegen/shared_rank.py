@@ -132,8 +132,7 @@ PREFIX_MARK = r"""
     }
 """
 
-SELECT = (
-    r"""
+SELECT = r"""
     constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
     [[maybe_unused]] constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t FAN=get_compile_time_arg_val(BUILD_CT_FAN);
@@ -171,9 +170,6 @@ SELECT = (
 #endif
         if(i+1<used) front[offset/HEAD]=words[offset+1];
     }
-#if SKV4_CODEGEN_MASKS
-    auto work=words;
-#endif
 #if SKV4_CODEGEN_FINAL
     auto values=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(val);
     // Gather the selected IDs and unscaled logits as one 768-byte packet.
@@ -195,28 +191,9 @@ SELECT = (
 #else
     for(uint32_t i=used;i<K;++i) positions[i]=0xffffffffu;
     noc_async_write(loc,result.get_noc_addr(h),K*4);
-#if SKV4_CODEGEN_MASKS
-    // Each selector emits its own bitmap in A coordinates. Reuse the
-    // radix workspace only after merging every live page.
-    constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
-    constexpr uint32_t MASK_STRIDE=1+(PAGES+15)/16;
-    static_assert(K==2048);
-    auto bits=work+16;
-    const uint32_t pages=(n+511)/512;
-    for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
-"""
-    + PREFIX_MARK
-    + r"""
-    const uint32_t masks_start=loc+HEAD*4;
-    for(uint32_t page=0;page<=pages;++page) {
-        noc_async_write(masks_start+page*64,masks.get_noc_addr(h*MASK_STRIDE+page),64);
-        if((page&127)==127) noc_async_write_barrier();
-    }
-#endif
 #endif
     noc_async_write_barrier();
 """
-)
 
 
 # Stage 1.6 preserves the first (query, rank) within each source shard.

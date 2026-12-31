@@ -76,8 +76,11 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             masks=masks,
             prefix=prefix or 0,
         )
-        add(f"{name}_local_select", op[0])
-        add(f"{name}_select", op[1])
+        if len(op) == 1:
+            add(f"{name}_sfpu_select", op[0])
+        else:
+            add(f"{name}_local_select", op[0])
+            add(f"{name}_select", op[1])
         if prefix is not None:
             join = rank.union(
                 tt,
