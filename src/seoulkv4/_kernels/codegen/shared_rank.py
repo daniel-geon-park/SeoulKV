@@ -3,14 +3,16 @@
 # Build a stable list per occupied BF16 value. Only the 2,048-word
 # directory is cleared on each page. A set bit owns a valid list head.
 RANK_PAGE = r"""
-template<uint32_t K, uint32_t PAGE>
+template<uint32_t K, uint32_t PAGE, bool EMIT=false>
 inline uint32_t select_page(uint32_t first, uint32_t live, uint32_t prior,
         volatile tt_l1_ptr uint16_t* values, volatile tt_l1_ptr uint32_t* positions,
-        volatile tt_l1_ptr uint32_t* work) {
+        volatile tt_l1_ptr uint32_t* work, uint32_t lane=0) {
     constexpr uint32_t HEAD=(K+31)/32*32;
     constexpr uint32_t KEYS=1u<<16, WORDS=KEYS/32;
     static_assert(PAGE%32==0);
-    auto link=work, carry=link+PAGE+HEAD;
+    // The first HEAD words hold the packet on the final page, separate
+    // from the links. A single-page run needs no retained position copy.
+    auto link=work+HEAD, carry=link+PAGE+HEAD;
     auto present=carry+HEAD, start=present+WORDS;
     const uint32_t n=prior+live, used=n<K ? n : K;
     for(uint32_t i=0;i<WORDS;++i) present[i]=0;
@@ -26,23 +28,30 @@ inline uint32_t select_page(uint32_t first, uint32_t live, uint32_t prior,
     };
     for(uint32_t i=live;i>0;--i) push(HEAD+i-1);
     for(uint32_t i=prior;i>0;--i) push(i-1);
+    if constexpr(EMIT)
+        for(uint32_t i=0;i<prior;++i) carry[i]=positions[i];
     uint32_t rank=0;
     for(uint32_t w=0;w<WORDS && rank<used;++w) {
         uint32_t bits=present[w];
         while(bits && rank<used) {
             const uint32_t key=w*32+__builtin_ctz(bits);
-            const uint32_t word=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
             bits &= bits-1;
             uint32_t slot=start[key];
             do {
-                values[rank]=word;
-                carry[rank]=slot<HEAD ? positions[slot] : first+slot-HEAD;
+                if constexpr(EMIT) {
+                    work[rank]=(key<<16)|(lane*HEAD+rank);
+                    positions[rank]=slot<HEAD ? carry[slot] : first+slot-HEAD;
+                } else {
+                    values[rank]=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
+                    carry[rank]=slot<HEAD ? positions[slot] : first+slot-HEAD;
+                }
                 ++rank;
                 slot=link[slot];
             } while(slot!=0xffffffffu && rank<used);
         }
     }
-    for(uint32_t i=0;i<used;++i) positions[i]=carry[i];
+    if constexpr(!EMIT)
+        for(uint32_t i=0;i<used;++i) positions[i]=carry[i];
     return used;
 }
 """
@@ -75,16 +84,14 @@ LOCAL_SELECT = r"""
             if(i%4096==4064) noc_async_read_barrier();
         }
         noc_async_read_barrier();
-        used=select_page<K,PAGE>(first,live,used,values,positions,work);
+        if(first+live==stop)
+            used=select_page<K,PAGE,true>(first,live,used,values,positions,work,lane);
+        else
+            used=select_page<K,PAGE>(first,live,used,values,positions,work);
     }
     // Sorted, disjoint intervals. The low half of a key addresses a
     // temporary run, never the original pool (which can exceed 65535).
     static_assert(FAN>0 && FAN<=8 && FAN*HEAD<65536);
-    for(uint32_t i=0;i<used;++i) {
-        const uint32_t word=values[i];
-        const uint32_t key=word ^ ((word&0x8000u) ? 0u : 0x7fffu);
-        work[i]=(key<<16)|(lane*HEAD+i);
-    }
     for(uint32_t i=used;i<HEAD;++i) {
         work[i]=0xffffffffu;
         positions[i]=0xffffffffu;
