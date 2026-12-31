@@ -324,7 +324,7 @@ TRANSFER = (
     {
         for(uint32_t i=used;i<KEEP;++i) positions[i]=0xffffffffu;
         if(slabs) {
-            cb_wait_front(out,slabs);
+            cb_wait_front(out,1);
             auto packed=reinterpret_cast<Words>(get_read_ptr(out));
             if(slabs==1) {
 #if SKV4_CODEGEN_FINAL
@@ -344,17 +344,49 @@ TRANSFER = (
                 for(;i<used;++i) emit(i,0,packed[physical(i)]);
 #endif
             } else {
+                // Combine successive pages while the SFPU sorts later slabs.
+                // Compress the ordered key to 16 bits. In a score tie, the
+                // smaller physical offset wins between slabs, and consuming
+                // each stream in order resolves ties within a slab.
                 constexpr uint32_t MAX_SLABS=(PAGES+511)/512;
-                uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
-                for(uint32_t s=0;s<slabs;++s) {
-                    cursor[s]=0;
-                    front[s]=packed[s*STRIDE];
+                static_assert(MAX_SLABS*STRIDE<=65536);
+                constexpr uint32_t workspace=get_compile_time_arg_val(BUILD_CT_WORKSPACE);
+                auto best=reinterpret_cast<Words>(base+workspace);
+                auto next=best+KEEP;
+                auto expand=[&](Words dst,uint32_t s) {
+                    constexpr uint32_t batch=KEEP%8==0 ? 8 : 4;
+                    static_assert(KEEP%batch==0);
+                    for(uint32_t i=0;i<KEEP;i+=batch) {
+                        const uint32_t lane=s*STRIDE+physical(i);
+                        uint32_t words[batch];
+                        #pragma GCC unroll 8
+                        for(uint32_t j=0;j<batch;++j)
+                            words[j]=packed[lane+(K==2048 ? 64 : 32)*j];
+                        #pragma GCC unroll 8
+                        for(uint32_t j=0;j<batch;++j) {
+                            const uint32_t slot=lane+(K==2048 ? 64 : 32)*j;
+                            dst[i+j]=(((words[j]<<2)^0x80000000u)&0xffff0000u)|(65535-slot);
+                        }
+                    }
+                };
+                expand(best,0);
+                for(uint32_t s=1;s<slabs;++s) {
+                    cb_wait_front(out,s+1);
+                    expand(positions,s);
+                    auto older=best, recent=positions;
+                    uint32_t left=*older, right=*recent;
+                    for(uint32_t i=0;i+1<KEEP;++i) {
+                        if(left>right) { next[i]=left; left=*++older; }
+                        else { next[i]=right; right=*++recent; }
+                    }
+                    next[KEEP-1]=left>right ? left : right;
+                    auto tmp_page=best;
+                    best=next;
+                    next=tmp_page;
                 }
-                for(uint32_t i=0;i<used;++i) {
-                    uint32_t pick=0;
-                    for(uint32_t s=1;s<slabs;++s) if((front[s]>>14)>(front[pick]>>14)) pick=s;
-                    emit(i,pick,front[pick]);
-                    if(i+1<used) front[pick]=packed[pick*STRIDE+physical(++cursor[pick])];
+                for(uint32_t i=0;i<KEEP;++i) {
+                    const uint32_t slot=65535-(best[i]&65535u);
+                    emit(i,slot/STRIDE,packed[slot]);
                 }
             }
 #if !SKV4_CODEGEN_FINAL
@@ -469,6 +501,9 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         tensors["masks"] = masks
         pages["masks"] = 64
         scratch += 64 * (1 + (pool.pages + 15) // 16)
+    workspace = scratch
+    if slabs > 1:
+        scratch += ((8 * keep + 63) // 64) * 64
     extra = []
     if assists:
         width = max(1, run // 1024)
@@ -488,7 +523,13 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
             f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
             f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
         ),
-        scalars=dict(pages=pool.pages, prefix=prefix, keep=keep, score_stride=stride),
+        scalars=dict(
+            pages=pool.pages,
+            prefix=prefix,
+            keep=keep,
+            score_stride=stride,
+            workspace=workspace,
+        ),
         jobs=heads,
         writer_jobs=heads,
         scratch=scratch,
