@@ -96,11 +96,10 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
 
     packets = frontiers[8]
     output = attention.outputs(tt, device, layout, index._spec.head_dim)
-    for wave, stage in enumerate(stages):
-        add(
-            f"attention_w{wave}",
-            attention.build(tt, device, stage, static, packets, output, visible_end),
-        )
+    add(
+        "attention",
+        attention.build(tt, device, stages, static, packets, output, visible_end),
+    )
     # Stage I has already executed during preparation. Initialize the remainder
     # before capture, without a host read between dependent programs.
     for op in programs[2 * len(stages) :]:

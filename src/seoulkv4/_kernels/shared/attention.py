@@ -22,20 +22,26 @@ def outputs(tt, device, layout, dim):
     ]
 
 
-def build(tt, device, stage, static, packets, output, visible_end):
-    zones = stage["attention_zones"]
+def build(tt, device, stages, static, packets, output, visible_end):
+    # Attention reads only the final packets and one compact Q row per
+    # logical head. Every Q worker fits at once on the same grid.
+    zones = stages[0]["attention_zones"]
     growing = visible_end is not None
     dim = static["kv8"].shape[-1] // 2
     grid = device.compute_with_storage_grid_size()
+    queries = [stage["query_prepare"]["compact"] for stage in stages]
     work = [
-        (slot, task, lane)
+        (wave, slot, task, lane)
+        for wave, stage in enumerate(stages)
         for slot, task in enumerate(stage["tasks"])
         for lane in range(task.rows)
     ]
+    if len(work) > min(110, grid.x * grid.y):
+        raise ValueError("attention heads exceed the usable worker grid")
     points = [(i % grid.x, i // grid.x) for i in range(len(work))]
     targets = core_ranges(tt, points)
     reads = dict(
-        query=stage["query_prepare"]["compact"],
+        query=queries[0],
         ids=packets,
         dense=static["dense_k"],
         values=static["kv8"],
@@ -47,7 +53,9 @@ def build(tt, device, stage, static, packets, output, visible_end):
     wr = hybrid.WR.then(hybrid.OUTPUT_BLOCK)
     rargs, wargs = tt.RuntimeArgs(), tt.RuntimeArgs()
     addresses = {name: t.buffer_address() for name, t in reads.items()}
-    for (x, y), (slot, task, lane) in zip(points, work, strict=True):
+    query_bases = [query.buffer_address() for query in queries]
+    for (x, y), (wave, slot, task, lane) in zip(points, work, strict=True):
+        addresses["query"] = query_bases[wave]
         rargs[x][y] = rr.pack(
             **addresses,
             slot=task.kv,
@@ -100,6 +108,6 @@ def build(tt, device, stage, static, packets, output, visible_end):
     cbs = hybrid.circular_buffers(tt, targets, dim, zones, growing)
     return program(
         tt,
-        [*reads.values(), *output],
+        [*reads.values(), *queries[1:], *output],
         tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]),
     )
