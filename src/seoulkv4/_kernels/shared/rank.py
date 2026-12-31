@@ -35,7 +35,7 @@ def select(tt, device, layout, pool, scores, *, page, keep, masks=None, prefix=0
     head = (keep + 31) // 32 * 32
     # Packed (16-bit key, local index) ping-pong buffers. Global positions
     # carried from earlier pages always remain full 32-bit words.
-    scratch = 64 + (page + head) * 10 + head * 8 + 2048
+    scratch = 64 + (page + head) * 10 + head * 8 + 4 * (1024 + 64)
     pair = dataflow_program(
         tt,
         device,

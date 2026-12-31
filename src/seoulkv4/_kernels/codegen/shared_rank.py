@@ -11,31 +11,53 @@ inline uint32_t select_page(uint32_t first, uint32_t live, uint32_t prior,
     constexpr uint32_t HEAD=(K+31)/32*32;
     static_assert(PAGE%32==0 && PAGE+HEAD<=65536);
     auto sorted=work, temp=sorted+PAGE+HEAD, carry=temp+PAGE+HEAD;
-    auto lo=carry+HEAD, hi=lo+256;
+    // Count most-significant digits first. Never scatter an entire
+    // score row just to discard all entries beyond the K-th bucket.
+    constexpr uint32_t L=6, LO=1u<<L, HI=65536u>>L;
+    auto hi=carry+HEAD, lo=hi+HI;
     const uint32_t n=prior+live;
-    for(uint32_t i=0;i<256;++i) { lo[i]=0; hi[i]=0; }
+    for(uint32_t i=0;i<HI;++i) hi[i]=0;
     for(uint32_t i=0;i<n;++i) {
         const uint32_t slot=i<prior ? i : HEAD+i-prior;
         const uint32_t word=values[slot];
         const uint32_t key=word ^ ((word&0x8000u) ? 0u : 0x7fffu);
         sorted[i]=(key<<16)|slot;
-        ++lo[key&255u]; ++hi[key>>8];
-    }
-    uint32_t a=0,b=0;
-    for(uint32_t i=0;i<256;++i) {
-        const uint32_t x=lo[i],y=hi[i];
-        lo[i]=a; hi[i]=b; a+=x; b+=y;
-    }
-    for(uint32_t i=0;i<n;++i) {
-        const uint32_t word=sorted[i];
-        temp[lo[(word>>16)&255u]++]=word;
-    }
-    for(uint32_t i=0;i<n;++i) {
-        const uint32_t word=temp[i];
-        const uint32_t rank=hi[word>>24]++;
-        if(rank<K) sorted[rank]=word;
+        ++hi[key>>L];
     }
     const uint32_t used=n<K ? n : K;
+    uint32_t bins=0,m=0;
+    while(bins<HI && m<used) {
+        const uint32_t size=hi[bins];
+        hi[bins++]=m;
+        m+=size;
+    }
+    // Retain the entire boundary bucket to resolve BF16 ties globally.
+    for(uint32_t i=0;i<n;++i) {
+        const uint32_t pair=sorted[i], b=pair>>(16+L);
+        if(b<bins) temp[hi[b]++]=pair;
+    }
+    uint32_t first_in_bin=0;
+    for(uint32_t i=0;i<bins;++i) {
+        const uint32_t end=hi[i];
+        if(end==first_in_bin) continue;
+        if(end==first_in_bin+1) {
+            sorted[first_in_bin]=temp[first_in_bin];
+        } else {
+            for(uint32_t j=0;j<LO;++j) lo[j]=0;
+            for(uint32_t j=first_in_bin;j<end;++j)
+                ++lo[(temp[j]>>16)&(LO-1)];
+            uint32_t sum=first_in_bin;
+            for(uint32_t j=0;j<LO;++j) {
+                const uint32_t size=lo[j]; lo[j]=sum; sum+=size;
+            }
+            for(uint32_t j=first_in_bin;j<end;++j) {
+                const uint32_t pair=temp[j];
+                const uint32_t rank=lo[(pair>>16)&(LO-1)]++;
+                if(rank<K) sorted[rank]=pair;
+            }
+        }
+        first_in_bin=end;
+    }
     for(uint32_t i=0;i<used;++i) {
         const uint32_t pair=sorted[i], key=pair>>16, slot=pair&65535u;
         values[i]=key ^ ((key&0x8000u) ? 0u : 0x7fffu);
