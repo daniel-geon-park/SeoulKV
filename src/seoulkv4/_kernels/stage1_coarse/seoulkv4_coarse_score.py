@@ -107,6 +107,75 @@ def _selector_capacity(cells, groups):
     return _SelectorCapacity(chunks, max(map(len, groups)))
 
 
+# Each packed pair contains alternate nibbles of two native BFP4 tiles.
+# Expand it once per immutable codebook and retain the packed source for Fine.
+EXPAND = r"""
+    constexpr uint32_t D=get_compile_time_arg_val(BUILD_CT_DIM);
+    constexpr uint32_t BYTES=D/32*576, chunk=D*8;
+    const uint32_t first=get_arg_val<uint32_t>(BUILD_RT_FIRST);
+    const uint32_t end=get_arg_val<uint32_t>(BUILD_RT_STOP);
+    const uint32_t buf=get_write_ptr(BUILD_SCRATCH), dst=buf+chunk;
+    using Words=volatile tt_l1_ptr uint32_t*;
+    for(uint32_t page=0;page<D/32;++page) {
+        auto head=reinterpret_cast<Words>(dst+page*576);
+        for(uint32_t i=0;i<16;++i) head[i]=0x80808080u;
+    }
+    for(uint32_t p=first;p<end;++p) {
+        noc_async_read(packed.get_noc_addr(p>>1)+(p&1)*chunk,buf,chunk);
+        noc_async_read_barrier();
+        for(uint32_t pair=0;pair<D/64;++pair) {
+            auto data=reinterpret_cast<Words>(buf+pair*512);
+            auto lo=reinterpret_cast<Words>(dst+pair*1152+64);
+            auto hi=lo+144;
+            #pragma GCC unroll 8
+            for(uint32_t i=0;i<128;++i) {
+                const uint32_t x=data[i];
+                lo[i]=(x<<1)&0x66666666u;
+                hi[i]=(x>>1)&0x66666666u;
+            }
+        }
+        noc_async_write(dst,expanded.get_noc_addr(p),BYTES);
+        noc_async_write_barrier();
+    }
+"""
+
+
+def prepare_operands(tt, device, buffers, dim):
+    """Create per-engine BFP4 operands before the first Coarse invocation."""
+    from seoulkv4._build.dm import allocate, dataflow_program
+
+    # Do not undo the memory policy of a DRAM-parked layer cache.
+    if any(
+        tt.get_memory_config(cell["upper"]).buffer_type != tt.BufferType.L1
+        for cell in buffers["coarse"]
+    ):
+        return buffers
+    grid = device.compute_with_storage_grid_size()
+    native = dim // 32 * 576
+    cells = []
+    for cell in buffers["coarse"]:
+        packed = cell["upper"]
+        pages = packed.shape[0] * 2
+        workers = min(110, grid.x * grid.y, pages)
+        expanded = allocate(tt, device, pages, native, tt.uint8, l1=True)
+        op = dataflow_program(
+            tt,
+            device,
+            EXPAND,
+            dict(packed=packed, expanded=expanded),
+            pages=dict(packed=16 * dim, expanded=native),
+            scalars=dict(dim=dim),
+            jobs=[
+                dict(first=i * pages // workers, stop=(i + 1) * pages // workers)
+                for i in range(workers)
+            ],
+            scratch=dim * 8 + native,
+        )
+        tt.generic_op(*op)
+        cells.append(dict(cell, expanded=expanded))
+    return dict(buffers, coarse=cells)
+
+
 def build_cell(
     tt,
     device,
@@ -248,6 +317,7 @@ def build_cell(
     )
 
     reader_text, compute, writer_text = coarse_sources(
+        cached="expanded" in static_buffers,
         select=select,
         debug_heads=debug_heads,
         wait_query=wait_query,
@@ -262,7 +332,11 @@ def build_cell(
         "writer", select=select, debug_heads=debug_heads, workers=len(points)
     )
     reader_tensors = dict(
-        upper=upper, scales=scales, residual=residual, qnorm=qnorm, query=query
+        upper=static_buffers.get("expanded", upper),
+        scales=scales,
+        residual=residual,
+        qnorm=qnorm,
+        query=query,
     )
     writer_tensors = dict(output=selection["output"] if select else output)
     if debug_heads:
@@ -331,7 +405,7 @@ def build_cell(
 
     kernels = _descriptors(tt, groups.values())
     descriptor = tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=semaphores)
-    io = [upper, scales, residual, qnorm, query]
+    io = list(reader_tensors.values())
     if output is not None:
         io.append(output)
     if selection is not None:

@@ -27,7 +27,9 @@ BFP4_HEADERS = r"""        #pragma GCC unroll 16
 # joins four consecutive lanes into the exact eight-centroid word Fine reads.
 # Both data movers count disjoint 32-centroid blocks in the PACK buffer.
 # Only a partial worker needs to write anything back to this buffer.
-DENSE_MASKS = DIRECTORY_DEFINES + r"""
+DENSE_MASKS = (
+    DIRECTORY_DEFINES
+    + r"""
 FORCE_INLINE uint32_t count_masks(uint32_t begin, uint32_t end, uint32_t live) {
     const auto masks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         get_read_ptr(SKV4_CB_MASK_WORDS));
@@ -56,9 +58,12 @@ FORCE_INLINE uint32_t count_masks(uint32_t begin, uint32_t end, uint32_t live) {
     return count;
 }
 """
+)
 
 
-def reader(*, select, debug_heads, profile, wait_query=False, head_dim=256):
+def reader(
+    *, cached=False, select, debug_heads, profile, wait_query=False, head_dim=256
+):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -66,6 +71,7 @@ def reader(*, select, debug_heads, profile, wait_query=False, head_dim=256):
         raise ValueError("Coarse endpoint profile requires selection")
     return (
         cpp_defines(CB)
+        + f"#define SKV4_CODEGEN_READY_KEYS {int(cached)}\n"
         + semaphore_defines(SEM)
         + coarse_defines("reader", select=select, debug_heads=debug_heads)
         + profile_defines(profile=profile, select=select, debug_heads=debug_heads)
@@ -111,7 +117,12 @@ void kernel_main() {
     constexpr auto ra = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     constexpr auto na = TensorAccessorArgs<ra.next_compile_time_args_offset()>();
     constexpr auto qa = TensorAccessorArgs<na.next_compile_time_args_offset()>();
+#if SKV4_CODEGEN_READY_KEYS
+    constexpr uint32_t native_bytes=SKV4_TILES*576;
+    const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), native_bytes);
+#else
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 16 * SKV4_DIM);
+#endif
     const auto scales = TensorAccessor(sa, get_arg_val<uint32_t>(SKV4_ARG_RT_SCALES), 64);
     const auto residual = TensorAccessor(ra, get_arg_val<uint32_t>(SKV4_ARG_RT_RESIDUAL), 64);
     const auto qnorm = TensorAccessor(na, get_arg_val<uint32_t>(SKV4_ARG_RT_QNORM), 64);
@@ -121,13 +132,21 @@ void kernel_main() {
 #if !SKV4_CODEGEN_SELECT
     auto operand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_DECODED_KEYS));
 #endif
-    // Begin BFP4 expansion while query preparation is still running.
+    // Stream native or packed operands while query preparation runs.
     // Only the first operand batch can be consumed before Q is ready.
     constexpr uint32_t group = 2;
     static_assert(SKV4_COARSE_OPERAND_BATCH % group == 0);
     auto stream_upper = [&](uint32_t begin, uint32_t end) {
         for (uint32_t chunk = begin; chunk < end; chunk += group) {
             const uint32_t span = chunk + group <= end ? group : 1;
+#if SKV4_CODEGEN_READY_KEYS
+            cb_reserve_back(SKV4_CB_DECODED_KEYS,span*SKV4_TILES);
+            const uint32_t ptr=get_write_ptr(SKV4_CB_DECODED_KEYS);
+            for(uint32_t t=0;t<span;++t)
+                noc_async_read(upper.get_noc_addr(first_chunk+chunk+t),ptr+t*native_bytes,native_bytes);
+            noc_async_read_barrier();
+            cb_push_back(SKV4_CB_DECODED_KEYS,span*SKV4_TILES);
+#else
             cb_reserve_back(SKV4_CB_PACKED_UPPER, span);
             const uint32_t ptr = get_write_ptr(SKV4_CB_PACKED_UPPER);
             for (uint32_t t = 0; t < span; ++t) {
@@ -138,6 +157,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(SKV4_CB_PACKED_UPPER, span);
+#endif
         }
     };
     const uint32_t early = CHUNKS < SKV4_COARSE_OPERAND_BATCH
@@ -224,8 +244,10 @@ void kernel_main() {
     }
     noc_async_read_barrier();
 #if SKV4_CODEGEN_SELECT
+#if !SKV4_CODEGEN_READY_KEYS
     cb_wait_front(SKV4_CB_HEADER_READY, 1);
     cb_pop_front(SKV4_CB_HEADER_READY, 1);
+#endif
 #endif
     cb_push_back(SKV4_CB_NORMS, pages);
     cb_push_back(SKV4_CB_METADATA, 1);
@@ -331,7 +353,7 @@ void kernel_main() {
     )
 
 
-def compute(*, select, debug_heads, profile, head_dim=256, live_mask=15):
+def compute(*, cached=False, select, debug_heads, profile, head_dim=256, live_mask=15):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -339,6 +361,7 @@ def compute(*, select, debug_heads, profile, head_dim=256, live_mask=15):
         raise ValueError("Coarse endpoint profile requires selection")
     return (
         cpp_defines(CB)
+        + f"#define SKV4_CODEGEN_READY_KEYS {int(cached)}\n"
         + semaphore_defines(SEM)
         + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + coarse_defines("compute", select=select, debug_heads=debug_heads)
@@ -817,6 +840,7 @@ void kernel_main() {
             const uint32_t remaining=N/32-first;
             const uint32_t count=remaining<SKV4_COARSE_OPERAND_BATCH
                 ?remaining:SKV4_COARSE_OPERAND_BATCH;
+#if !SKV4_CODEGEN_READY_KEYS
             cb_wait_front(SKV4_CB_PACKED_UPPER,1);
             // Decode a bounded batch before switching to matrix/score PACK.
             // Keep global chunk indices for scale/norm lookup and tail batches.
@@ -839,6 +863,7 @@ void kernel_main() {
             skv_sum_CO_C_DECODE+=skv_tick()-tp_CO_C_DECODE;
 #endif
 #endif
+#endif
             // All reads of query-dependent data are below this join.
             if (first == 0) {
                 cb_wait_front(SKV4_CB_METADATA,1);
@@ -852,6 +877,10 @@ void kernel_main() {
                 if constexpr(PHASE==2) {
                     static_assert(SKV4_COARSE_OPERAND_BATCH == 24);
                     tile_regs_acquire();
+#if SKV4_CODEGEN_READY_KEYS
+                    if(first) copy_tile_to_dst_init_short_with_dt(SKV4_CB_DECODED_KEYS,SKV4_CB_NORMS);
+                    else
+#endif
                     copy_tile_to_dst_init_short_with_dt(SKV4_CB_PACKED_UPPER, SKV4_CB_NORMS);
                     copy_tile(SKV4_CB_NORMS, first / 24, 4);
                     // Matrix maps Q -> SrcB, K -> SrcA, unlike tile-copy.
@@ -1127,7 +1156,7 @@ void kernel_main() {
     )
 
 
-def writer(*, select, debug_heads, profile):
+def writer(*, cached=False, select, debug_heads, profile):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -1135,6 +1164,7 @@ def writer(*, select, debug_heads, profile):
         raise ValueError("Coarse endpoint profile requires selection")
     return (
         cpp_defines(CB)
+        + f"#define SKV4_CODEGEN_READY_KEYS {int(cached)}\n"
         + semaphore_defines(SEM)
         + coarse_defines("writer", select=select, debug_heads=debug_heads)
         + profile_defines(profile=profile, select=select, debug_heads=debug_heads)
@@ -1167,6 +1197,7 @@ uint32_t skv_sum_CO_W_REPLAY_CLEANUP; uint32_t skv_end_CO_W_REPLAY_CLEANUP; bool
             + r"""#endif
 void kernel_main() {
 #if SKV4_CODEGEN_SELECT
+#if !SKV4_CODEGEN_READY_KEYS
     // The BRISC runs independently of the early packed reads. Every
     // 576B BFP4 page has a constant 64B header disjoint from row PACK.
     cb_reserve_back(SKV4_CB_HEADER_READY, 1);
@@ -1178,6 +1209,7 @@ void kernel_main() {
             + r"""    }
     __sync_synchronize();
     cb_push_back(SKV4_CB_HEADER_READY, 1);
+#endif
 #if SKV4_PROFILE
     skv_sum_CO_W_INTERVAL_COPY=0;skv_sum_CO_W_SCORE_ROUTE=0;skv_sum_CO_W_FRONTIER=0;skv_sum_CO_W_THRESHOLD=0;skv_sum_CO_W_MASK=0;skv_sum_CO_W_PREFIX=0;skv_sum_CO_W_EXPORT=0;skv_sum_CO_W_REPLAY_CLEANUP=0;skv_valid_CO_W_INTERVAL_COPY=false;skv_valid_CO_W_SCORE_ROUTE=false;skv_valid_CO_W_FRONTIER=false;skv_valid_CO_W_THRESHOLD=false;skv_valid_CO_W_MASK=false;skv_valid_CO_W_PREFIX=false;skv_valid_CO_W_EXPORT=false;skv_valid_CO_W_REPLAY_CLEANUP=false;
 #endif

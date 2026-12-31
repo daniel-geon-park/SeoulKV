@@ -75,6 +75,12 @@ def initialize(ttnn, device, q, index, args):
         raise ValueError(
             "Stage 1.6 middle-plane storage has the wrong physical page size"
         )
+    if layout.requires_tile_join:
+        from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import (
+            prepare_operands,
+        )
+
+        static = prepare_operands(ttnn, device, static, d)
     stage1_state = stage1_live.prepare(
         ttnn, device, q, args, index=index, static_buffers=static
     )
@@ -91,6 +97,11 @@ def initialize(ttnn, device, q, index, args):
             static,
             stage1_state,
             _visible_end(ttnn, device, args),
+        )
+        state["shared"]["coarse_key_bytes"] = sum(
+            prod(cell["expanded"].shape)
+            for cell in static["coarse"]
+            if "expanded" in cell
         )
         check_status(state)
         return state
@@ -337,6 +348,9 @@ def metadata(state):
         ]
         common["stage1"]["wave_coarse_worker_groups"] = [
             stage["coarse_worker_groups"] for stage in stages
+        ]
+        common["stage1"]["coarse_operand_l1_bytes"] = state["shared"][
+            "coarse_key_bytes"
         ]
         common["stage1"]["wave_slots"] = [len(stage["tasks"]) for stage in stages]
         common["query_binding"]["derived_query_bytes"] = sum(
