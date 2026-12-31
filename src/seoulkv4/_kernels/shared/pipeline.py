@@ -39,10 +39,11 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             (2, 4, 8), pools.capacities(layout, index._zones, args), strict=True
         )
     }
-    bitmap, partials, merge = ingest.build(
+    bitmap, directory, partials, merge = ingest.build(
         tt, device, layout, stages, index._spec, static, inputs[2]
     )
     add("cluster_bitmap", bitmap)
+    add("cluster_directory", directory)
     add("cluster_ingest", partials)
     add("cluster_compact", merge)
     scores, frontiers = {}, {}
@@ -156,7 +157,7 @@ def metadata(state):
         ),
         "stage15_cluster_ingest": {
             "owner": f"one mask per tile and {ingest.WORKERS_PER_KV} posting workers per KV head",
-            "program_count": 3,
+            "program_count": 4,
             "dedup": "union of selected CIDs in global posting order",
         },
         "stage15_per_head": shared["m15"],

@@ -31,9 +31,53 @@ TILE_MASK = r"""
 """
 
 
+# A directory page owns 512 adjacent centroids, then its count and status.
+# A posting worker still needs the entire KV mask for nonlocal mate tests.
+DIRECTORY = r"""
+    constexpr uint32_t BLOCKS=get_compile_time_arg_val(BUILD_CT_BLOCKS);
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_DIRECTORY_PAGES);
+    constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t nc=get_arg_val<uint32_t>(BUILD_RT_NC);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    const uint32_t input=base+BLOCKS*64, data=input+BLOCKS*64;
+    using Words=volatile tt_l1_ptr uint32_t*;
+    auto status=reinterpret_cast<Words>(base);
+    auto masks_in=reinterpret_cast<Words>(input);
+    auto result=reinterpret_cast<Words>(data);
+    for(uint32_t b=0;b<BLOCKS;++b)
+        noc_async_read(masks.get_noc_addr(kv*BLOCKS+b),base+b*64,64);
+    noc_async_read_barrier();
+    uint32_t error=0;
+    for(uint32_t b=0;b<BLOCKS;++b) error|=status[b*16+1];
+    for(uint32_t page=lane;page<(nc+511)/512;page+=WORKERS) {
+        for(uint32_t b=0;b<BLOCKS;++b)
+            noc_async_read(masks.get_noc_addr(kv*BLOCKS+b)+(page+1)*64,input+b*64,64);
+        noc_async_read_barrier();
+        uint32_t count=0;
+        for(uint32_t w=0;w<16;++w) {
+            uint32_t bits=0;
+            if(page*512+w*32<nc) {
+                #pragma GCC unroll 16
+                for(uint32_t b=0;b<BLOCKS;++b) bits|=masks_in[b*16+w];
+            }
+            result[w]=bits;
+            const uint32_t pairs=bits-((bits>>1)&0x55555555u);
+            const uint32_t fours=(pairs&0x33333333u)+((pairs>>2)&0x33333333u);
+            const uint32_t bytes=(fours+(fours>>4))&0x0f0f0f0fu;
+            count+=(bytes*0x01010101u)>>24;
+        }
+        result[16]=count;
+        result[17]=error;
+        noc_async_write(data,directory.get_noc_addr(kv*PAGES+page),128);
+        noc_async_write_barrier();
+    }
+"""
+
+
 INGEST = r"""
-    constexpr uint32_t BLOCKS = get_compile_time_arg_val(BUILD_CT_BLOCKS);
-    constexpr uint32_t BYTES = get_compile_time_arg_val(BUILD_CT_MASK_BYTES);
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_DIRECTORY_PAGES);
     constexpr uint32_t STRIDE = get_compile_time_arg_val(BUILD_CT_STRIDE);
     constexpr uint32_t CAP = get_compile_time_arg_val(BUILD_CT_CAPACITY);
     constexpr uint32_t ROWS = get_compile_time_arg_val(BUILD_CT_ROWS);
@@ -50,30 +94,21 @@ INGEST = r"""
     using Words = volatile tt_l1_ptr uint32_t*;
     auto meta = reinterpret_cast<Words>(base);
     noc_async_read(counts.get_noc_addr(kv), base, 64);
-    const uint32_t bitmap_addr=base+128;
     const uint32_t words=(nc+31)/32;
+    const uint32_t bitmap_addr=base+128, chunks=(words+15)/16;
     auto bitmap=reinterpret_cast<Words>(bitmap_addr);
-    auto limits=reinterpret_cast<Words>(bitmap_addr+8192);
-    const uint32_t tmp=bitmap_addr+16384;
-    auto headers=reinterpret_cast<Words>(tmp);
-    for(uint32_t block=0;block<BLOCKS;++block)
-        noc_async_read(masks.get_noc_addr(kv*BLOCKS+block),tmp+block*BYTES,BYTES);
+    for(uint32_t page=0;page<chunks;++page)
+        noc_async_read(directory.get_noc_addr(kv*PAGES+page),bitmap_addr+page*128,128);
     noc_async_read_barrier();
     uint32_t error=meta[1], selected=0;
-    for(uint32_t block=0;block<BLOCKS;++block) error|=headers[block*(BYTES/4)+1];
-    for(uint32_t w=0;w<words;++w) {
-        uint32_t bits=0;
-        #pragma GCC unroll 16
-        for(uint32_t block=0;block<BLOCKS;++block)
-            bits|=headers[block*(BYTES/4)+16+w];
-        bitmap[w]=bits;
-        // Prefix counts skip prior workers' CIDs without walking their set bits.
-        const uint32_t pairs=bits-((bits>>1)&0x55555555u);
-        const uint32_t fours=(pairs&0x33333333u)+((pairs>>2)&0x33333333u);
-        const uint32_t bytes=(fours+(fours>>4))&0x0f0f0f0fu;
-        selected+=(bytes*0x01010101u)>>24;
-        limits[w]=selected;
+    for(uint32_t page=0;page<chunks;++page) {
+        error|=bitmap[page*32+17];
+        selected+=bitmap[page*32+16];
+        bitmap[page*32+16]=selected;
     }
+    auto limit=[&](uint32_t i){return bitmap[i*32+16];};
+    auto mask=[&](uint32_t w){return bitmap[(w/16)*32+w%16];};
+    const uint32_t tmp=bitmap_addr+16384;
 
     constexpr uint32_t BATCH=32;
     const uint32_t dp = tmp, rp = dp + BATCH*64;
@@ -104,7 +139,7 @@ INGEST = r"""
                 if (token<lo || token>=hi || mate==c || (mate>=nc && mate!=0xffffffffu)) {
                     error |= 8; continue;
                 }
-                if (mate<c && (bitmap[mate>>5] & (1u<<(mate&31u)))) continue;
+                if (mate<c && (mask(mate>>5) & (1u<<(mate&31u)))) continue;
                 if (n<CAP) {
                     out[n%ROWS]=token;
                     if ((n+1)%ROWS==0) {
@@ -117,15 +152,15 @@ INGEST = r"""
         }
     };
     const uint32_t first=selected*worker/WORKERS, end=selected*(worker+1)/WORKERS;
-    uint32_t left=0, right=words;
+    uint32_t left=0, right=chunks;
     while(left<right) {
         const uint32_t mid=left+(right-left)/2;
-        if(limits[mid]<=first) left=mid+1;
+        if(limit(mid)<=first) left=mid+1;
         else right=mid;
     }
-    uint32_t rank=left ? limits[left-1] : 0;
-    for (uint32_t w=left;w<words && rank<end && !error;++w) {
-        uint32_t word=bitmap[w];
+    uint32_t rank=left ? limit(left-1) : 0;
+    for (uint32_t w=left*16;w<words && rank<end && !error;++w) {
+        uint32_t word=mask(w);
         while(word && rank<end) {
             const uint32_t c=w*32+__builtin_ctz(word);
             word &= word-1;

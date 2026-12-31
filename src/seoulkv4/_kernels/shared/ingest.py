@@ -2,7 +2,12 @@
 
 from seoulkv4._build.dm import dataflow_program, allocate
 from seoulkv4._heads import SLOTS
-from seoulkv4._kernels.codegen.shared_ingest import TILE_MASK, INGEST, COMPACT
+from seoulkv4._kernels.codegen.shared_ingest import (
+    TILE_MASK,
+    DIRECTORY,
+    INGEST,
+    COMPACT,
+)
 from seoulkv4._kernels.shared.pools import ROWS, program
 from seoulkv4.config import STAGE16_PER_HEAD
 
@@ -48,6 +53,25 @@ def build(tt, device, layout, stages, spec, static, output):
         scratch=mask_bytes + max(t.shape[0] for t in fine) * 64,
     )
     bitmap = program(tt, [*handles, *fine[1:], *checks[1:]], desc)
+    pages_per_kv = width // 16 - 1
+    shards = min(96 // layout.n_kv_heads, pages_per_kv)
+    directory = allocate(tt, device, layout.n_kv_heads * pages_per_kv, 32, tt.uint32)
+    counts = dataflow_program(
+        tt,
+        device,
+        DIRECTORY,
+        dict(masks=masks, directory=directory),
+        pages=dict(masks=mask_bytes, directory=128),
+        scalars=dict(
+            blocks=layout.blocks, directory_pages=pages_per_kv, workers=shards
+        ),
+        jobs=[
+            dict(kv=kv, nc=cell.ncentroids, lane=lane)
+            for kv, cell in enumerate(spec.cells)
+            for lane in range(shards)
+        ],
+        scratch=128 * (layout.blocks + 1),
+    )
     for kv, (cell, posting) in enumerate(
         zip(spec.cells, static["postings"], strict=True)
     ):
@@ -57,7 +81,7 @@ def build(tt, device, layout, stages, spec, static, output):
             pieces=pieces,
             parts=parts,
             counts=output.counts,
-            masks=masks,
+            directory=directory,
         )
         pages = {name: int(tensor.shape[-1]) * 4 for name, tensor in inputs.items()}
         pages["records"] = posting["pages"].shape[-1]
@@ -68,8 +92,7 @@ def build(tt, device, layout, stages, spec, static, output):
             inputs,
             pages=pages,
             scalars=dict(
-                blocks=layout.blocks,
-                mask_bytes=mask_bytes,
+                directory_pages=pages_per_kv,
                 stride=pages_per_worker,
                 capacity=pages_per_worker * ROWS,
                 rows=ROWS,
@@ -87,7 +110,7 @@ def build(tt, device, layout, stages, spec, static, output):
                 )
                 for lane in range(workers)
             ],
-            scratch=max(65536, 128 + 16384 + layout.blocks * mask_bytes),
+            scratch=65536,
             worker_offset=kv * workers,
         )
         io.extend(handles)
@@ -98,6 +121,7 @@ def build(tt, device, layout, stages, spec, static, output):
     )
     return (
         bitmap,
+        program(tt, *counts),
         gather,
         compact(
             tt,
