@@ -103,7 +103,37 @@ LOCAL_SELECT = r"""
 """
 
 
-SELECT = r"""
+PREFIX_MARK = r"""
+    auto mark=[&](uint32_t pos) {
+        if(pos>=n) { work[0]=32; return; }
+        bits[pos/32]|=1u<<(pos&31);
+    };
+    if(used==K && PREFIX%64==0) {
+        // Each complete group of 64 physical lanes fixes logical rank
+        // bits 5 and 0..3. Visit those ranks in contiguous memory order.
+        constexpr uint32_t LIMIT=(PREFIX/1024)*32+(PREFIX%1024)/64;
+        for(uint32_t begin=0;begin<K;begin+=16) {
+            constexpr uint32_t mask=0x2fu;
+            const uint32_t field=begin&mask;
+            if(field>=LIMIT) continue;
+            const uint32_t count=LIMIT-field<16 ? LIMIT-field : 16;
+            #pragma GCC unroll 8
+            for(uint32_t i=0;i<count;++i) mark(positions[begin+i]);
+        }
+    } else {
+        // A partial frontier compacts invalid physical lanes first.
+        uint32_t marked=0;
+        for(uint32_t i=0;i<K && marked<PREFIX;++i) {
+            const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
+            if(rank>=used) continue;
+            ++marked;
+            mark(positions[rank]);
+        }
+    }
+"""
+
+SELECT = (
+    r"""
     constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
     [[maybe_unused]] constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
     constexpr uint32_t FAN=get_compile_time_arg_val(BUILD_CT_FAN);
@@ -174,16 +204,9 @@ SELECT = r"""
     auto bits=work+16;
     const uint32_t pages=(n+511)/512;
     for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
-    uint32_t marked=0;
-    for(uint32_t i=0;i<K && marked<PREFIX;++i) {
-        // Apply the physical prefix once, to the global K2048 ranks.
-        const uint32_t rank=((i&15)<<7)|(i&16)|((i&32)<<1)|((i>>6)&15)|((i>>10)<<5);
-        if(rank>=used) continue;
-        ++marked;
-        const uint32_t pos=positions[rank];
-        if(pos>=n) { work[0]=32; continue; }
-        bits[pos/32]|=1u<<(pos&31);
-    }
+"""
+    + PREFIX_MARK
+    + r"""
     const uint32_t masks_start=loc+HEAD*4;
     for(uint32_t page=0;page<=pages;++page) {
         noc_async_write(masks_start+page*64,masks.get_noc_addr(h*MASK_STRIDE+page),64);
@@ -193,6 +216,7 @@ SELECT = r"""
 #endif
     noc_async_write_barrier();
 """
+)
 
 
 # Stage 1.6 preserves the first (query, rank) within each source shard.
