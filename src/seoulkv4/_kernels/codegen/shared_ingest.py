@@ -1,8 +1,39 @@
 """Bounded metadata batches. A posting is owned by its first selected CID."""
 
+TILE_MASK = r"""
+    constexpr uint32_t BYTES=get_compile_time_arg_val(BUILD_CT_MASK_BYTES);
+    const uint32_t tile=get_arg_val<uint32_t>(BUILD_RT_TILE);
+    const uint32_t slot=get_arg_val<uint32_t>(BUILD_RT_SLOT);
+    const uint32_t nc=get_arg_val<uint32_t>(BUILD_RT_NC);
+    const uint32_t nf=get_arg_val<uint32_t>(BUILD_RT_FINE_PAGES);
+    const auto list=TensorAccessor(fine_args,get_arg_val<uint32_t>(BUILD_RT_SOURCE),64);
+    const auto status=TensorAccessor(errors_args,get_arg_val<uint32_t>(BUILD_RT_CHECK),64);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH), tmp=base+BYTES;
+    using Words=volatile tt_l1_ptr uint32_t*;
+    auto meta=reinterpret_cast<Words>(base);
+    auto packet=reinterpret_cast<Words>(tmp);
+    auto bitmap=meta+16;
+    noc_async_read(status.get_noc_addr(slot),base,64);
+    for(uint32_t i=0;i<nf;++i) noc_async_read(list.get_noc_addr(i),tmp+i*64,64);
+    for(uint32_t w=0;w<(nc+31)/32;++w) bitmap[w]=0;
+    noc_async_read_barrier();
+    const uint32_t n=packet[0];
+    uint32_t error=meta[1];
+    if(packet[1] || n>(nf-1)*16) error|=1;
+    else for(uint32_t i=0;i<n;++i) {
+        const uint32_t cid=packet[16+i];
+        if(cid>=nc) { error|=2; continue; }
+        bitmap[cid>>5]|=1u<<(cid&31u);
+    }
+    meta[1]=error;
+    noc_async_write(base,masks.get_noc_addr(tile),BYTES);
+    noc_async_write_barrier();
+"""
+
+
 INGEST = r"""
     constexpr uint32_t BLOCKS = get_compile_time_arg_val(BUILD_CT_BLOCKS);
-    constexpr uint32_t SLOTS = get_compile_time_arg_val(BUILD_CT_SLOTS);
+    constexpr uint32_t BYTES = get_compile_time_arg_val(BUILD_CT_MASK_BYTES);
     constexpr uint32_t STRIDE = get_compile_time_arg_val(BUILD_CT_STRIDE);
     constexpr uint32_t CAP = get_compile_time_arg_val(BUILD_CT_CAPACITY);
     constexpr uint32_t ROWS = get_compile_time_arg_val(BUILD_CT_ROWS);
@@ -14,49 +45,40 @@ INGEST = r"""
     const uint32_t nc = get_arg_val<uint32_t>(BUILD_RT_NC);
     const uint32_t lo = get_arg_val<uint32_t>(BUILD_RT_LO);
     const uint32_t hi = get_arg_val<uint32_t>(BUILD_RT_HI);
-    const uint32_t nf = get_arg_val<uint32_t>(BUILD_RT_FINE_PAGES);
     const uint32_t nr = get_arg_val<uint32_t>(BUILD_RT_RECORD_PAGES);
     const uint32_t base = get_write_ptr(BUILD_SCRATCH);
     using Words = volatile tt_l1_ptr uint32_t*;
     auto meta = reinterpret_cast<Words>(base);
     noc_async_read(counts.get_noc_addr(kv), base, 64);
-    const uint32_t bitmap_addr = base + 128;
-    auto bitmap = reinterpret_cast<Words>(bitmap_addr);
-    const uint32_t words = (nc+31)/32;
-    const uint32_t tmp = bitmap_addr + 8192;
-    auto packet = reinterpret_cast<Words>(tmp);
-    for (uint32_t i = 0; i < words; ++i) bitmap[i] = 0;
+    const uint32_t bitmap_addr=base+128;
+    const uint32_t words=(nc+31)/32;
+    auto bitmap=reinterpret_cast<Words>(bitmap_addr);
+    auto limits=reinterpret_cast<Words>(bitmap_addr+8192);
+    const uint32_t tmp=bitmap_addr+16384;
+    auto headers=reinterpret_cast<Words>(tmp);
+    for(uint32_t block=0;block<BLOCKS;++block)
+        noc_async_read(masks.get_noc_addr(kv*BLOCKS+block),tmp+block*BYTES,BYTES);
     noc_async_read_barrier();
-    // No later submission may hide an earlier failure in the queue.
-    uint32_t error = meta[1];
-    uint32_t selected=0;
-    for (uint32_t block=0; block<BLOCKS; ++block) {
-        const uint32_t tile = kv*BLOCKS + block;
-        const auto status = TensorAccessor(errors0_args,
-            get_arg_val<uint32_t>(BUILD_RT_ERRORS0 + tile/SLOTS), 64);
-        const auto list = TensorAccessor(fine0_args,
-            get_arg_val<uint32_t>(BUILD_RT_FINE0 + block), 64);
-        noc_async_read(status.get_noc_addr(tile % SLOTS), base+64, 64);
-        // P <= 512 and four rows per tile, plus one 64-byte header.
-        for (uint32_t i=0; i<nf; ++i)
-            noc_async_read(list.get_noc_addr(i), tmp + i*64, 64);
-        noc_async_read_barrier();
-        error |= meta[17];
-        const uint32_t n = packet[0];
-        if (packet[1] || n > (nf-1)*16) { error |= 1; continue; }
-        for (uint32_t i=0; i<n; ++i) {
-            const uint32_t cid=packet[16+i];
-            if (cid >= nc) { error |= 2; continue; }
-            const uint32_t old=bitmap[cid>>5], flag=1u<<(cid&31u);
-            selected+=!(old&flag);
-            bitmap[cid>>5]=old|flag;
-        }
+    uint32_t error=meta[1], selected=0;
+    for(uint32_t block=0;block<BLOCKS;++block) error|=headers[block*(BYTES/4)+1];
+    for(uint32_t w=0;w<words;++w) {
+        uint32_t bits=0;
+        #pragma GCC unroll 16
+        for(uint32_t block=0;block<BLOCKS;++block)
+            bits|=headers[block*(BYTES/4)+16+w];
+        bitmap[w]=bits;
+        // Prefix counts skip prior workers' CIDs without walking their set bits.
+        const uint32_t pairs=bits-((bits>>1)&0x55555555u);
+        const uint32_t fours=(pairs&0x33333333u)+((pairs>>2)&0x33333333u);
+        const uint32_t bytes=(fours+(fours>>4))&0x0f0f0f0fu;
+        selected+=(bytes*0x01010101u)>>24;
+        limits[w]=selected;
     }
 
     constexpr uint32_t BATCH=32;
-    const uint32_t dp = tmp + 129*64, rp = dp + BATCH*64;
+    const uint32_t dp = tmp, rp = dp + BATCH*64;
     const uint32_t op = rp + BATCH*512;
-    static_assert(128+8192+129*64+BATCH*(64+512)+ROWS*4 <= 65536);
+    static_assert(128+16384+BATCH*(64+512)+ROWS*4 <= 65536);
     auto desc = reinterpret_cast<Words>(dp);
     auto out = reinterpret_cast<Words>(op);
     uint32_t cid[BATCH];
@@ -95,8 +117,14 @@ INGEST = r"""
         }
     };
     const uint32_t first=selected*worker/WORKERS, end=selected*(worker+1)/WORKERS;
-    uint32_t rank=0;
-    for (uint32_t w=0;w<words && rank<end && !error;++w) {
+    uint32_t left=0, right=words;
+    while(left<right) {
+        const uint32_t mid=left+(right-left)/2;
+        if(limits[mid]<=first) left=mid+1;
+        else right=mid;
+    }
+    uint32_t rank=left ? limits[left-1] : 0;
+    for (uint32_t w=left;w<words && rank<end && !error;++w) {
         uint32_t word=bitmap[w];
         while(word && rank<end) {
             const uint32_t c=w*32+__builtin_ctz(word);

@@ -2,7 +2,7 @@
 
 from seoulkv4._build.dm import dataflow_program, allocate
 from seoulkv4._heads import SLOTS
-from seoulkv4._kernels.codegen.shared_ingest import INGEST, COMPACT
+from seoulkv4._kernels.codegen.shared_ingest import TILE_MASK, INGEST, COMPACT
 from seoulkv4._kernels.shared.pools import ROWS, program
 from seoulkv4.config import STAGE16_PER_HEAD
 
@@ -21,24 +21,43 @@ def build(tt, device, layout, stages, spec, static, output):
     pieces = allocate(tt, device, owners * pages_per_worker, ROWS, tt.uint32)
     io, kernels, cbs = [], [], []
     fine = [tensor for stage in stages for tensor in stage["cluster_ids"]]
+    checks = [stage["query_prepare"]["status"] for stage in stages]
+    width = 16 * (1 + (max(c.ncentroids for c in spec.cells) + 511) // 512)
+    masks = allocate(tt, device, len(fine), width, tt.uint32)
+    mask_bytes = width * 4
+    # Convert each independent Fine packet once. Its mask and validation
+    # status are then immutable throughout the posting pass.
+    handles, desc = dataflow_program(
+        tt,
+        device,
+        TILE_MASK,
+        dict(fine=fine[0], errors=checks[0], masks=masks),
+        pages=dict(fine=64, errors=64, masks=mask_bytes),
+        scalars=dict(mask_bytes=mask_bytes),
+        jobs=[
+            dict(
+                tile=i,
+                slot=i % SLOTS,
+                nc=spec.cells[job.kv].ncentroids,
+                fine_pages=fine[i].shape[0],
+                source=fine[i].buffer_address(),
+                check=checks[i // SLOTS].buffer_address(),
+            )
+            for i, job in enumerate(layout.tiles)
+        ],
+        scratch=mask_bytes + max(t.shape[0] for t in fine) * 64,
+    )
+    bitmap = program(tt, [*handles, *fine[1:], *checks[1:]], desc)
     for kv, (cell, posting) in enumerate(
         zip(spec.cells, static["postings"], strict=True)
     ):
-        start = kv * layout.blocks
-        slots = range(start, start + layout.blocks)
         inputs = dict(
             descriptors=posting["descriptors"],
             records=posting["pages"],
             pieces=pieces,
             parts=parts,
             counts=output.counts,
-        )
-        inputs.update({f"fine{i - start}": fine[i] for i in slots})
-        inputs.update(
-            {
-                f"errors{w}": stage["query_prepare"]["status"]
-                for w, stage in enumerate(stages)
-            }
+            masks=masks,
         )
         pages = {name: int(tensor.shape[-1]) * 4 for name, tensor in inputs.items()}
         pages["records"] = posting["pages"].shape[-1]
@@ -50,7 +69,7 @@ def build(tt, device, layout, stages, spec, static, output):
             pages=pages,
             scalars=dict(
                 blocks=layout.blocks,
-                slots=SLOTS,
+                mask_bytes=mask_bytes,
                 stride=pages_per_worker,
                 capacity=pages_per_worker * ROWS,
                 rows=ROWS,
@@ -64,12 +83,11 @@ def build(tt, device, layout, stages, spec, static, output):
                     nc=cell.ncentroids,
                     lo=cell.r0,
                     hi=cell.r1,
-                    fine_pages=fine[start].shape[0],
                     record_pages=posting["pages"].shape[0],
                 )
                 for lane in range(workers)
             ],
-            scratch=65536,
+            scratch=max(65536, 128 + 16384 + layout.blocks * mask_bytes),
             worker_offset=kv * workers,
         )
         io.extend(handles)
@@ -78,17 +96,21 @@ def build(tt, device, layout, stages, spec, static, output):
     gather = program(
         tt, io, tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
     )
-    return gather, compact(
-        tt,
-        device,
-        layout,
-        output,
-        pieces,
-        parts,
-        pages_per_worker,
-        workers=workers,
-        too_few=16,
-        too_many=16,
+    return (
+        bitmap,
+        gather,
+        compact(
+            tt,
+            device,
+            layout,
+            output,
+            pieces,
+            parts,
+            pages_per_worker,
+            workers=workers,
+            too_few=16,
+            too_many=16,
+        ),
     )
 
 
