@@ -7,8 +7,10 @@ INGEST = r"""
     constexpr uint32_t CAP = get_compile_time_arg_val(BUILD_CT_CAPACITY);
     constexpr uint32_t ROWS = get_compile_time_arg_val(BUILD_CT_ROWS);
     constexpr uint32_t PAGE = get_compile_time_arg_val(BUILD_CT_PAGE);
-    constexpr uint32_t MINIMUM = get_compile_time_arg_val(BUILD_CT_MINIMUM);
+    constexpr uint32_t WORKERS = get_compile_time_arg_val(BUILD_CT_WORKERS);
     const uint32_t kv = get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t worker=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t part=kv*WORKERS+worker;
     const uint32_t nc = get_arg_val<uint32_t>(BUILD_RT_NC);
     const uint32_t lo = get_arg_val<uint32_t>(BUILD_RT_LO);
     const uint32_t hi = get_arg_val<uint32_t>(BUILD_RT_HI);
@@ -27,6 +29,7 @@ INGEST = r"""
     noc_async_read_barrier();
     // No later submission may hide an earlier failure in the queue.
     uint32_t error = meta[1];
+    uint32_t selected=0;
     for (uint32_t block=0; block<BLOCKS; ++block) {
         const uint32_t tile = kv*BLOCKS + block;
         const auto status = TensorAccessor(errors0_args,
@@ -44,7 +47,9 @@ INGEST = r"""
         for (uint32_t i=0; i<n; ++i) {
             const uint32_t cid=packet[16+i];
             if (cid >= nc) { error |= 2; continue; }
-            bitmap[cid>>5] |= 1u << (cid&31u);
+            const uint32_t old=bitmap[cid>>5], flag=1u<<(cid&31u);
+            selected+=!(old&flag);
+            bitmap[cid>>5]=old|flag;
         }
     }
 
@@ -81,7 +86,7 @@ INGEST = r"""
                 if (n<CAP) {
                     out[n%ROWS]=token;
                     if ((n+1)%ROWS==0) {
-                        noc_async_write(op,ids.get_noc_addr(kv*STRIDE+n/ROWS),ROWS*4);
+                        noc_async_write(op,pieces.get_noc_addr(part*STRIDE+n/ROWS),ROWS*4);
                         noc_async_write_barrier();
                     }
                 }
@@ -89,11 +94,14 @@ INGEST = r"""
             }
         }
     };
-    for (uint32_t w=0;w<words && !error;++w) {
+    const uint32_t first=selected*worker/WORKERS, end=selected*(worker+1)/WORKERS;
+    uint32_t rank=0;
+    for (uint32_t w=0;w<words && rank<end && !error;++w) {
         uint32_t word=bitmap[w];
-        while(word) {
+        while(word && rank<end) {
             const uint32_t c=w*32+__builtin_ctz(word);
             word &= word-1;
+            if(rank++<first) continue;
             cid[fill]=c;
             noc_async_read(descriptors.get_noc_addr(c/16),dp+fill*64,64);
             ++fill; ++clusters;
@@ -104,13 +112,78 @@ INGEST = r"""
     }
     noc_async_read_barrier();
     if (fill) flush();
-    if (n<MINIMUM || n>CAP) error |= 16;
+    if (n>CAP || clusters!=end-first) error |= 16;
     if (!error && n%ROWS) {
         for (uint32_t i=n%ROWS;i<ROWS;++i) out[i]=0xffffffffu;
-        noc_async_write(op,ids.get_noc_addr(kv*STRIDE+n/ROWS),ROWS*4);
+        noc_async_write(op,pieces.get_noc_addr(part*STRIDE+n/ROWS),ROWS*4);
         noc_async_write_barrier();
     }
     meta[0]=error ? 0 : n; meta[1]=error; meta[2]=clusters; meta[3]=n;
-    noc_async_write(base, counts.get_noc_addr(kv),64);
+    noc_async_write(base, parts.get_noc_addr(part),64);
     noc_async_write_barrier();
+"""
+
+
+COMPACT = r"""
+    constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    constexpr uint32_t CAP=get_compile_time_arg_val(BUILD_CT_CAPACITY);
+    constexpr uint32_t MINIMUM=get_compile_time_arg_val(BUILD_CT_MINIMUM);
+    constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
+    constexpr uint32_t PART_PAGES=get_compile_time_arg_val(BUILD_CT_PART_PAGES);
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    using Words=volatile tt_l1_ptr uint32_t*;
+    auto summary=reinterpret_cast<Words>(base);
+    auto meta=reinterpret_cast<Words>(base+64);
+    const uint32_t src=base+64+WORKERS*64, dst=src+128;
+    auto input=reinterpret_cast<Words>(src);
+    auto output=reinterpret_cast<Words>(dst);
+    static_assert(64+WORKERS*64+256<=2048);
+    for(uint32_t i=0;i<WORKERS;++i)
+        noc_async_read(parts.get_noc_addr(kv*WORKERS+i),base+64+i*64,64);
+    noc_async_read_barrier();
+    uint32_t error=0, n=0, clusters=0;
+    for(uint32_t i=0;i<WORKERS;++i) {
+        error|=meta[i*16+1];
+        n+=meta[i*16];
+        clusters+=meta[i*16+2];
+    }
+    if(n<MINIMUM || n>CAP) error|=16;
+    if(!error) {
+        const uint32_t total=(n+31)/32;
+        const uint32_t first=total*lane/WORKERS, end=total*(lane+1)/WORKERS;
+        uint32_t part=0, start=0, limit=meta[0];
+        for(uint32_t page=first;page<end;++page) {
+            uint32_t pos=page*32, used=0;
+            while(used<32 && pos<n) {
+                while(pos>=limit && part+1<WORKERS) {
+                    start=limit;
+                    ++part;
+                    limit+=meta[part*16];
+                }
+                const uint32_t row=pos-start;
+                noc_async_read(pieces.get_noc_addr((kv*WORKERS+part)*PART_PAGES+row/32),src,128);
+                noc_async_read_barrier();
+                uint32_t count=32-(row&31);
+                if(count>limit-pos) count=limit-pos;
+                if(count>32-used) count=32-used;
+                for(uint32_t i=0;i<count;++i) output[used+i]=input[(row&31)+i];
+                pos+=count;
+                used+=count;
+            }
+            for(uint32_t i=used;i<32;++i) output[i]=0xffffffffu;
+            noc_async_write(dst,ids.get_noc_addr(kv*STRIDE+page),128);
+            noc_async_write_barrier();
+        }
+    }
+    if(!lane) {
+        summary[0]=error ? 0 : n;
+        summary[1]=error;
+        summary[2]=clusters;
+        summary[3]=n;
+        for(uint32_t i=4;i<16;++i) summary[i]=0;
+        noc_async_write(base,counts.get_noc_addr(kv),64);
+        noc_async_write_barrier();
+    }
 """

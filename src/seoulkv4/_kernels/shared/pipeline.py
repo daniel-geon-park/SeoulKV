@@ -39,10 +39,11 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             (2, 4, 8), pools.capacities(layout, index._zones, args), strict=True
         )
     }
-    add(
-        "cluster_union",
-        ingest.build(tt, device, layout, stages, index._spec, static, inputs[2]),
+    partials, merge = ingest.build(
+        tt, device, layout, stages, index._spec, static, inputs[2]
     )
+    add("cluster_ingest", partials)
+    add("cluster_compact", merge)
     scores, frontiers = {}, {}
     for bits, name, keep, prefix in (
         (2, "stage15", args.skv4_stage15_m, args.skv4_stage15_union_m),
@@ -153,10 +154,10 @@ def metadata(state):
         "query_waves": waves,
         "stage15_candidates": inputs[2].capacity,
         "stage15_page_size": shared["page"],
-        "stage15_program_count": waves + 3,
+        "stage15_program_count": waves + 4,
         "stage15_cluster_ingest": {
-            "owner": "one per KV head",
-            "program_count": 1,
+            "owner": f"{ingest.WORKERS_PER_KV} workers per KV head",
+            "program_count": 2,
             "dedup": "union of selected CIDs in global posting order",
         },
         "stage15_per_head": shared["m15"],
