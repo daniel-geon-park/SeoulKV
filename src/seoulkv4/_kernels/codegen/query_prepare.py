@@ -646,9 +646,21 @@ void kernel_main() {
     for (uint32_t tile = 0; tile < SKV4_QP_PACKET_BYTES / 2048; ++tile) {
         const uint32_t dest = worker * (SKV4_QP_PACKET_BYTES / 2048) + tile;
         noc_async_write(scratch + SKV4_QP_PACKET_BYTES + tile * 2048, fine.get_noc_addr(dest), 2048);
-        noc_async_write(scratch + 2 * SKV4_QP_PACKET_BYTES + tile * 2048, stage15.get_noc_addr(group * 8 + dest), 2048);
-        noc_async_write(scratch + 3 * SKV4_QP_PACKET_BYTES + tile * 2048, matrix.get_noc_addr(group * 16 + dest), 2048);
-        noc_async_write(scratch + 4 * SKV4_QP_PACKET_BYTES + tile * 2048, matrix.get_noc_addr(group * 16 + 8 + dest), 2048);
+        constexpr uint32_t fold=SKV4_QP_FOLD;
+        const uint32_t page=group/fold;
+        auto publish=[&](uint32_t plane,uint64_t addr) {
+            const uint32_t src=scratch+plane*SKV4_QP_PACKET_BYTES+tile*2048;
+            if constexpr(fold==1) {
+                noc_async_write(src,addr,2048);
+            } else {
+                addr+=(group%fold)*128;
+                noc_async_write(src,addr,128);
+                noc_async_write(src+512,addr+512,128);
+            }
+        };
+        publish(2,stage15.get_noc_addr(page*8+dest));
+        publish(3,matrix.get_noc_addr(page*16+dest));
+        publish(4,matrix.get_noc_addr(page*16+8+dest));
     }
     QP_END(W_ISSUE)
     QP_BEGIN(W_BARRIER)
@@ -752,6 +764,7 @@ def emit(
     upper_order=None,
     page_rows=4,
     writers=abi.WRITERS_PER_GROUP,
+    fold=1,
 ):
     """Emit a complete kernel from explicit ABI and static layout tables."""
     packet = abi.packet_bytes(writers)
@@ -774,6 +787,7 @@ def emit(
         + f"#define SKV4_QP_PACKET_ELEMENTS {elements}\n"
         + f"#define SKV4_QP_COLUMNS {256 // writers}\n"
         + f"#define SKV4_QP_WRITERS {writers}\n"
+        + f"#define SKV4_QP_FOLD {fold}\n"
         + query_metadata_defines()
         + PROFILE_MACROS
         + cpp_defines(abi.QueryPrepareCB)

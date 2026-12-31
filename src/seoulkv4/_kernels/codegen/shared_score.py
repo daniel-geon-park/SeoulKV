@@ -44,17 +44,18 @@ TRANSFER = r"""
     const uint32_t q_start=get_arg_val<uint32_t>(BUILD_RT_Q_START);
     // Every producer has the same interleaving and 2 KiB tile pitch.
     // Combine the live rows within each face before issuing the matmul.
-    constexpr uint32_t pitch=SKV4_CODEGEN_BITS==2 ? 8 : 16;
+    // One producer page supplies up to sixteen consecutive rows.
     const auto operand=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_OPERAND),2048);
-    const auto second=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_SECOND),2048);
+    [[maybe_unused]] const auto second=TensorAccessor(query_args,get_arg_val<uint32_t>(BUILD_RT_SECOND),2048);
     for(uint32_t t=0;t<SKV4_TILES;++t) {
         const uint32_t dst=get_write_ptr(SKV4_CB_QUERY)+t*HEADS*64;
-        for(uint32_t b=0;b<HEADS/4;++b) {
-            const uint32_t page=q_start+(b%4)*pitch+t;
-            const uint64_t src=b<4 ? operand.get_noc_addr(page) : second.get_noc_addr(page);
-            const uint32_t row=dst+(b/4)*1024+(b%4)*128;
-            noc_async_read(src,row,128);
-            noc_async_read(src+512,row+FACE_ROWS*32,128);
+        const uint64_t src=operand.get_noc_addr(q_start+t);
+        if constexpr(HEADS<16) {
+            noc_async_read(src,dst,HEADS*32);
+            noc_async_read(src+512,dst+HEADS*32,HEADS*32);
+        } else {
+            noc_async_read(src,dst,1024);
+            if constexpr(HEADS>16) noc_async_read(second.get_noc_addr(q_start+t),dst+1024,1024);
         }
     }
 #endif

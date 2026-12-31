@@ -82,6 +82,7 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     queries = [stage["query_prepare"][key] for stage in stages]
     grid = device.compute_with_storage_grid_size()
     workers = min(110, grid.x * grid.y) // len(tasks)
+    fold = min(q_rows, 16) // TILE_ROWS
     if workers == 0:
         raise ValueError("a score group needs at least one available worker")
     inputs = dict(
@@ -114,7 +115,11 @@ def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
             kv=job.kv,
             tile=job.first // TILE_ROWS,
             lane=lane,
-            q_start=(slot * 8 if bits == 2 else slot * 16 + 8 * int(bits == 8)),
+            q_start=(
+                slot // fold * 8
+                if bits == 2
+                else slot // fold * 16 + 8 * int(bits == 8)
+            ),
             operand=queries[wave].buffer_address(),
             second=queries[wave + int(q_rows > 16)].buffer_address(),
             prefix=prefixes[i].buffer_address(),

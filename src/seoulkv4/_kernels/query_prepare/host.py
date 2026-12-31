@@ -164,8 +164,15 @@ def build(
     ]
     fine = [allocate((1, 1, 32, 256), tiled=True) for _ in tasks]
     norm = [allocate((1, 64), dtype=tt.uint8) for _ in tasks]
-    stage15 = allocate((1, slots, 32, 256), tiled=True)
-    matrix = allocate((1, slots, 64, 256), tiled=True)
+    # A packed page holds the top two tile faces. Every producer owns
+    # four rows and adjacent same-KV producers write disjoint slices.
+    fold = min(layout.blocks, 16 // TILE_ROWS)
+    if slots % fold or any(
+        job.kv != tasks[i // fold * fold].kv for i, job in enumerate(tasks)
+    ):
+        raise ValueError("score query faces must be full and KV-local")
+    stage15 = allocate((1, slots // fold, 32, 256), tiled=True)
+    matrix = allocate((1, slots // fold, 64, 256), tiled=True)
     compact = allocate((1, 1, slots * TILE_ROWS, head_dim))
     grid = device.compute_with_storage_grid_size()
     writer_count = slots * writers
@@ -195,6 +202,7 @@ def build(
         role: emit(
             role=role,
             writers=writers,
+            fold=fold,
             profile=profile,
             page_rows=layout.page_rows,
             coarse_order=plane_order(head_dim),
@@ -363,6 +371,7 @@ def build(
     return dict(
         raw=raw,
         page_rows=layout.page_rows,
+        fold=fold,
         tasks=tasks,
         status=status,
         scales=scale,
@@ -476,6 +485,18 @@ def _coarse_tile(rows):
     return torch.nn.functional.pad(top, (0, 0, 0, 28))
 
 
+def _score_slots(rows, fold):
+    """Expand the shared top faces at the diagnostic boundary only."""
+    if fold == 1:
+        return rows
+    slots = rows.shape[1] * fold
+    live = rows.reshape(rows.shape[1], -1, 32, 256)[:, :, : fold * TILE_ROWS]
+    part = live.reshape(rows.shape[1], -1, fold, TILE_ROWS, 256).permute(0, 2, 1, 3, 4)
+    return torch.nn.functional.pad(part, (0, 0, 0, 32 - TILE_ROWS)).reshape(
+        1, slots, -1, 256
+    )
+
+
 def readback(tt, state):
     metadata = torch.stack(
         [
@@ -488,7 +509,7 @@ def readback(tt, state):
         fine=[tt.to_torch(x) for x in state["fine"]],
         norm=metadata[:, :4],
         query_sum=metadata[:, SUM_WORD_OFFSET : SUM_WORD_OFFSET + 4],
-        stage15=tt.to_torch(state["stage15"]),
-        matrix=tt.to_torch(state["matrix"]),
+        stage15=_score_slots(tt.to_torch(state["stage15"]), state["fold"]),
+        matrix=_score_slots(tt.to_torch(state["matrix"]), state["fold"]),
         compact=tt.to_torch(state["compact"]),
     )
