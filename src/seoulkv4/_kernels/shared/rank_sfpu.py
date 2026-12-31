@@ -174,6 +174,42 @@ TRANSFER = (
 #if SKV4_CODEGEN_MASK_ONLY
     constexpr uint32_t TAKE=get_compile_time_arg_val(BUILD_CT_PREFIX);
     const uint32_t bitmap=base+64+K*4;
+    // Split a stable two-way merge at the co-rank of K/2. Earlier
+    // slabs own equal scores. Both streams are at least K entries long.
+    auto finish_half=[&](Words best,Words packed,uint32_t slabs) {
+        constexpr uint32_t begin=BUILD_SCRATCH==0 ? K/2 : 0, end=begin+K/2;
+        auto work=reinterpret_cast<Words>(bitmap);
+        auto bits=work+16;
+        auto physical=[](uint32_t r) {
+            return (r>>7) | ((r&15)<<6) | (r&16) | ((r&64)>>1) | ((r&32)<<5);
+        };
+        const uint32_t start=(slabs-1)*K;
+        auto recent=[&](uint32_t r) {return packed[start+physical(r)];};
+        auto prior=[](uint32_t x,uint32_t y) {return (x>>16)+32768u>=(y>>14);};
+        uint32_t low=0, high=begin;
+        while(low<high) {
+            const uint32_t mid=(low+high)/2;
+            if(prior(best[mid],recent(begin-1-mid))) low=mid+1;
+            else high=mid;
+        }
+        uint32_t a=low, b=begin-low;
+        uint32_t left=best[a], right=recent(b);
+        for(uint32_t i=begin;i<end;++i) {
+            const bool older=prior(left,right);
+            constexpr uint32_t LIMIT=(TAKE/1024)*32+(TAKE%1024)/64;
+            if(TAKE%64==0 ? (i&47u)<LIMIT : physical(i)<TAKE) {
+                const uint32_t idx=65535u-(left&65535u);
+                const uint32_t word=older ? packed[idx] : right;
+                const uint32_t block=older ? idx/K : slabs-1;
+                const uint32_t pos=block*16384+16383u-(word&16383u);
+                if(pos<n) bits[pos/32]|=1u<<(pos&31);
+                else work[0]=32;
+            }
+            if(i+1==end) break;
+            if(older) left=best[++a];
+            else right=recent(++b);
+        }
+    };
     auto mark_half=[&](Words packed,uint32_t first,uint32_t last) {
         auto work=reinterpret_cast<Words>(bitmap);
         auto bits=work+16;
@@ -227,14 +263,26 @@ TRANSFER = (
     if(helper) return;
 #endif
 #if SKV4_CODEGEN_MASK_ONLY
-    if(n>=K && n<=16384) {
+    if(n>=K) {
         // The reader is idle during the last sort. Both RISCs can read
         // this immutable page. Only the writer pops it, after the join.
         cb_reserve_back(0,1);
         auto work=reinterpret_cast<Words>(bitmap);
         for(uint32_t i=0;i<16*(1+(n+511)/512);++i) work[i]=0;
-        cb_wait_front(4,1);
-        mark_half(reinterpret_cast<Words>(get_read_ptr(4)),TAKE/2,TAKE);
+        if(n<=16384) {
+            cb_wait_front(4,1);
+            mark_half(reinterpret_cast<Words>(get_read_ptr(4)),TAKE/2,TAKE);
+        } else {
+            const uint32_t slabs=(n+16383)/16384;
+            cb_wait_front(1,1);
+            __sync_synchronize();
+            constexpr uint32_t workspace=get_compile_time_arg_val(BUILD_CT_WORKSPACE);
+            auto best=reinterpret_cast<Words>(get_read_ptr(1)+workspace)+((slabs-2)&1u)*K;
+            cb_wait_front(4,slabs);
+            finish_half(best,reinterpret_cast<Words>(get_read_ptr(4)),slabs);
+            cb_pop_front(1,1);
+        }
+        __sync_synchronize();
         cb_push_back(0,1);
     }
 #endif
@@ -370,7 +418,12 @@ TRANSFER = (
                     }
                 };
                 expand(best,0);
-                for(uint32_t s=1;s<slabs;++s) {
+#if SKV4_CODEGEN_MASK_ONLY
+                const uint32_t limit=slabs-1;
+#else
+                const uint32_t limit=slabs;
+#endif
+                for(uint32_t s=1;s<limit;++s) {
                     cb_wait_front(out,s+1);
                     expand(positions,s);
                     auto older=best, recent=positions;
@@ -384,10 +437,25 @@ TRANSFER = (
                     best=next;
                     next=tmp_page;
                 }
+#if SKV4_CODEGEN_MASK_ONLY
+                cb_reserve_back(1,1);
+                __sync_synchronize();
+                cb_push_back(1,1);
+                cb_wait_front(out,slabs);
+                finish_half(best,packed,slabs);
+                cb_wait_front(0,1);
+                __sync_synchronize();
+                auto other=reinterpret_cast<Words>(get_read_ptr(0)+64+K*4);
+                work[0]|=other[0];
+                #pragma GCC unroll 8
+                for(uint32_t i=16;i<(pages+1)*16;++i) work[i]|=other[i];
+                cb_pop_front(0,1);
+#else
                 for(uint32_t i=0;i<KEEP;++i) {
                     const uint32_t slot=65535-(best[i]&65535u);
                     emit(i,slot/STRIDE,packed[slot]);
                 }
+#endif
             }
 #if !SKV4_CODEGEN_FINAL
             cb_pop_front(out,slabs);
@@ -419,9 +487,11 @@ TRANSFER = (
         noc_async_write(loc,result.get_noc_addr(h),KEEP*4);
 #endif
 #if SKV4_CODEGEN_MASKS
+#if !SKV4_CODEGEN_MASK_ONLY
 """
     + PREFIX_MARK
     + r"""
+#endif
 #endif
     }
 #if SKV4_CODEGEN_MASKS
