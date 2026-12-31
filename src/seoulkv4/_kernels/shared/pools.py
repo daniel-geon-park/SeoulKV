@@ -36,9 +36,9 @@ def allocate_pool(tt, device, layout, capacity, *, positions=False):
     return Pool(
         capacity,
         stride,
-        allocate(tt, device, pages, ROWS, tt.uint32),
+        allocate(tt, device, pages, ROWS, tt.uint32, l1=True),
         allocate_status(tt, device, layout.n_kv_heads),
-        allocate(tt, device, pages, ROWS, tt.uint32) if positions else None,
+        allocate(tt, device, pages, ROWS, tt.uint32, l1=True) if positions else None,
     )
 
 
