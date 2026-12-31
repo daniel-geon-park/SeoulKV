@@ -73,18 +73,19 @@ TRANSFER = r"""
     const uint32_t offset=get_arg_val<uint32_t>(BUILD_RT_OFFSET);
     ResidualRows<ROW,SKV4_CODEGEN_BITS==4> high;
 #endif
-#if SKV4_CODEGEN_BITS == 4
-    ResidualRows<ROW,true,4096> middle;
-#elif SKV4_CODEGEN_BITS == 8
+#if SKV4_CODEGEN_BITS == 8
     ResidualRows<2*ROW> low;
     constexpr uint32_t CACHE=get_compile_time_arg_val(BUILD_CT_CACHE);
     constexpr uint32_t FACE=HEADS*64;
 #endif
-#if SKV4_CODEGEN_BITS != 2
+#if SKV4_CODEGEN_BITS == 8
     const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
 #endif
     for(uint32_t chunk=start;chunk<end;++chunk) {
         const uint32_t rows=n-chunk*32<32 ? n-chunk*32 : 32;
+#if SKV4_CODEGEN_BITS == 4
+        cb_reserve_back(0,1);
+#endif
         const uint32_t page=kv*PAGES+chunk;
         noc_async_read(ids.get_noc_addr(page),base+64,128);
 #if SKV4_CODEGEN_BITS == 8
@@ -104,6 +105,12 @@ TRANSFER = r"""
         const uint32_t dst=get_write_ptr(input);
 #if SKV4_CODEGEN_BITS < 8
         constexpr uint32_t top_offset=SKV4_CODEGEN_BITS==4 ? ROW*16 : 0;
+#if SKV4_CODEGEN_BITS == 4
+        // The IDs and destination remain immutable until both planes
+        // have arrived. The writer uses the second half of row scratch.
+        reinterpret_cast<Words>(base)[4]=dst;
+        cb_push_back(0,1);
+#endif
 #endif
         for(uint32_t i=0;i<rows;++i) {
             const uint32_t token=tokens[i];
@@ -111,10 +118,7 @@ TRANSFER = r"""
             const uint32_t id=token-offset;
             high.issue(prefix.get_noc_addr(id/4)+(id%4)*ROW,i,dst+top_offset);
 #endif
-#if SKV4_CODEGEN_BITS == 4
-            const uint32_t key=key_base+token;
-            middle.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dst);
-#elif SKV4_CODEGEN_BITS == 8
+#if SKV4_CODEGEN_BITS == 8
             const uint32_t key=key_base+token, p=pos[i];
             low.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dst+PAGE);
             // Global U15 position, independent of the worker that found it.
@@ -127,7 +131,8 @@ TRANSFER = r"""
         high.finish(dst+top_offset,rows);
 #endif
 #if SKV4_CODEGEN_BITS == 4
-        middle.finish(dst,rows);
+        cb_wait_front(1,1);
+        cb_pop_front(1,1);
 #elif SKV4_CODEGEN_BITS == 8
         low.finish(dst+PAGE,rows);
         auto partial=reinterpret_cast<Words>(dst);
@@ -141,7 +146,34 @@ TRANSFER = r"""
         cb_push_back(input,units);
     }
 #else
+#if SKV4_CODEGEN_BITS == 4
+    constexpr uint32_t ROW=SKV4_PLANE;
+    const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
+    ResidualRows<ROW,true,4096> middle;
+    // Run one input ahead of the oldest score waiting for a write.
+    constexpr uint32_t ahead=1;
+    for(uint32_t step=0;step<end-start+ahead;++step) {
+        if(step<end-start) {
+            cb_wait_front(0,1);
+            const uint32_t job=get_read_ptr(0);
+            auto tokens=reinterpret_cast<Words>(job+64);
+            const uint32_t dst=reinterpret_cast<Words>(job)[4];
+            const uint32_t left=n-(start+step)*32, rows=left<32 ? left : 32;
+            for(uint32_t i=0;i<rows;++i) {
+                const uint32_t key=key_base+tokens[i];
+                middle.issue(mid.get_noc_addr(key/4)+(key%4)*ROW,i,dst);
+            }
+            noc_async_read_barrier();
+            middle.finish(dst,rows);
+            cb_pop_front(0,1);
+            cb_reserve_back(1,1);
+            cb_push_back(1,1);
+        }
+        if(step<ahead) continue;
+        const uint32_t chunk=start+step-ahead;
+#else
     for(uint32_t chunk=start;chunk<end;++chunk) {
+#endif
         cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
         for(uint32_t h=0;h<HEADS;++h)
