@@ -5,7 +5,8 @@ from seoulkv4._kernels.codegen.shared_rank import (
     RANK_PAGE,
     LOCAL_SELECT,
     SELECT,
-    UNION,
+    FILTER_SHARDS,
+    PACK_SHARDS,
     GATHER_PREFIX,
 )
 from seoulkv4._kernels.shared.ingest import compact
@@ -134,38 +135,56 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         assert masks is not None
         return _prefix(tt, device, layout, pool, output, masks)
     keep = frontier.shape[-1]
-    mask_bytes = ((pool.pages + 15) // 16) * 64
-    scratch = 128 + keep * 4 + mask_bytes + 256 + 32 * 128
-    scratch += 4 * layout.group * keep * 4
-    pair = dataflow_program(
+    assert keep == prefix == STAGE16_PER_HEAD
+    group = layout.group
+    workers = 24
+    parts = allocate(tt, device, layout.n_heads, 16, tt.uint32)
+    pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32)
+    # Each query owns a 4-shard output and marks its predecessors locally.
+    gather = dataflow_program(
         tt,
         device,
-        UNION,
+        FILTER_SHARDS,
+        dict(counts=pool.counts, frontier=frontier, parts=parts, pieces=pieces),
+        pages=dict(counts=64, frontier=4 * keep, parts=64, pieces=4 * keep),
+        scalars=dict(keep=keep, group=group),
+        jobs=[dict(kv=i // group, lane=i % group) for i in range(layout.n_heads)],
+        scratch=64 + (group + 4) * keep * 4 + (pool.stride + 63) // 64 * 64,
+    )
+    # Pack pages independently. Preserve the coordinates used by the FP32 cache.
+    rows = (output.pages + workers - 1) // workers * ROWS
+    pack = dataflow_program(
+        tt,
+        device,
+        PACK_SHARDS,
         dict(
-            counts=pool.counts,
             ids=pool.ids,
+            parts=parts,
+            pieces=pieces,
             next_counts=output.counts,
             next_ids=output.ids,
-            frontier=frontier,
             positions=output.positions,
         ),
         pages=dict(
-            counts=64,
             ids=128,
+            parts=64,
+            pieces=4 * keep,
             next_counts=64,
             next_ids=128,
-            frontier=4 * keep,
             positions=128,
         ),
         scalars=dict(
             pages=pool.pages,
             stride=output.pages,
             keep=keep,
-            group=layout.group,
-            prefix=prefix,
+            group=group,
+            workers=workers,
             minimum=STAGE16_PER_HEAD,
         ),
-        jobs=[dict(kv=i) for i in range(layout.n_kv_heads)],
-        scratch=scratch,
+        jobs=[
+            dict(kv=i // workers, lane=i % workers)
+            for i in range(layout.n_kv_heads * workers)
+        ],
+        scratch=64 + group * 64 + keep * 4 + rows * 4 + 128 + 32 * 64,
     )
-    return (program(tt, *pair),)
+    return program(tt, *gather), program(tt, *pack)

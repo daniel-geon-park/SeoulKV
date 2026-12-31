@@ -91,9 +91,8 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
                 prefix=prefix,
                 masks=masks,
             )
-            if bits == 2:
-                add(f"{name}_gather", join[0])
-            add(f"{name}_union", join[-1])
+            add(f"{name}_gather", join[0])
+            add(f"{name}_union", join[1])
 
     packets = frontiers[8]
     output = attention.outputs(tt, device, layout, index._spec.head_dim)

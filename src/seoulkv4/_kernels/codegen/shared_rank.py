@@ -210,86 +210,144 @@ SELECT = r"""
 
 
 # Stage 1.6 preserves the first (query, rank) within each source shard.
-UNION = r"""
-    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
-    constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
-    constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
+FILTER_SHARDS = r"""
     constexpr uint32_t GROUP=get_compile_time_arg_val(BUILD_CT_GROUP);
-    constexpr uint32_t PREFIX=get_compile_time_arg_val(BUILD_CT_PREFIX);
-    constexpr uint32_t WORDS=(PAGES+15)/16*16;
+    constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
+    constexpr uint32_t SHARDS=4;
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t h=get_arg_val<uint32_t>(BUILD_RT_LANE);
     const uint32_t base=get_write_ptr(BUILD_SCRATCH);
     using Words=volatile tt_l1_ptr uint32_t*;
-    const uint32_t ranks=base+128, mark=ranks+K*4;
-    const uint32_t batch=mark+WORDS*4;
-    const uint32_t src=batch+128, tmp=src+128;
+    const uint32_t src=base+64, dst=src+GROUP*K*4;
     auto meta=reinterpret_cast<Words>(base);
-    auto order=reinterpret_cast<Words>(ranks);
-    auto seen=reinterpret_cast<Words>(mark);
-    auto chosen=reinterpret_cast<Words>(batch);
-    auto tokens=reinterpret_cast<Words>(src);
+    auto order=reinterpret_cast<Words>(src);
+    auto own=order+h*K;
+    auto chosen=reinterpret_cast<Words>(dst);
+    auto seen=reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst+SHARDS*K*4);
     noc_async_read(counts.get_noc_addr(kv),base,64);
-    noc_async_read(next_counts.get_noc_addr(kv),base+64,64);
+    for(uint32_t i=0;i<=h;++i)
+        noc_async_read(frontier.get_noc_addr(kv*GROUP+i),src+i*K*4,K*4);
     noc_async_read_barrier();
-    const uint32_t n=meta[0];
-    uint32_t error=meta[1]|meta[17];
-    const uint32_t live_words=(n+31)/32;
-    for(uint32_t i=0;i<live_words;++i) seen[i]=0;
-    // Stage II owns one sublist per balanced source shard. Inside that
-    // list the first (query head, rank) wins, independent of timing.
-    constexpr uint32_t SHARDS=4;
-    auto by_shard=reinterpret_cast<Words>(tmp+32*128);
+    const uint32_t n=meta[0], live=n<K ? n : K;
+    uint32_t error=meta[1];
+    // Only our own valid positions are queried. Initialize those bytes,
+    // then mark every position belonging to any earlier Q in this KV.
+    for(uint32_t i=0;i<live;++i) {
+        const uint32_t pos=own[i];
+        if(pos<n) seen[pos]=0;
+        else error|=32;
+    }
+    if(n) {
+        #pragma GCC unroll 8
+        for(uint32_t i=0;i<h*K;++i) {
+            const uint32_t pos=order[i];
+            if(pos<n) seen[pos]=1;
+        }
+    }
     uint32_t lengths[SHARDS]={};
-    uint32_t boundaries[SHARDS];
-    for(uint32_t i=0;i<SHARDS;++i)
-        boundaries[i]=(n/SHARDS)*(i+1)+(i<n%SHARDS ? i+1 : n%SHARDS);
-    if(n) for(uint32_t h=0;h<GROUP;++h) {
-        noc_async_read(frontier.get_noc_addr(kv*GROUP+h),ranks,K*4);
-        noc_async_read_barrier();
-        uint32_t used=0;
-        for(uint32_t i=0;i<K && used<PREFIX;++i) {
-            const uint32_t rank=i;
-            if(rank>=n) continue;
-            ++used;
-            const uint32_t pos=order[rank];
-            if(pos>=n) { error|=32; continue; }
-            const uint32_t bit=1u<<(pos&31);
-            if(seen[pos/32]&bit) continue;
-            seen[pos/32]|=bit;
-            uint32_t s=0;
-            while(s+1<SHARDS && pos>=boundaries[s]) ++s;
-            by_shard[s*GROUP*K+lengths[s]++]=pos;
-        }
+    const uint32_t a=(n+3)/4, b=(n/4)*2+(n%4<2 ? n%4 : 2), c=n-n/4;
+    if(!error) for(uint32_t i=0;i<live;++i) {
+        const uint32_t pos=own[i];
+        if(seen[pos]) continue;
+        seen[pos]=1;
+        const uint32_t s=(pos>=a)+(pos>=b)+(pos>=c);
+        chosen[s*K+lengths[s]++]=pos;
     }
-    uint32_t total=0, used=0;
-    auto flush = [&]() {
-        if (total/32>=STRIDE) { error|=64; used=0; return; }
-        for(uint32_t i=0;i<used;++i)
-            noc_async_read(ids.get_noc_addr(kv*PAGES+chosen[i]/32),tmp+i*128,128);
-        noc_async_read_barrier();
-        for(uint32_t i=0;i<used;++i)
-            tokens[i]=*reinterpret_cast<Words>(tmp+i*128+(chosen[i]%32)*4);
-        for(uint32_t i=used;i<32;++i) {
-            tokens[i]=0xffffffffu; chosen[i]=0xffffffffu;
-        }
-        const uint32_t page=kv*STRIDE+total/32;
-        noc_async_write(src,next_ids.get_noc_addr(page),128);
-        noc_async_write(batch,positions.get_noc_addr(page),128);
-        noc_async_write_barrier();
-        total+=used; used=0;
-    };
-    for(uint32_t s=0;s<SHARDS;++s) for(uint32_t i=0;i<lengths[s];++i) {
-        chosen[used++]=by_shard[s*GROUP*K+i];
-        if(used==32) flush();
+    const uint32_t part=kv*GROUP+h;
+    for(uint32_t s=0;s<SHARDS;++s) {
+        meta[4+s]=lengths[s];
+        if(lengths[s])
+            noc_async_write(dst+s*K*4,pieces.get_noc_addr(part*SHARDS+s),((lengths[s]+15)/16)*64);
     }
-    if(used) flush();
-    if(total<get_compile_time_arg_val(BUILD_CT_MINIMUM)) error|=128;
-    meta[0]=error ? 0 : total; meta[1]=error; meta[2]=n; meta[3]=total;
-    for(uint32_t s=0;s<SHARDS;++s) meta[4+s]=lengths[s];
-    noc_async_write(base,next_counts.get_noc_addr(kv),64);
+    meta[1]=error;
+    noc_async_write(base,parts.get_noc_addr(part),64);
     noc_async_write_barrier();
 """
 
+
+PACK_SHARDS = r"""
+    constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
+    constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_STRIDE);
+    constexpr uint32_t GROUP=get_compile_time_arg_val(BUILD_CT_GROUP);
+    constexpr uint32_t K=get_compile_time_arg_val(BUILD_CT_KEEP);
+    constexpr uint32_t WORKERS=get_compile_time_arg_val(BUILD_CT_WORKERS);
+    constexpr uint32_t SHARDS=4, MAX_ROWS=(STRIDE+WORKERS-1)/WORKERS*32;
+    const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
+    const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
+    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    using Words=volatile tt_l1_ptr uint32_t*;
+    const uint32_t headers=base+64, src=headers+GROUP*64;
+    const uint32_t pos_addr=src+K*4, token_addr=pos_addr+MAX_ROWS*4;
+    const uint32_t data=token_addr+128;
+    auto meta=reinterpret_cast<Words>(base);
+    auto info=reinterpret_cast<Words>(headers);
+    auto part=reinterpret_cast<Words>(src);
+    auto chosen=reinterpret_cast<Words>(pos_addr);
+    auto tokens=reinterpret_cast<Words>(token_addr);
+    // Only the publisher consumes the sticky output status. No peer may
+    // observe an underflow published by this same invocation.
+    if(!lane) noc_async_read(next_counts.get_noc_addr(kv),base,64);
+    for(uint32_t h=0;h<GROUP;++h)
+        noc_async_read(parts.get_noc_addr(kv*GROUP+h),headers+h*64,64);
+    noc_async_read_barrier();
+    const uint32_t n=info[0];
+    uint32_t error=0, lengths[SHARDS]={};
+    for(uint32_t h=0;h<GROUP;++h) {
+        error|=info[16*h+1];
+        for(uint32_t s=0;s<SHARDS;++s) lengths[s]+=info[16*h+4+s];
+    }
+    uint32_t total=0;
+    for(uint32_t s=0;s<SHARDS;++s) total+=lengths[s];
+    if(total>STRIDE*32) error|=64;
+    const uint32_t pages=(total+31)/32;
+    const uint32_t begin=pages*lane/WORKERS*32, end=pages*(lane+1)/WORKERS*32;
+    // Stitch in shard, head, rank order. Each worker writes whole pages
+    // and reads only the overlapping sections of the contributing lists.
+    if(!error && begin<end) {
+        uint32_t start=0;
+        for(uint32_t s=0;s<SHARDS && start<end;++s) {
+            if(start+lengths[s]<=begin) { start+=lengths[s]; continue; }
+            for(uint32_t h=0;h<GROUP && start<end;++h) {
+                const uint32_t size=info[h*16+4+s];
+                const uint32_t stop=start+size;
+                if(size && stop>begin) {
+                    const uint32_t lo=begin>start ? begin-start : 0;
+                    const uint32_t hi=stop>end ? end-start : size;
+                    const uint32_t aligned=lo/16*16;
+                    const uint32_t index=(kv*GROUP+h)*SHARDS+s;
+                    noc_async_read(pieces.get_noc_addr(index)+aligned*4,src,((hi-aligned+15)/16)*64);
+                    noc_async_read_barrier();
+                    for(uint32_t j=lo;j<hi;++j) chosen[start+j-begin]=part[j-aligned];
+                }
+                start=stop;
+            }
+        }
+        for(uint32_t i=begin;i<end;i+=32) {
+            auto row=chosen+(i-begin);
+            const uint32_t used=total-i<32 ? total-i : 32;
+            for(uint32_t j=0;j<used;++j) {
+                const uint32_t p=row[j];
+                noc_async_read(ids.get_noc_addr(kv*PAGES+p/32)+(p&16)*4,data+j*64,64);
+            }
+            noc_async_read_barrier();
+            for(uint32_t j=0;j<used;++j)
+                tokens[j]=*reinterpret_cast<Words>(data+j*64+(row[j]&15)*4);
+            for(uint32_t j=used;j<32;++j) { tokens[j]=0xffffffffu; row[j]=0xffffffffu; }
+            const uint32_t page=kv*STRIDE+i/32;
+            noc_async_write(token_addr,next_ids.get_noc_addr(page),128);
+            noc_async_write(pos_addr+(i-begin)*4,positions.get_noc_addr(page),128);
+            noc_async_write_barrier();
+        }
+    }
+    if(!lane) {
+        error|=meta[1];
+        if(total<get_compile_time_arg_val(BUILD_CT_MINIMUM)) error|=128;
+        meta[0]=error ? 0 : total; meta[1]=error; meta[2]=n; meta[3]=total;
+        for(uint32_t s=0;s<SHARDS;++s) meta[4+s]=lengths[s];
+        noc_async_write(base,next_counts.get_noc_addr(kv),64);
+        noc_async_write_barrier();
+    }
+"""
 
 GATHER_PREFIX = r"""
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
