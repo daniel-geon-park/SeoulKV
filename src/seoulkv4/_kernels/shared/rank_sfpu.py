@@ -140,8 +140,8 @@ TRANSFER = (
     auto bits=work+16;
     const uint32_t pages=(n+511)/512;
     for(uint32_t i=0;i<(pages+1)*16;++i) work[i]=0;
-    // Inverse of the untilized K2048 rank permutation.
 #endif
+    // Inverse of the untilized K2048 rank permutation.
     auto physical=[](uint32_t r) {
         return (r>>7) | ((r&15)<<6) | (r&16) | ((r&64)>>1) | ((r&32)<<5);
     };
@@ -150,7 +150,20 @@ TRANSFER = (
         cb_wait_front(out,slabs);
         auto packed=reinterpret_cast<Words>(get_read_ptr(out));
         if(slabs==1) {
-            for(uint32_t i=0;i<used;++i) emit(i,0,packed[physical(i)]);
+            uint32_t i=0;
+#if !SKV4_CODEGEN_FINAL
+            // Within a group of 16 logical ranks, only physical bits 6..9
+            // change. Separate the eight loads from their dependent stores.
+            for(;i+8<=used;i+=8) {
+                const uint32_t base_lane=physical(i);
+                uint32_t words[8];
+                #pragma GCC unroll 8
+                for(uint32_t j=0;j<8;++j) words[j]=packed[base_lane+64*j];
+                #pragma GCC unroll 8
+                for(uint32_t j=0;j<8;++j) emit(i+j,0,words[j]);
+            }
+#endif
+            for(;i<used;++i) emit(i,0,packed[physical(i)]);
         } else {
             constexpr uint32_t MAX_SLABS=(PAGES+511)/512;
             uint32_t front[MAX_SLABS], cursor[MAX_SLABS];
