@@ -57,12 +57,16 @@ FILTER_SHARDS = r"""
         if(pos<n) seen[pos]=0;
         else error|=32;
     }
-    if(n) {
+    // Padding 0xffffffff maps outside the live range. Every actual
+    // position is checked at its source before PACK_SHARDS can use it.
+    constexpr uint32_t MARKS=get_compile_time_arg_val(BUILD_CT_MARKS);
+    static_assert((MARKS & (MARKS-1))==0 && K%8==0);
+    for(uint32_t i=0;i<h*K;i+=8) {
+        uint32_t indices[8];
         #pragma GCC unroll 8
-        for(uint32_t i=0;i<h*K;++i) {
-            const uint32_t pos=order[i];
-            if(pos<n) seen[pos]=1;
-        }
+        for(uint32_t j=0;j<8;++j) indices[j]=order[i+j];
+        #pragma GCC unroll 8
+        for(uint32_t j=0;j<8;++j) seen[indices[j]&(MARKS-1)]=1;
     }
     uint32_t lengths[SHARDS]={};
     const uint32_t a=(n+3)/4, b=(n/4)*2+(n%4<2 ? n%4 : 2), c=n-n/4;

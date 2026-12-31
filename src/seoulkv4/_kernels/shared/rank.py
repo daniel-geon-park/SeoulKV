@@ -87,6 +87,9 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
     workers = 24
     parts = allocate(tt, device, layout.n_heads, 16, tt.uint32)
     pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32)
+    # Use a power-of-two mark table with an extra sentinel. Invalid
+    # positions are reported by their own query before the join publishes.
+    marks = 1 << max(6, pool.stride.bit_length())
     # Each query owns a 4-shard output and marks its predecessors locally.
     gather = dataflow_program(
         tt,
@@ -94,9 +97,9 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         FILTER_SHARDS,
         dict(counts=pool.counts, frontier=frontier, parts=parts, pieces=pieces),
         pages=dict(counts=64, frontier=4 * keep, parts=64, pieces=4 * keep),
-        scalars=dict(keep=keep, group=group),
+        scalars=dict(keep=keep, group=group, marks=marks),
         jobs=[dict(kv=i // group, lane=i % group) for i in range(layout.n_heads)],
-        scratch=64 + (group + 4) * keep * 4 + (pool.stride + 63) // 64 * 64,
+        scratch=64 + (group + 4) * keep * 4 + marks,
     )
     # Pack pages independently. Preserve the coordinates used by the FP32 cache.
     rows = (output.pages + workers - 1) // workers * ROWS
