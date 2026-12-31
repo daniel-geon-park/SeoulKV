@@ -331,7 +331,7 @@ void kernel_main() {
     )
 
 
-def compute(*, select, debug_heads, profile, head_dim=256):
+def compute(*, select, debug_heads, profile, head_dim=256, live_mask=15):
     """Construct this kernel from explicit semantic layout/schedule arguments."""
     if debug_heads and (not select):
         raise ValueError("debug head export requires selection")
@@ -340,6 +340,7 @@ def compute(*, select, debug_heads, profile, head_dim=256):
     return (
         cpp_defines(CB)
         + semaphore_defines(SEM)
+        + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + coarse_defines("compute", select=select, debug_heads=debug_heads)
         + kernel_layout(head_dim)
         + query_metadata_defines()
@@ -576,8 +577,16 @@ inline void coarse_head_masks(uint32_t address, uint32_t vectors) {
         vUInt m1 = mask_pair(dst_reg[32 + i].mode<sfpi::DataLayout::U32>(), b1);
         vUInt m2 = mask_pair(dst_reg[64 + i].mode<sfpi::DataLayout::U32>(), b2);
         vUInt m3 = mask_pair(dst_reg[96 + i].mode<sfpi::DataLayout::U32>(), b3);
+#if SKV4_CODEGEN_LIVE_MASK != 15
+        vUInt masks =
+#else
         dst_reg[i].mode<sfpi::DataLayout::U32>() =
+#endif
             m0 | shft(m1, 1) | shft(m2, 2) | shft(m3, 3);
+#if SKV4_CODEGEN_LIVE_MASK != 15
+        // A zero query is valid. Only logical row membership removes bits.
+        dst_reg[i].mode<sfpi::DataLayout::U32>() = masks & (SKV4_CODEGEN_LIVE_MASK * 0x11u);
+#endif
     }
 }
 inline void global_positions(uint32_t base) {

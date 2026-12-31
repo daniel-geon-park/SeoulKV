@@ -228,7 +228,7 @@ void kernel_main() {
     const uint32_t slot = get_arg_val<uint32_t>(SKV4_ARG_RT_SLOT);
     constexpr uint32_t bytes = SKV4_DIRECTORY_WORDS * 4;
 #pragma GCC unroll 4
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < active_slots; ++i) {
         const auto source = TensorAccessor(ia, get_arg_val<uint32_t>(SKV4_ARG_RT_ALL_IDS+i), 4096);
         noc_async_read(source.get_noc_addr(0), meta + i*bytes,
                        i == slot || lane >= min_workers ? bytes : 64);
@@ -238,7 +238,7 @@ void kernel_main() {
     auto hdr = all + slot * SKV4_DIRECTORY_WORDS;
     const uint32_t selector_live = hdr[0];
     const uint32_t selector_chunks = (selector_live + 31) / 32;
-    auto tiles = [&](uint32_t i) { return (all[i*SKV4_DIRECTORY_WORDS]+31)/32; };
+    auto tiles = [&](uint32_t i) { return i < active_slots ? (all[i*SKV4_DIRECTORY_WORDS]+31)/32 : 0; };
     const auto plan = score_plan(tiles(0), tiles(1), tiles(2), tiles(3), slot, lane);
     const uint32_t own = plan.own, score_slot = plan.slot;
     const uint32_t WORKER = plan.rank, WORKERS = plan.workers;
@@ -1917,6 +1917,7 @@ void kernel_main() {
 
 def writer(
     *,
+    live_mask=15,
     select,
     shared_upper,
     external_tags,
@@ -1953,6 +1954,8 @@ def writer(
         + kernel_layout(head_dim)
         + cpp_defines(CB)
         + semaphore_defines(SEM)
+        + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
+        + f"#define SKV4_CODEGEN_PADDED_ROWS {int(live_mask != 15)}\n"
         + fine_defines(
             "writer",
             select=select,
@@ -2509,6 +2512,10 @@ void kernel_main() {
         auto positions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         auto native = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(SKV4_CB_FRONTIER_VALUES));
         auto own_bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(union_scratch);
+        // An empty lane still owns its share of the bitmap exchange.
+#if SKV4_CODEGEN_PADDED_ROWS
+        const bool active = SKV4_CODEGEN_LIVE_MASK & (1u << head);
+#endif
 #if SKV4_CODEGEN_DIRECT_ROWS
         // The count barrier releases LIST_OFF only after every owner
         // drained both maps. Use its first words for NCRISC's own map
@@ -2517,6 +2524,9 @@ void kernel_main() {
         cb_reserve_back(SKV4_CB_UPPER_DONE, 1);
         auto req = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_UPPER_DONE));
         req[0] = P;
+#if SKV4_CODEGEN_PADDED_ROWS
+        if (!active) req[0] = 0;
+#endif
         req[1] = used_bytes;
         req[2] = union_scratch + LIST_OFF;
         req[3] = get_read_ptr(SKV4_CB_FRONTIER_VALUES);
@@ -2536,6 +2546,9 @@ void kernel_main() {
         // Walk contiguous groups of native ranks. Scatter positions in the
         // original order. Bitmap updates commute even when a word repeats.
         for (uint32_t col = 0; col < columns; ++col) {
+#if SKV4_CODEGEN_PADDED_ROWS
+            if (!active) break;
+#endif
             if (P == 256) {
                 uint32_t ids[8];
                 #pragma GCC unroll 8
@@ -2572,6 +2585,10 @@ void kernel_main() {
         cb_pop_front(SKV4_CB_FRONTIER_VALUES, 1);
         __sync_synchronize();
         // The diagnostic result stays in scratch through the final barrier.
+#if SKV4_CODEGEN_PADDED_ROWS
+        if (!active)
+            for (uint32_t i = 0; i < P; ++i) positions[i] = 0xffffffffu;
+#endif
         noc_async_write(scratch, heads.get_noc_addr(head), P * 4);
     }
 #if SKV4_PROFILE_PACKED_CLOCKS

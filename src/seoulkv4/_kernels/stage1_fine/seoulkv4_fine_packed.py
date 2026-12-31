@@ -35,6 +35,7 @@ def sources(
     head_dim=256,
     direct_rows=False,
     score_workers=HOME,
+    live_mask=15,
 ):
     """Generate all roles from their explicit input and selection contract."""
     from seoulkv4._kernels.codegen import fine
@@ -71,7 +72,7 @@ def sources(
     return (
         fine.reader(**options, score_workers=score_workers),
         fine.compute(**options),
-        fine.writer(**options),
+        fine.writer(**options, live_mask=live_mask),
     )
 
 
@@ -613,6 +614,7 @@ def build(
         direct_rows=direct_rows,
         head_dim=plan.dim,
         score_workers=routes.workers if direct_rows else HOME,
+        live_mask=cell.get("live_mask", 15),
     )
     from seoulkv4._kernels.stage1_fine.abi import fine_abi
 

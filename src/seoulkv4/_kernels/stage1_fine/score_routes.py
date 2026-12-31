@@ -16,14 +16,15 @@ class ScoreRoutes:
 
 
 def prepare_routes(tt, device, cells, groups, shared_upper, tags, queries, buffers):
-    """Build one immutable address table, shared by all four Fine descriptors."""
-    if tuple(map(len, groups)) != HOME:
-        raise ValueError("live Fine requires 7/7/7/6 selector cohorts")
+    """Build one immutable address table, shared by the resident Fine descriptors."""
+    slots = len(cells)
+    if not 1 <= slots <= len(HOME) or tuple(map(len, groups)) != HOME[:slots]:
+        raise ValueError("live Fine requires a prefix of the 7/7/7/6 selector cohorts")
     if len({cell.get("head_dim", 256) for cell in cells}) != 1:
         raise ValueError("live Fine requires a common head dimension")
     arrays = (shared_upper, tags, queries, buffers)
-    if any(v is None or len(v) != 4 for v in arrays):
-        raise ValueError("live Fine requires four resident K, Q and mask inputs")
+    if any(v is None or len(v) != slots for v in arrays):
+        raise ValueError("live Fine requires one K, Q and mask input per slot")
     # build() clips each group to full cohorts for short codebooks. Keep
     # their original selector partition and fixed offsets into the XY table.
     tiles = [(int(cell["ncentroids"]) + 31) // 32 for cell in cells]
@@ -48,15 +49,20 @@ def prepare_routes(tt, device, cells, groups, shared_upper, tags, queries, buffe
         ids=[t.buffer_address() for t in tags],
         query=[t.buffer_address() for t in queries],
     )
+    # The runtime ABI has fixed offsets. Inactive entries are never read.
+    for field in inputs.values():
+        field.extend([0] * (len(HOME) - slots))
+    packed.extend([0] * (sum(HOME) // 2 - len(packed)))
     return ScoreRoutes(workers, capacity, inputs, packed)
 
 
 def schedule(workers=HOME):
     """Specialize only for the static selector counts. Loads change every Q."""
-    a, b, c, d = workers
+    a, b, c, d = (*workers, *([0] * (len(HOME) - len(workers))))
     minimum = min(MIN_WORKERS, *workers)
     return (
         f"""
+constexpr uint32_t active_slots = {len(workers)};
 constexpr uint32_t min_workers = {minimum}, budget = {sum(workers)};
 constexpr uint32_t home_count(uint32_t i) {{
     return i < 2 ? (i ? {b} : {a}) : (i == 2 ? {c} : {d});
@@ -78,16 +84,16 @@ inline ScorePlan score_plan(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         return n < lo ? lo : n > hi ? hi : n;
     };
     // Find the smallest feasible maximum number of tiles per worker.
-    constexpr uint32_t limit = budget - 3 * min_workers;
+    constexpr uint32_t limit = budget - (active_slots - 1) * min_workers;
     const uint32_t largest = high(high(a, b), high(c, d));
     uint32_t peak = high((a+b+c+d+budget-1)/budget, (largest+limit-1)/limit);
     if (!peak) peak = 1;
     uint32_t na, nb, nc, nd;
     for (;;) {
-        na = high(min_workers, (a+peak-1)/peak);
-        nb = high(min_workers, (b+peak-1)/peak);
-        nc = high(min_workers, (c+peak-1)/peak);
-        nd = high(min_workers, (d+peak-1)/peak);
+        na = home_count(0) ? high(min_workers, (a+peak-1)/peak) : 0;
+        nb = home_count(1) ? high(min_workers, (b+peak-1)/peak) : 0;
+        nc = home_count(2) ? high(min_workers, (c+peak-1)/peak) : 0;
+        nd = home_count(3) ? high(min_workers, (d+peak-1)/peak) : 0;
         if (na+nb+nc+nd <= budget) break;
         ++peak;
     }

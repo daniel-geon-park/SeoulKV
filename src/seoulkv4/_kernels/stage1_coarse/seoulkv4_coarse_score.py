@@ -251,6 +251,7 @@ def build_cell(
         select=select,
         debug_heads=debug_heads,
         wait_query=wait_query,
+        live_mask=cell.get("live_mask", 15),
         head_dim=cell.get("head_dim", 256),
     )
     from seoulkv4._kernels.stage1_coarse.abi import coarse_abi

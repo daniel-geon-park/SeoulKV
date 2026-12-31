@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from seoulkv4.config import STAGE16_PER_HEAD
+from seoulkv4._heads import HeadLayout, SLOTS
 from seoulkv4._kernels.common.query_metadata import check_query_errors
 from seoulkv4._kernels.common.seoulkv4_cluster_blocks import encounter_union
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import (
@@ -35,7 +36,7 @@ def _overlap_groups(device):
     """Reserve eight Q workers; Fine keeps its original 108 workers."""
     grid = device.compute_with_storage_grid_size()
     points = [(x, y) for y in range(grid.y) for x in range(grid.x)]
-    query_count = 4 * query_prepare.abi.WRITERS_PER_GROUP
+    query_count = SLOTS * query_prepare.abi.WRITERS_PER_GROUP
     cohorts = min(27, (len(points) - query_count) // 4)
     if cohorts < 16:
         raise ValueError("Coarse/Q overlap requires at least four cohorts per cell")
@@ -45,8 +46,8 @@ def _overlap_groups(device):
         points = [(x, y) for y in range(10) for x in range(1, 11)]
         points.extend((0, y) for y in range(10))
     groups, at = [], 0
-    for cell in range(4):
-        workers = 4 * (cohorts // 4 + (cell < cohorts % 4))
+    for cell in range(SLOTS):
+        workers = 4 * (cohorts // SLOTS + (cell < cohorts % SLOTS))
         groups.append(points[at : at + workers])
         at += workers
     return groups, points[at : at + query_count]
@@ -84,23 +85,31 @@ def _read_handoff(tt, cells, coarse_states, fine_states, args):
             f"[{STAGE16_PER_HEAD},{args.skv4_stage15_candidates}]; "
             "change capacity, never truncate"
         )
-    padded = torch.zeros((4, args.skv4_stage15_candidates), dtype=torch.long)
+    padded = torch.zeros((len(cells), args.skv4_stage15_candidates), dtype=torch.long)
     for index, pool in enumerate(pools):
         padded[index, : len(pool)] = pool
     return coarse_tags, selected, pools, counts, padded
 
 
-def prepare(tt, device, q, args, *, index, static_buffers):
+def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
     """Build both Stage-I programs before observing any runtime survivor count."""
-    if (args.n_conc, args.seq_len, args.n_kv_heads, args.n_heads) != (1, 1, 4, 16):
-        raise ValueError("live Stage I currently supports c1/seq1/GQA4x4 only")
+    if (args.n_conc, args.seq_len) != (1, 1):
+        raise ValueError("live Stage I requires batch and sequence length one")
+    layout = HeadLayout(args.n_heads, args.n_kv_heads)
+    tasks = layout.waves[wave]
+    slots = len(tasks)
     attention_zones = index._zones
     if getattr(args, "visible_length", None) is not None:
         attention_zones = attention_zones.visible(args.visible_length)
-    live_cells = index._runtime_cells()
+    cells = index._runtime_cells()
+    if len(cells) != layout.n_kv_heads:
+        raise ValueError("Stage I and index KV counts differ")
+    live_cells = [dict(cells[job.kv], live_mask=job.mask) for job in tasks]
 
-    groups = _worker_groups(device)
+    groups = _worker_groups(device)[:slots]
     coarse_groups, query_points = _overlap_groups(device)
+    coarse_groups = coarse_groups[:slots]
+    query_points = query_points[: slots * query_prepare.abi.WRITERS_PER_GROUP]
     # Short codebooks have fewer chunks than reserved Coarse workers.
     # Notify exactly the cohorts that participate in this launch.
     coarse_groups = selector_groups(live_cells, coarse_groups)
@@ -108,7 +117,10 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         tt,
         device,
         None,
-        [cell["lam"] for cell in live_cells],
+        [cell["lam"] for cell in cells],
+        layout=layout,
+        wave=wave,
+        raw=raw,
         profile=os.environ.get("SKV4_QUERY_PREPARE_PROFILE", "0") == "1",
         core_points=query_points,
         consumer_groups=coarse_groups,
@@ -116,7 +128,8 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         static_scale=static_buffers["query_scales"],
         head_dim=index._spec.head_dim,
     )
-    query_prepare.bind(tt, prepared_query, q)
+    if raw is None:
+        query_prepare.bind(tt, prepared_query, q)
     coarse = build_coarse(
         tt,
         device,
@@ -127,7 +140,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         external_queries=prepared_query["coarse"],
         external_norms=prepared_query["norm"],
         wait_query=True,
-        static_buffers=static_buffers["coarse"],
+        static_buffers=[static_buffers["coarse"][job.kv] for job in tasks],
     )
     qp = prepared_query["program"]
     cp = coarse["descriptor"]
@@ -157,7 +170,7 @@ def prepare(tt, device, q, args, *, index, static_buffers):
         shared_upper=upper_tensors,
         external_queries=prepared_query["fine"],
         capture_scores=False,
-        static_buffers=static_buffers["fine"],
+        static_buffers=[static_buffers["fine"][job.kv] for job in tasks],
         scratch_in_dram=getattr(args, "append_enabled", False),
     )
 
@@ -173,6 +186,8 @@ def prepare(tt, device, q, args, *, index, static_buffers):
 
     return dict(
         cells=live_cells,
+        tasks=tasks,
+        layout=layout,
         reference_index=index,
         attention_zones=attention_zones,
         meta={"nprobe_source": index._nprobe_source},
@@ -218,7 +233,7 @@ def refresh_handoff(tt, state, args, *, q=None):
 
 def verify_initial(tt, state, stage15):
     """Verify the initialization query before any per-run Q replacement."""
-    packet = tt.to_torch(stage15["cluster_ingest"]["counts"]).reshape(4, 16).long()
+    packet = tt.to_torch(stage15["cluster_ingest"]["counts"]).reshape(len(state["cells"]), 16).long()
     if (packet[:, 1] != 0).any():
         check_query_errors(packet[:, :2].tolist())
         raise RuntimeError(f"Stage1.5 ingestion failed: {packet[:, :2].tolist()}")
