@@ -70,32 +70,6 @@ def distributed_union_reference(coarse_ids, head_mask, positions, owners=4):
     return selected, mapped, status
 
 
-FUSED_POSITION_HELPER = r"""
-#ifdef TRISC_MATH
-namespace ckernel::sfpu {
-template <uint32_t SCORE_TILE>
-inline void fine_fuse_positions_impl(uint32_t base) {
-    #pragma GCC unroll 1
-    for (uint32_t i = 0; i < 32; ++i) {
-        sfpi::vUInt score = sfpi::dst_reg[SCORE_TILE * 32 + i]
-            .mode<sfpi::DataLayout::U32>();
-        sfpi::vUInt position = sfpi::dst_reg[(SCORE_TILE + 1) * 32 + i]
-            .mode<sfpi::DataLayout::U32>();
-        sfpi::dst_reg[SCORE_TILE * 32 + i].mode<sfpi::DataLayout::U32>() =
-            score | ((position + base) & 0xffffu);
-    }
-}
-inline void fine_fuse_positions0(uint32_t base) {
-    fine_fuse_positions_impl<0>(base);
-}
-inline void fine_fuse_positions1(uint32_t base) {
-    fine_fuse_positions_impl<1>(base);
-}
-}
-#endif
-"""
-
-
 def compute_source(
     *,
     external_tags=False,
@@ -116,57 +90,6 @@ def compute_source(
         profile=profile,
         wait_profile=wait_profile,
     )[1]
-
-
-FUSED_COMPUTE_TAIL = r"""
-    // Convert each locally sorted raw TopK coordinate to a global u16 Fine
-    // position once, then keep [BF16 score | u16 position] fused through every
-    // running and cohort-tree merge.
-    const uint32_t chunks = get_arg_val<uint32_t>(0);
-    const uint32_t tail = get_arg_val<uint32_t>(1);
-    const uint32_t base = get_arg_val<uint32_t>(2);
-    const uint32_t cohort = get_arg_val<uint32_t>(3);
-    const uint32_t cohorts = get_arg_val<uint32_t>(4);
-    pack_reconfig_data_format(20);
-    tile_regs_acquire();
-    topk_xl_separate_indices_row_major_init_static<0, 0>();
-    fine_sort_chunk(0, chunks == 1 ? tail : 512, false);
-    MATH(SFPU_UNARY_INIT(unused));
-    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, fine_fuse_positions0, 0,
-        VectorMode::None, base));
-    for (uint32_t chunk = 1; chunk < chunks; ++chunk) {
-        // Tile1 becomes the next fused operand; tile2 is only the transient
-        // UInt32 decode target and is overwritten on the next iteration.
-        fine_sort_chunk(1, chunk + 1 == chunks ? tail : 512, true);
-        MATH(SFPU_UNARY_INIT(unused));
-        MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-            DST_SYNC_MODE, DST_ACCUM_MODE, fine_fuse_positions1, 0,
-            VectorMode::None, base));
-        topk_xl_init<1024, true>();
-        topk_xl_merge<1024, true>(0);
-        topk_xl_rebuild<1024, true>(0, false);
-    }
-    for (uint32_t stride = 1; stride < cohorts; stride *= 2) {
-        if (cohort % (2 * stride)) break;
-        if (cohort + stride >= cohorts) continue;
-        cb_wait_front(24, 1);
-        topk_xl_copy_tile_init(24);
-        topk_xl_copy_tile<1024>(24, 1, 0, 512);
-        cb_pop_front(24, 1);
-        topk_xl_init<1024, true>();
-        topk_xl_rebuild<1024, true>(1, true);
-        topk_xl_merge<1024, true>(0);
-        topk_xl_rebuild<1024, true>(0, false);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_reserve_back(20, 1);
-    pack_reconfig_data_format(20);
-    pack_tile(0, 20);
-    cb_push_back(20, 1);
-    tile_regs_release();
-"""
 
 
 DEBUG_COMPUTE_TAIL = r"""

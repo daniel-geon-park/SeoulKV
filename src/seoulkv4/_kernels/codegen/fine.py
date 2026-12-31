@@ -1363,9 +1363,6 @@ inline void fine_sort_chunk(uint32_t dst, uint32_t active, bool ascending) {
     topk_xl_add_lsb_indices<512, 0>(dst);
     topk_xl_init<512, true>();
     topk_xl_local_sort<512>(dst, ascending);
-    topk_xl_separate_indices_row_major_reinit();
-    topk_xl_separate_indices_row_major<512>(dst);
-    topk_xl_separate_indices_row_major_advance_chunk_base<512>();
 }
 #endif
 #if SKV4_PROFILE_PACKED_CLOCKS
@@ -1623,14 +1620,18 @@ inline void expand_eight() {
 namespace ckernel::sfpu {
 template <uint32_t SCORE_TILE>
 inline void fine_fuse_positions_impl(uint32_t base) {
-    #pragma GCC unroll 1
-    for (uint32_t i = 0; i < 32; ++i) {
-        sfpi::vUInt score = sfpi::dst_reg[SCORE_TILE * 32 + i]
+    // Keep the sorted BF16 bits in place. Decode the v0.77 TopK-XL
+    // low-half coordinate directly for the first two faces of K512.
+    #pragma GCC unroll 4
+    for (uint32_t i = 0; i < 16; ++i) {
+        const sfpi::vUInt word = sfpi::dst_reg[SCORE_TILE * 32 + i]
             .mode<sfpi::DataLayout::U32>();
-        sfpi::vUInt position = sfpi::dst_reg[(SCORE_TILE + 1) * 32 + i]
-            .mode<sfpi::DataLayout::U32>();
+        const sfpi::vUInt position = (sfpi::shft(word, -6) & 15u)
+            | sfpi::shft(word & 15u, 4)
+            | (sfpi::shft(word, -2) & 256u)
+            | sfpi::shft(word & 16u, 5);
         sfpi::dst_reg[SCORE_TILE * 32 + i].mode<sfpi::DataLayout::U32>() =
-            score | ((position + base) & 0xffffu);
+            (word & 0xffff0000u) | ((position + base) & 0xffffu);
     }
 }
 inline void fine_fuse_positions0(uint32_t base) {
@@ -1880,20 +1881,19 @@ void kernel_main() {
     pack_init(SKV4_CB_FRONTIER_VALUES);
 #endif
     tile_regs_acquire();
-    topk_xl_separate_indices_row_major_init_static<0, 0>();
     fine_sort_chunk(0, chunks == 1 ? tail : 512, false);
     MATH(SFPU_UNARY_INIT(unused));
     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
         DST_SYNC_MODE, DST_ACCUM_MODE, fine_fuse_positions0, 0,
         VectorMode::None, base));
     for (uint32_t chunk = 1; chunk < chunks; ++chunk) {
-        // Tile1 becomes the next fused operand; tile2 is only the transient
-        // UInt32 decode target and is overwritten on the next iteration.
+        // Tile 1 holds the next fused operand. Its live indices are
+        // relative to this 512-entry run until the coordinate conversion.
         fine_sort_chunk(1, chunk + 1 == chunks ? tail : 512, true);
         MATH(SFPU_UNARY_INIT(unused));
         MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
             DST_SYNC_MODE, DST_ACCUM_MODE, fine_fuse_positions1, 0,
-            VectorMode::None, base));
+            VectorMode::None, base + chunk * 512));
         topk_xl_init<512, true>();
         topk_xl_merge<512, true>(0);
         topk_xl_rebuild<512, true>(0, false);
@@ -1912,9 +1912,14 @@ void kernel_main() {
         topk_xl_copy_tile<512>(SKV4_CB_MERGE_VALUES, 1, 0, 512);
         cb_pop_front(SKV4_CB_MERGE_VALUES, 1);
         topk_xl_init<512, true>();
-        topk_xl_rebuild<512, true>(1, true);
         topk_xl_merge<512, true>(0);
         topk_xl_rebuild<512, true>(0, false);
+    }
+    if(cohort) {
+        // Every sender has one parent. Perform the same ascending
+        // rebuild before publishing so siblings can run in parallel.
+        topk_xl_init<512, true>();
+        topk_xl_rebuild<512, true>(0, true);
     }
     tile_regs_commit();
     tile_regs_wait();
