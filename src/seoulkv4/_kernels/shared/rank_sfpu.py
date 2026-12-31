@@ -88,6 +88,20 @@ TRANSFER = (
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<Words>(base);
     [[maybe_unused]] const uint32_t chunks=(n+K-1)/K;
+#if SKV4_CODEGEN_MASK_ONLY
+    constexpr uint32_t TAKE=get_compile_time_arg_val(BUILD_CT_PREFIX);
+    const uint32_t bitmap=base+64+K*4;
+    auto mark_half=[&](Words packed,uint32_t first,uint32_t last) {
+        auto work=reinterpret_cast<Words>(bitmap);
+        auto bits=work+16;
+        #pragma GCC unroll 8
+        for(uint32_t i=first;i<last;++i) {
+            const uint32_t pos=16383u-(packed[i]&16383u);
+            if(pos>=n) { work[0]=32; continue; }
+            bits[pos/32]|=1u<<(pos&31);
+        }
+    };
+#endif
 #if BUILD_SCRATCH == 0
     constexpr uint32_t ctl=2, input=3;
     cb_reserve_back(ctl,1);
@@ -109,6 +123,18 @@ TRANSFER = (
         }
         cb_push_back(input,1);
     }
+#if SKV4_CODEGEN_MASK_ONLY
+    if(n>=K && n<=16384) {
+        // The reader is idle during the last sort. Both RISCs can read
+        // this immutable page. Only the writer pops it, after the join.
+        cb_reserve_back(0,1);
+        auto work=reinterpret_cast<Words>(bitmap);
+        for(uint32_t i=0;i<16*(1+(n+511)/512);++i) work[i]=0;
+        cb_wait_front(4,1);
+        mark_half(reinterpret_cast<Words>(get_read_ptr(4)),TAKE/2,TAKE);
+        cb_push_back(0,1);
+    }
+#endif
 #else
     constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
     static_assert(KEEP<=K);
@@ -158,12 +184,13 @@ TRANSFER = (
             // No cross-slab merge: the committed order already matches
             // the prefix lanes. Short frontiers skip the padded positions.
             if(used==K) {
+                mark_half(packed,0,TAKE/2);
+                cb_wait_front(0,1);
+                auto other=reinterpret_cast<Words>(get_read_ptr(0)+64+K*4);
+                work[0]|=other[0];
                 #pragma GCC unroll 8
-                for(uint32_t i=0;i<PREFIX;++i) {
-                    const uint32_t pos=16383u-(packed[i]&16383u);
-                    if(pos>=n) { work[0]=32; continue; }
-                    bits[pos/32]|=1u<<(pos&31);
-                }
+                for(uint32_t i=16;i<(pages+1)*16;++i) work[i]|=other[i];
+                cb_pop_front(0,1);
             } else {
                 uint32_t marked=0;
                 for(uint32_t i=0;i<K && marked<PREFIX;++i) {
