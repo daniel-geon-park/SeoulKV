@@ -52,7 +52,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
     ):
         pool = inputs[bits]
         scores[bits] = score.buffers(tt, device, layout, pool, bits)
-        passes = score.programs(
+        launch = score.build(
             tt,
             device,
             index._spec,
@@ -62,9 +62,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             scores[bits],
             inherited=scores.get(4) if bits == 8 else None,
         )
-        for i, launch in enumerate(passes):
-            label = f"{name}_score" if len(passes) == 1 else f"{name}_score_w{i}"
-            add(label, launch)
+        add(f"{name}_score", launch)
         masks = rank.prefix_masks(tt, device, layout, pool) if bits == 2 else None
         op, frontiers[bits] = rank.select(
             tt,

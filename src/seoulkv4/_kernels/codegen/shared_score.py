@@ -74,6 +74,7 @@ TRANSFER = r"""
 #elif SKV4_CODEGEN_BITS == 8
     ResidualRows<2*ROW> low;
     constexpr uint32_t CACHE=get_compile_time_arg_val(BUILD_CT_CACHE);
+    constexpr uint32_t FACE=HEADS*64;
 #endif
 #if SKV4_CODEGEN_BITS != 2
     const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
@@ -113,8 +114,8 @@ TRANSFER = r"""
             const uint32_t key=key_base+token, p=pos[i];
             low.issue(bottom.get_noc_addr(key/SKV4_ROWS4)+(key%SKV4_ROWS4)*2*ROW,i,dst+PAGE);
             // Global U15 position, independent of the worker that found it.
-            noc_async_read(cache.get_noc_addr(tile*CACHE+p/32)+((p/16)&1u)*256,
-                           base+320+i*256,256);
+            noc_async_read(cache.get_noc_addr((tile*4/HEADS)*CACHE+p/32)+((p/16)&1u)*FACE,
+                           base+320+i*FACE,FACE);
 #endif
         }
         noc_async_read_barrier();
@@ -127,10 +128,10 @@ TRANSFER = r"""
         low.finish(dst+PAGE,rows);
         auto partial=reinterpret_cast<Words>(dst);
         for(uint32_t i=0;i<rows;++i) {
-            const auto src=reinterpret_cast<Words>(base+320+i*256)+(pos[i]&15u);
+            const auto src=reinterpret_cast<Words>(base+320+i*FACE)+(pos[i]&15u);
             const uint32_t col=(i/16)*256+(i%16);
-            #pragma GCC unroll 4
-            for(uint32_t h=0;h<4;++h) partial[col+16*h]=src[16*h];
+            #pragma GCC unroll 16
+            for(uint32_t h=0;h<HEADS;++h) partial[col+16*h]=src[16*h];
         }
 #endif
         cb_push_back(input,units);
@@ -143,13 +144,10 @@ TRANSFER = r"""
             noc_async_write(src+h*64,scores.get_noc_addr((tile*4+h)*PAGES+chunk),64);
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
-        // Retain the four-row FP32 cache layout consumed by Stage II.
-        const uint32_t ptr=get_read_ptr(SKV4_CB_PARTIAL_CACHE);
-        for(uint32_t b=0;b<HEADS/4;++b) {
-            const uint64_t page=cache.get_noc_addr((tile+b)*PAGES+chunk);
-            noc_async_write(ptr+b*256,page,256);
-            noc_async_write(ptr+HEADS*64+b*256,page+256,256);
-        }
+        // Keep all rows in a single face pair. Each Stage II gather
+        // reads the face covering its source position across all heads.
+        noc_async_write(get_read_ptr(SKV4_CB_PARTIAL_CACHE),
+            cache.get_noc_addr((tile*4/HEADS)*PAGES+chunk),HEADS*128);
 #endif
         noc_async_write_barrier();
         cb_pop_front(SKV4_CB_HEAD_SCORE_ROWS,1);

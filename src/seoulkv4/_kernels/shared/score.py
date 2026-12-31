@@ -5,7 +5,7 @@ from enum import IntEnum, unique
 from typing import Any
 
 from seoulkv4._build.dm import allocate, dataflow_program
-from seoulkv4._heads import TILE_ROWS
+from seoulkv4._heads import SLOTS, TILE_ROWS
 from seoulkv4._kernels.codegen.shared_score import sources
 from seoulkv4._kernels.shared.pools import ROWS, program
 
@@ -35,29 +35,22 @@ def buffers(tt, device, layout, pool, bits):
     if bits not in (2, 4, 8):
         raise ValueError("expected a two, four or eight bit key")
     tiles = len(layout.tiles)
+    fold = min(layout.blocks, SLOTS)
     rows = allocate(tt, device, tiles * TILE_ROWS * pool.pages, ROWS, tt.bfloat16)
     partial = (
-        allocate(tt, device, tiles * pool.pages, ROWS * TILE_ROWS, tt.uint32)
+        allocate(
+            tt, device, tiles // fold * pool.pages, ROWS * TILE_ROWS * fold, tt.uint32
+        )
         if bits == 4
         else None
     )
     return Scores(bits, pool.pages, rows, partial)
 
 
-def programs(tt, device, spec, static, stages, pool, scores, *, inherited=None):
-    # Low-nibble scoring also reloads four FP32 partials per position.
-    # The prefix and middle planes can score complete adjacent Q tiles.
-    bundles = (stages,) if scores.bits < 8 else ((stage,) for stage in stages)
-    return tuple(
-        _build(tt, device, spec, static, bundle, pool, scores, inherited)
-        for bundle in bundles
-    )
-
-
-def groups(stages, bits):
+def groups(stages):
     """Each matrix group belongs to one KV within a single Q producer."""
     tasks = stages[0]["tasks"]
-    fold = sum(item.kv == tasks[0].kv for item in tasks) if bits < 8 else 1
+    fold = sum(item.kv == tasks[0].kv for item in tasks)
     jobs = []
     for wave, stage in enumerate(stages):
         for slot in range(0, len(stage["tasks"]), fold):
@@ -71,13 +64,13 @@ def groups(stages, bits):
     return fold * TILE_ROWS, jobs
 
 
-def _build(tt, device, spec, static, stages, pool, scores, inherited):
+def build(tt, device, spec, static, stages, pool, scores, *, inherited=None):
     dim = spec.head_dim
     bits = scores.bits
-    q_rows, tasks = groups(stages, bits)
+    q_rows, tasks = groups(stages)
     key = "stage15" if bits == 2 else "matrix"
     queries = [stage["query_prepare"][key] for stage in stages]
-    workers = 96 // len(tasks) if bits < 8 else 16
+    workers = 96 // len(tasks)
     inputs = dict(
         counts=pool.counts, ids=pool.ids, query=queries[0], scores=scores.rows
     )
@@ -90,7 +83,7 @@ def _build(tt, device, spec, static, stages, pool, scores, inherited):
         pages["upper"] = dim
     if bits == 4:
         inputs.update(mid=static["residual2"], cache=scores.partial)
-        pages.update(mid=dim, cache=512)
+        pages.update(mid=dim, cache=q_rows * 128)
     if bits == 8:
         if inherited is None or inherited.partial is None or pool.positions is None:
             raise ValueError("Stage II requires U15 positions and FP32 dot products")
@@ -100,7 +93,7 @@ def _build(tt, device, spec, static, stages, pool, scores, inherited):
             cache=inherited.partial,
         )
         pages.update(
-            bottom=static["residual4"].shape[-1], positions=ROWS * 4, cache=512
+            bottom=static["residual4"].shape[-1], positions=ROWS * 4, cache=q_rows * 128
         )
 
     jobs = [
@@ -131,7 +124,7 @@ def _build(tt, device, spec, static, stages, pool, scores, inherited):
         ),
         jobs=jobs,
         writer_jobs=jobs,
-        scratch=9216,
+        scratch=320 + 32 * q_rows * 64 if bits == 8 else 192,
         preamble=preamble,
     )
     io.extend(queries[1:])
