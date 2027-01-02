@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from seoulkv4._heads import TILE_ROWS
+from seoulkv4._kernels.common.mask_handoff import HEADER_WORDS, tag_offset
 
 
 HOME = (28, 28, 28, 24)
@@ -33,6 +34,7 @@ def selection_partitions(layout, cells):
 class ScoreRoutes:
     workers: tuple[int, ...]
     capacity: int
+    scale_bytes: int
     inputs: dict[str, list[int]]
     xy: list[int]
 
@@ -54,9 +56,16 @@ def prepare_routes(tt, device, cells, groups, shared_upper, tags, queries, buffe
     minimum = min(MIN_WORKERS, *workers)
     if minimum < max(workers) // 4:
         raise ValueError("a Fine score shard would span more than two cohorts")
-    # CB6 must hold four directories and the mask bytes before scale lookup.
-    # At least two 32-key tiles give 4352 B even for a very short codebook.
     capacity = max(2, (max(tiles) + minimum - 1) // minimum) * 32
+    # A donor can score any slot. Directory i is at i*HEADER_WORDS,
+    # followed by up to a whole mask (even two IDs can be far apart).
+    # After enumeration the same space holds compact per-key scales plus
+    # one 64-byte page per 512 centroids in the sorted inclusive span.
+    # Keep the entire CB prefix identical across all scoring groups.
+    scale_bytes = max(
+        ((slots - 1) * HEADER_WORDS + tag_offset(max(tiles) * 32)) * 4,
+        capacity * 4 + ((max(tiles) + 15) // 16) * 64,
+    )
     packed = []
     for group in groups:
         coords = [device.worker_core_from_logical_core(tt.CoreCoord(*p)) for p in group]
@@ -75,7 +84,7 @@ def prepare_routes(tt, device, cells, groups, shared_upper, tags, queries, buffe
     for field in inputs.values():
         field.extend([0] * (len(HOME) - slots))
     packed.extend([0] * (sum(HOME) // 2 - len(packed)))
-    return ScoreRoutes(workers, capacity, inputs, packed)
+    return ScoreRoutes(workers, capacity, scale_bytes, inputs, packed)
 
 
 def schedule(workers=HOME):

@@ -324,6 +324,9 @@ surviving centroid. The two data movers gather the upper and lower bits
 concurrently. For each tile, BRISC issues the upper block reads before
 waiting once for the tile. Its 32-slot L1 ring uses 32, 48 or 64 KiB per
 Fine worker at D=128, 192 or 256, respectively. These buffers are temporary.
+When multiple tiles share a KV head, the upper and lower gather areas
+share storage with the subsequent centroid ID remap. The scale buffer
+covers the largest mask and scale-page span of any eligible input slot.
 The index format and append capacity are unchanged.
 
 For a static index with all four slots active and one tile per KV,

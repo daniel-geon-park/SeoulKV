@@ -3,7 +3,11 @@
 from seoulkv4._spec import FINE_BLOCK_ROWS, kernel_layout
 from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
 from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
-from seoulkv4._kernels.codegen.plane_tiles import COMPACT_PAIR, COMPACT_PLANE, LEVEL_CONSTANTS
+from seoulkv4._kernels.codegen.plane_tiles import (
+    COMPACT_PAIR,
+    COMPACT_PLANE,
+    LEVEL_CONSTANTS,
+)
 from seoulkv4._kernels.codegen.compact_rows import GATHER
 from seoulkv4._kernels.stage1_fine.abi import FineSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -184,7 +188,14 @@ void kernel_main() {
     const auto upper = TensorAccessor(ua, get_arg_val<uint32_t>(SKV4_ARG_RT_UPPER), 64);
 #endif
 #endif
+#if SKV4_CODEGEN_DIRECT_CIDS
+    // BRISC uses the first 32 upper blocks. NCRISC owns the rest until
+    // the last input is published to the scoring TRISCs.
+    PlaneGather<SKV4_PLANE, SKV4_FINE_BLOCK_ROWS, 64> gather(
+        get_write_ptr(SKV4_CB_UNION_SCRATCH) + 32 * 8 * SKV4_DIM);
+#else
     PlaneGather<SKV4_PLANE, SKV4_FINE_BLOCK_ROWS, 64> gather(get_write_ptr(SKV4_CB_ROW_SCRATCH));
+#endif
 #if !SKV4_CODEGEN_DIRECT_ROWS
     const auto lower = TensorAccessor(la, get_arg_val<uint32_t>(SKV4_ARG_RT_LOWER), gather.block_bytes);
     const auto tables = TensorAccessor(ta, get_arg_val<uint32_t>(SKV4_ARG_RT_TABLES), 64);
@@ -2207,7 +2218,11 @@ void kernel_main() {
 #endif
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_DUAL_RISC
+#if SKV4_CODEGEN_DIRECT_CIDS
+    const uint32_t upper_cache = get_write_ptr(SKV4_CB_UNION_SCRATCH);
+#else
     const uint32_t upper_cache = get_write_ptr(SKV4_CB_UPPER_CACHE);
+#endif
     uint32_t cached_upper_block = 0xffffffffu;
     constexpr uint32_t block_bytes = 8 * SKV4_DIM;
     uint32_t slot = 0;
@@ -2460,6 +2475,8 @@ void kernel_main() {
 #endif
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_DIRECT_CIDS
+    // HEAD_ROWS was published after the last input from both plane gathers.
+    // All score sends are fenced, so the two readers have retired the table.
     // Read the immutable remap from our selector (not the scoring slot)
     // while the local SFPU and the cohort tree finish the Top-P.
     const uint32_t table = get_write_ptr(SKV4_CB_UNION_SCRATCH);

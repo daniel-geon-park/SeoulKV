@@ -532,10 +532,14 @@ def build(
 
     # The mask reader and the scale cache never have overlapping lifetimes.
     # Bound the former for a thin live slice spanning distant nonempty blocks.
-    scale_bytes = max(max_local * 68, tag_offset(n) * 4 if dynamic_external else 0)
-    if dynamic_external:
+    scale_bytes = max_local * 68
+    if direct_cids:
+        scale_bytes = routes.scale_bytes
+    elif dynamic_external:
         # Even two sorted IDs can span all 512-centroid scale pages.
-        scale_bytes = max(scale_bytes, max_local * 4 + ((n + 511) // 512) * 64)
+        scale_bytes = max(
+            scale_bytes, tag_offset(n) * 4, max_local * 4 + ((n + 511) // 512) * 64
+        )
     cb_specs = [
         (CB.QUERY, tt.bfloat16, 256, plan.tiles),
         (CB.DECODED_KEYS, tt.bfloat16, 2048, plan.tiles),
@@ -548,7 +552,9 @@ def build(
         else (CB.SCALES, tt.uint8, scale_bytes, 1),
     ]
     # A full chunk can hit 32 distinct blocks. Leave room to align the base.
-    cb_specs.append((CB.ROW_SCRATCH, tt.uint32, 32 * lower_page + 64, 1))
+    row_bytes = 32 * lower_page + 64
+    if not direct_cids:
+        cb_specs.append((CB.ROW_SCRATCH, tt.uint32, row_bytes, 1))
     if not direct_rows:
         cb_specs.append((CB.SCORE_TILES, tt.bfloat16, 2048, 2))
     if dynamic_external:
@@ -556,6 +562,7 @@ def build(
     if direct_rows:
         cb_specs.append((CB.SCORE_ROUTE, tt.uint32, 64, 1))
     dual_reader = shared_upper is not None and select
+    gather_bytes = 0
     if shared_upper is not None:
         # BRISC retains up to 32 distinct upper blocks before the tile fence.
         # The single-reader diagnostic path still uses the smaller cache.
@@ -564,7 +571,12 @@ def build(
             if dual_reader
             else (1 if plan.dim == 128 else 2)
         )
-        cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, upper_pages))
+        if direct_cids:
+            # Both plane gathers finish before the root fetches the CID map.
+            # Keep the shared area after the symmetric score-routing CBs.
+            gather_bytes = upper_pages * 2048 + row_bytes
+        else:
+            cb_specs.append((CB.UPPER_CACHE, tt.uint32, 2048, upper_pages))
     if dual_reader:
         cb_specs.extend(
             ((CB.UPPER_JOB, tt.uint32, 64, 1), (CB.UPPER_DONE, tt.uint32, 64, 1))
@@ -611,6 +623,7 @@ def build(
             score_capacity=max_local,
             partitions=partitions,
             direct_cids=direct_cids,
+            gather_bytes=gather_bytes,
         )
         cbs.extend(selection["cbs"])
         semaphores = selection["semaphores"]

@@ -569,6 +569,7 @@ def prepare(
     score_capacity=None,
     partitions=0,
     direct_cids=False,
+    gather_bytes=0,
 ):
     p = int(cell["p"])
     if p % 16 or not 16 <= p <= 512:
@@ -630,7 +631,12 @@ def prepare(
     offsets_off = control_off + 4 * 64
     header_off = offsets_off + 64
     # Tile joins map each Top-P directly through the compact Coarse tags.
-    union_bytes = (n + p) * 4 + 64 if direct_cids else header_off + 64
+    if direct_cids:
+        if not gather_bytes:
+            raise ValueError("direct CID selection requires both plane gathers")
+        union_bytes = max(gather_bytes, (n + p) * 4 + 64)
+    else:
+        union_bytes = header_off + 64
     specs = [
         (CB.LOCAL_SCORE_TILES, tt.bfloat16, 2048, chunks),
         (CB.FRONTIER_VALUES, tt.uint32, 4096, 1),
