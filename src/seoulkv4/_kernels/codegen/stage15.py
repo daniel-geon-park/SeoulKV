@@ -1750,7 +1750,13 @@ __attribute__((noinline)) void s15_compute_2() {
     const bool compact_pair=ckernel::read_tile_value(SKV4_CB_QUERY_READY,0,10)<=6*1024;
     const uint32_t incoming=compact_pair?2:(shard==0?3:1);
     reconfig_data_format(SKV4_CB_PEER_VALUES,SKV4_CB_PEER_VALUES);
-    pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_VALUES);
+    // A parent unpacks two face-ordered tiles. Only the bitmap consumer
+    // at the root reads the physical lanes in row-major order.
+    if (shard == 0) {
+        pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_VALUES);
+    } else {
+        pack_reconfig_data_format(SKV4_CB_MERGED_VALUES);
+    }
     CircularBuffer own_score(SKV4_CB_FRONTIER_VALUES),own_id(SKV4_CB_FRONTIER_INDICES),local_ready(SKV4_CB_COMPACT_TOPK_INPUT);
     CircularBuffer score_cb(SKV4_CB_PEER_VALUES),id_cb(SKV4_CB_PEER_INDICES),out_score(SKV4_CB_MERGED_VALUES),out_id(SKV4_CB_MERGED_INDICES);
 #if SKV4_PROFILE
@@ -1805,16 +1811,27 @@ __attribute__((noinline)) void s15_compute_2() {
         }
     }
     tile_regs_commit(); tile_regs_wait();
-    // Only intermediate large-pool nodes and diagnostic outputs need scores.
-    if (shard != 0 || SKV4_CODEGEN_DEBUG) {
-        out_score.reserve_back(1);
-        pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_VALUES,1,0,SURV_VALUES);
-        out_score.push_back(1);
+    if (shard != 0) {
+        out_score.reserve_back(TILES);
+        pack_tile(SURV_VALUES, SKV4_CB_MERGED_VALUES);
+        pack_tile(SURV_VALUES+1, SKV4_CB_MERGED_VALUES);
+        out_score.push_back(TILES);
+        pack_reconfig_data_format(SKV4_CB_MERGED_INDICES);
+        out_id.reserve_back(TILES);
+        pack_tile(SURV_IDS, SKV4_CB_MERGED_INDICES);
+        pack_tile(SURV_IDS+1, SKV4_CB_MERGED_INDICES);
+        out_id.push_back(TILES);
+    } else {
+        if (SKV4_CODEGEN_DEBUG) {
+            out_score.reserve_back(TILES);
+            pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_VALUES,1,0,SURV_VALUES);
+            out_score.push_back(TILES);
+        }
+        pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_INDICES);
+        out_id.reserve_back(TILES);
+        pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_INDICES,1,0,SURV_IDS);
+        out_id.push_back(TILES);
     }
-    pack_untilize_dest_init<TILES,TILES,false,32,false,false>(SKV4_CB_MERGED_INDICES);
-    out_id.reserve_back(1);
-    pack_untilize_dest<TILES,TILES>(SKV4_CB_MERGED_INDICES,1,0,SURV_IDS);
-    out_id.push_back(1);
     tile_regs_release();
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_C_MERGE_E", 0);
@@ -2241,7 +2258,7 @@ void kernel_main() {
             noc_async_write_barrier();
             notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
         } else if(!compact_pair && (shard==2 || shard==4)) {
-            cb_wait_front(SKV4_CB_MERGED_VALUES,1); cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+            cb_wait_front(SKV4_CB_MERGED_VALUES,2); cb_wait_front(SKV4_CB_MERGED_INDICES,2);
             const uint32_t edge=shard==2?1:2;
             const uint32_t parent=quarter;
             noc_async_write(get_read_ptr(SKV4_CB_MERGED_VALUES),
@@ -2250,7 +2267,7 @@ void kernel_main() {
                 peer(parent,get_write_ptr(SKV4_CB_PEER_INDICES)+edge*K*4),K*4);
             noc_async_write_barrier();
             notify(SKV4_SEM_TREE_FRONTIERS_READY,parent);
-            cb_pop_front(SKV4_CB_MERGED_VALUES,1); cb_pop_front(SKV4_CB_MERGED_INDICES,1);
+            cb_pop_front(SKV4_CB_MERGED_VALUES,2); cb_pop_front(SKV4_CB_MERGED_INDICES,2);
         }
     }
     if(worker<G) {
@@ -2262,9 +2279,9 @@ void kernel_main() {
             auto zero=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(SKV4_CB_BITMAP_EXCHANGE));
             for(uint32_t i=0;i<active_bitmap_bytes/4;++i) zero[i]=0;
         }
-        cb_wait_front(SKV4_CB_MERGED_INDICES,1);
+        cb_wait_front(SKV4_CB_MERGED_INDICES,2);
 #if SKV4_CODEGEN_DEBUG
-        cb_wait_front(SKV4_CB_MERGED_VALUES,1);
+        cb_wait_front(SKV4_CB_MERGED_VALUES,2);
 #endif
         // K2048 is untilized in native lane order. For an underfilled
         // frontier, holes are interspersed with live entries. Filter them
@@ -2302,7 +2319,7 @@ void kernel_main() {
             noc_async_write(get_read_ptr(SKV4_CB_MERGED_INDICES),di.get_noc_addr(slot*G+worker),K*4);
             noc_async_write_barrier();
         }
-        cb_pop_front(SKV4_CB_MERGED_VALUES,1);
+        cb_pop_front(SKV4_CB_MERGED_VALUES,2);
 #endif
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BITMAP_BUILD_B", 0);
@@ -2348,7 +2365,7 @@ void kernel_main() {
     DeviceTimestampedData("SKV_S15D_BM_OR_E", 0);
 #endif
         __sync_synchronize();
-        cb_pop_front(SKV4_CB_MERGED_INDICES,1);
+        cb_pop_front(SKV4_CB_MERGED_INDICES,2);
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_S15D_BITMAP_BUILD_E", 0);
 #endif

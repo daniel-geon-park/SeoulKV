@@ -204,8 +204,8 @@ def build_direct(
     cb(CB.FRONTIER_INDICES, tt.uint32, 4096, 2)
     cb(CB.PEER_VALUES, tt.bfloat16, 2048, workers)
     cb(CB.PEER_INDICES, tt.uint32, 4096, workers)
-    cb(CB.MERGED_VALUES, tt.bfloat16, 4096)
-    cb(CB.MERGED_INDICES, tt.uint32, 8192)
+    cb(CB.MERGED_VALUES, tt.bfloat16, 2048, 2)
+    cb(CB.MERGED_INDICES, tt.uint32, 4096, 2)
     cb(CB.SCORE_TILES, tt.bfloat16, 2048, 2)
     bitmap_bytes = ((bitmap_domain + 511) // 512) * 64
     stride = ((n // 32 * 4 + 123) // 64) * 64
