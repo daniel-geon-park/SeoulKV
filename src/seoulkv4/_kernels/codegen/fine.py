@@ -2488,11 +2488,11 @@ uint32_t skv_sum_FP_W_SCORE_STORE;
 #endif
 #endif
 #if SKV4_CODEGEN_SELECT
+    cb_wait_front(SKV4_CB_FRONTIER_VALUES, 1);
 #if SKV4_CODEGEN_DIRECT_CIDS
-    // HEAD_ROWS was published after the last input from both plane gathers.
-    // All score sends are fenced, so the two readers have retired the table.
-    // Read the immutable remap from our selector (not the scoring slot)
-    // while the local SFPU and the cohort tree finish the Top-P.
+    // Each score producer fences its own remap writes. Only the final
+    // frontier joins all producers of this selector, including remote
+    // scorers. The root itself may have scored zero tiles.
     const uint32_t table = get_write_ptr(SKV4_CB_UNION_SCRATCH);
     if (!cohort) {
         for (uint32_t offset=0; offset<TOTAL*4;) {
@@ -2504,7 +2504,6 @@ uint32_t skv_sum_FP_W_SCORE_STORE;
         }
     }
 #endif
-    cb_wait_front(SKV4_CB_FRONTIER_VALUES, 1);
     if (cohort) {
         // One bulk packet carries the native fused K512 frontier. The low
         // half already contains the global compact Fine position.
