@@ -1,5 +1,7 @@
 """Stable SFPU selection with ordered BF16 scores and source positions."""
 
+from dataclasses import dataclass
+
 from seoulkv4._build.dm import dataflow_program
 from seoulkv4._kernels.codegen.refinement_fusion import COMPUTE_HEADERS
 from seoulkv4._kernels.codegen.shared_rank import PREFIX_MARK
@@ -11,7 +13,11 @@ from seoulkv4._kernels.shared.pools import program, score_pages
 TEAM = r"""
 #if SKV4_CODEGEN_ASSISTS
     constexpr uint32_t ASSISTS=SKV4_CODEGEN_ASSISTS, SHARING=SKV4_CODEGEN_SHARING;
+#if defined(SKV4_SELECT_COMPUTE)
+    const uint32_t helper=role;
+#else
     const uint32_t helper=get_arg_val<uint32_t>(BUILD_RT_HELPER);
+#endif
 #else
     [[maybe_unused]] constexpr uint32_t ASSISTS=0, SHARING=1, helper=0;
 #endif
@@ -24,9 +30,8 @@ TEAM = r"""
 """
 
 
-COMPUTE = (
-    COMPUTE_HEADERS
-    + r"""
+SELECT = (
+    r"""
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 // Keep signed zeros distinct. Load the pair as opaque UInt32 all the
@@ -54,13 +59,19 @@ inline void local_key(uint32_t dst,uint32_t top) {
 }
 #endif
 
+#if defined(SKV4_SELECT_COMPUTE)
+inline void select_tiles([[maybe_unused]] uint32_t role) {
+#else
 void kernel_main() {
+#endif
     constexpr uint32_t ctl=2, input=3, out=4, K=SKV4_CODEGEN_RUN;
     constexpr uint32_t WIDTH=K==2048 ? 2 : 1, STEPS=16384/K;
 """
     + TEAM
     + r"""
+#if !defined(SKV4_SELECT_COMPUTE)
     compute_kernel_hw_startup(input,out);
+#endif
 #if SKV4_CODEGEN_ASSISTS
     if(helper) {
         pack_reconfig_data_format(6);
@@ -129,6 +140,8 @@ void kernel_main() {
 """
 )
 
+COMPUTE = COMPUTE_HEADERS + SELECT
+
 TRANSFER = (
     r"""
     constexpr uint32_t K=SKV4_CODEGEN_RUN;
@@ -139,9 +152,13 @@ TRANSFER = (
 """
     + TEAM
     + r"""
+#if defined(SKV4_SCORE_COLUMNS)
+    const uint32_t n=fused_live;
+#else
     noc_async_read(counts.get_noc_addr(kv),base,64);
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<Words>(base);
+#endif
     [[maybe_unused]] const uint32_t chunks=(n+K-1)/K;
     [[maybe_unused]] constexpr uint32_t STEPS=16384/K, WIDTH=K==2048 ? 2 : 1;
 #if SKV4_CODEGEN_ASSISTS
@@ -236,9 +253,19 @@ TRANSFER = (
             cb_reserve_back(input,1);
             const uint32_t addr=get_write_ptr(input);
             const uint32_t live=n-chunk*K<K ? n-chunk*K : K;
+#if defined(SKV4_SCORE_COLUMNS)
+            // Pull the next run directly from the producers' untilized rows.
+            gather_scores(source,chunk*K/32,(live+31)/32,addr);
+#if SKV4_EXPORT_SCORES
+            constexpr uint32_t score_stride=get_compile_time_arg_val(BUILD_CT_SCORE_STRIDE);
+            noc_async_write(addr,scores.get_noc_addr(source*score_stride+chunk),((live+31)/32)*64);
+            noc_async_write_barrier();
+#endif
+#else
             constexpr uint32_t score_stride=get_compile_time_arg_val(BUILD_CT_SCORE_STRIDE);
             noc_async_read(scores.get_noc_addr(source*score_stride+chunk),addr,((live+31)/32)*64);
             noc_async_read_barrier();
+#endif
             if(live<K) {
                 // 0xffff has the smallest ordered key. Its larger source
                 // index places padding after any live key with the same bits.
@@ -515,7 +542,20 @@ def rank_teams(heads, group, workers):
     return 1, 2
 
 
-def build(tt, device, layout, pool, scores, result, masks, prefix):
+@dataclass(frozen=True)
+class RankPlan:
+    tensors: dict
+    pages: dict
+    preamble: str
+    scalars: dict
+    scratch: int
+    define: str
+    assists: int
+    sharing: int
+    compute_cbs: list
+
+
+def plan(tt, device, layout, pool, scores, result, masks, prefix):
     grid = device.compute_with_storage_grid_size()
     n = layout.n_heads
     assists, sharing = (
@@ -523,6 +563,75 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
         if scores.bits != 8
         else (0, 1)
     )
+    slabs = (pool.pages + 511) // 512
+    final = scores.bits == 8
+    # Keep the complete Stage 1.5 physical frontier. Both later cutoffs
+    # fit within a single K512 run per slab, including all ties by position.
+    stride, run = score_pages(scores.bits, pool.stride)
+    define = f"#define SKV4_CODEGEN_RUN {run}\n"
+    define += f"#define SKV4_CODEGEN_ASSISTS {assists}\n#define SKV4_CODEGEN_SHARING {sharing}\n"
+    keep = 2048 if masks is not None else 100 if final else result.shape[-1]
+    tensors = dict(counts=pool.counts)
+    pages = dict(counts=64)
+    if scores.rows is not None:
+        tensors["scores"] = scores.rows
+        pages["scores"] = run * 2
+    if result is not None:
+        tensors["result"] = result
+        pages["result"] = keep * 4
+    scratch = 64 + keep * 4
+    if final:
+        pages.update(ids=128, result=768)
+        tensors["ids"] = pool.ids
+        scratch = 64 + 512 + 768 + keep * 64
+    if masks is not None:
+        tensors["masks"] = masks
+        pages["masks"] = 64
+        scratch += 64 * (1 + (pool.pages + 15) // 16)
+    workspace = scratch
+    if slabs > 1:
+        scratch += ((8 * keep + 63) // 64) * 64
+    extra = []
+    if assists:
+        width = max(1, run // 1024)
+        extra = [
+            # A distinct page per slab avoids acknowledgement traffic.
+            (5, tt.uint32, 4096, slabs * assists * width),
+            (6, tt.uint32, 4096, width * 2),
+        ]
+    return RankPlan(
+        tensors=tensors,
+        pages=pages,
+        preamble=(
+            define + f"#define SKV4_CODEGEN_MASK_ONLY {int(result is None)}\n"
+            f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
+            f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
+        ),
+        scalars=dict(
+            pages=pool.pages,
+            prefix=prefix,
+            keep=keep,
+            score_stride=stride,
+            workspace=workspace,
+        ),
+        scratch=scratch,
+        define=define,
+        assists=assists,
+        sharing=sharing,
+        compute_cbs=[
+            (2, tt.bfloat16, 16, 1),
+            (3, tt.uint32, 4096, 4),
+            (4, tt.uint32, max(1024, run) * 4, slabs),
+            *extra,
+        ],
+    )
+
+
+def build(tt, device, layout, config: RankPlan):
+    """Run the same rank implementation separately on injected scores."""
+    assists, sharing = config.assists, config.sharing
+    grid = device.compute_with_storage_grid_size()
+    n = layout.n_heads
     heads = [dict(kv=i // layout.group, head=i) for i in range(n)]
     if assists:
         for root in heads:
@@ -547,67 +656,19 @@ def build(tt, device, layout, pool, scores, result, masks, prefix):
                         y1=b.y,
                     )
                 )
-    slabs = (pool.pages + 511) // 512
-    final = scores.bits == 8
-    # Keep the complete Stage 1.5 physical frontier. Both later cutoffs
-    # fit within a single K512 run per slab, including all ties by position.
-    stride, run = score_pages(scores.bits, pool.stride)
-    define = f"#define SKV4_CODEGEN_RUN {run}\n"
-    define += f"#define SKV4_CODEGEN_ASSISTS {assists}\n#define SKV4_CODEGEN_SHARING {sharing}\n"
-    keep = 2048 if masks is not None else 100 if final else result.shape[-1]
-    tensors = dict(counts=pool.counts, scores=scores.rows)
-    pages = dict(counts=64, scores=run * 2)
-    if result is not None:
-        tensors["result"] = result
-        pages["result"] = keep * 4
-    scratch = 64 + keep * 4
-    if final:
-        pages.update(ids=128, result=768)
-        tensors["ids"] = pool.ids
-        scratch = 64 + 512 + 768 + keep * 64
-    if masks is not None:
-        tensors["masks"] = masks
-        pages["masks"] = 64
-        scratch += 64 * (1 + (pool.pages + 15) // 16)
-    workspace = scratch
-    if slabs > 1:
-        scratch += ((8 * keep + 63) // 64) * 64
-    extra = []
-    if assists:
-        width = max(1, run // 1024)
-        extra = [
-            # A distinct page per slab avoids acknowledgement traffic.
-            (5, tt.uint32, 4096, slabs * assists * width),
-            (6, tt.uint32, 4096, width * 2),
-        ]
     local = dataflow_program(
         tt,
         device,
         TRANSFER,
-        tensors,
-        pages=pages,
-        preamble=(
-            define + f"#define SKV4_CODEGEN_MASK_ONLY {int(result is None)}\n"
-            f"#define SKV4_CODEGEN_MASKS {int(masks is not None)}\n"
-            f"#define SKV4_CODEGEN_FINAL {int(final)}\n"
-        ),
-        scalars=dict(
-            pages=pool.pages,
-            prefix=prefix,
-            keep=keep,
-            score_stride=stride,
-            workspace=workspace,
-        ),
+        config.tensors,
+        pages=config.pages,
+        preamble=config.preamble,
+        scalars=config.scalars,
         jobs=heads,
         writer_jobs=heads,
-        scratch=scratch,
-        compute=define + COMPUTE,
-        compute_cbs=[
-            (2, tt.bfloat16, 16, 1),
-            (3, tt.uint32, 4096, 4),
-            (4, tt.uint32, max(1024, run) * 4, slabs),
-            *extra,
-        ],
+        scratch=config.scratch,
+        compute=config.define + COMPUTE,
+        compute_cbs=config.compute_cbs,
         compute_uses_jobs=bool(assists),
         dst_full_sync=True,
     )

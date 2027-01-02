@@ -288,13 +288,38 @@ in the native Stage 1.5 frontier order contribute to U15. Stage 1.6 keeps
   shards. This also covers the original 16/4 layout.
 * With multiple tiles per KV, all Fine lists are joined by cluster ID.
   Each posting contributes only on its first encounter in the KV group.
-  All Q tiles score the same A, U15 and U16. Each head merges pages of L
-  scores using ordered BF16 keys and global source position for ties.
-  U15 follows source order. U16 follows the four source partitions, then
-  head and rank within each partition. Positions and token IDs remain
-  separate 32-bit values. The FP32 Stage 1.6 score cache uses
-  `4 * H * round_up(min(R, J*L, G*1600), 32)` bytes of DRAM. The schedule
-  has `6*W + 6` programs, independent of the live candidate counts.
+  All Q tiles score the same A, U15 and U16. For each precision, one
+  program computes the scores and selects the winners. Each score worker
+  packs its own columns of BF16 scores into a private circular buffer in
+  L1. After the workers for that query tile finish packing, each rank
+  reader gathers one run over the NoC into the sorter's input buffer.
+  Each root loads its helpers' sorted runs before packing the merged run
+  over a consumed slot. The next helpers write to higher slots.
+  Each head merges sorted runs by ordered BF16 key, breaking ties by
+  global source position. U15 follows source order. U16 follows the four
+  source partitions, then head and rank within each partition. Positions
+  and token IDs remain separate 32-bit values.
+
+  Production keeps intermediate postings, prefix lists and score handoffs
+  on chip. Stage II needs the FP32 dot products even for candidates that
+  entered U16 through a different query tile. The Stage 1.6 cache needs
+  `4 * H * round_up(min(R, J*L, G*1600), 32)` bytes of interleaved L1
+  (at most 25 MiB across the device). This allocation is reused in order
+  for posting fragments, U15 prefix fragments and finally the FP32 cache.
+  Each compaction first publishes its complete ID list in a separate
+  buffer. `staging_l1_bytes` reports the shared allocation before bank
+  padding. It includes the FP32 cache reported in `stage2_partial_bytes`.
+  Each live engine owns its own staging space, including engines using
+  the same index. Budget it per resident layer in addition to the other
+  tensors and the program's per-core circular buffers.
+  Only debug runs export the BF16 matrices and full Stage 1.5 ranks to
+  DRAM. `score_bytes` counts the exported BF16 tensors.
+
+  The trace contains W Fine launches, the reported number of Coarse
+  launches, and 12 further programs. These comprise four for posting
+  ingestion, three for fused scoring and selection, four for the two
+  unions and one for attention. At 128K with paired Coarse waves the total
+  is 18 for 64/1 and 15 for 32/4. Read `trace_programs` for the schedule.
 
 The index supplies `nprobe`, `lam` and the sink and local ranges.
 

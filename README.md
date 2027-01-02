@@ -140,8 +140,8 @@ instance's buffers; the caller keeps the device and its TTNN program cache.
 This profile uses one request and one query token. It selects 100 retrieval
 tokens per query head and includes the index's sink and local zones. Up to
 four queries per KV fit in one tile. Larger groups combine all tiles on
-device, keep a shared candidate list at each precision and use additional
-programs and DRAM. See [candidate capacity and scheduling](docs/POC_API.md#candidate-capacity-and-scheduling).
+device. They fuse scoring and selection at each precision and keep shared
+candidate lists, BF16 score handoffs and FP32 partials in L1. See [candidate capacity and scheduling](docs/POC_API.md#candidate-capacity-and-scheduling).
 Paged attention, MTP and concurrent use are outside this PoC.
 
 For all three widths on Blackhole with TTNN/TT-Metal 0.77.0, use

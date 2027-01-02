@@ -2,6 +2,7 @@
 
 from math import prod
 
+from seoulkv4._build.dm import allocate
 from seoulkv4._kernels.shared import attention, ingest, pools, rank, score
 from seoulkv4._kernels.stage1_coarse.seoulkv4_coarse_score import launch_descriptor
 from seoulkv4._kernels.stage1_fine import seoulkv4_stage1_live as stage1_live
@@ -62,34 +63,42 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             (2, 4, 8), pools.capacities(layout, index._zones, args), strict=True
         )
     }
+    # Each compaction publishes its own durable ID list before the next
+    # producer can overwrite the transient pages. Stage II is the last reader.
+    staging = allocate(
+        tt,
+        device,
+        *pools.staging_shape(layout, index._spec, inputs),
+        tt.uint32,
+        l1=True,
+    )
     bitmap, directory, partials, merge = ingest.build(
-        tt, device, layout, stages, index._spec, static, inputs[2]
+        tt, device, layout, stages, index._spec, static, inputs[2], pieces=staging
     )
     add("cluster_bitmap", bitmap)
     add("cluster_directory", directory)
     add("cluster_ingest", partials)
     add("cluster_compact", merge)
     scores, frontiers = {}, {}
+    export = getattr(args, "skv4_debug_indices", False)
     for bits, name, keep, prefix in (
         (2, "stage15", args.skv4_stage15_m, args.skv4_stage15_union_m),
         (4, "stage16", args.skv4_stage16_m, args.skv4_stage16_m),
         (8, "stage2", args.topk, None),
     ):
         pool = inputs[bits]
-        scores[bits] = score.buffers(tt, device, layout, pool, bits)
-        launch = score.build(
+        scores[bits] = score.buffers(
             tt,
             device,
-            index._spec,
-            static,
-            stages,
+            layout,
             pool,
-            scores[bits],
-            inherited=scores.get(4) if bits == 8 else None,
+            bits,
+            fused=True,
+            export=export,
+            partial=staging if bits == 4 else None,
         )
-        add(f"{name}_score", launch)
         masks = rank.prefix_masks(tt, device, layout, pool) if bits == 2 else None
-        op, frontiers[bits] = rank.select(
+        selection, frontiers[bits] = rank.prepare(
             tt,
             device,
             layout,
@@ -99,10 +108,20 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
             keep=keep,
             masks=masks,
             prefix=prefix or 0,
-            export_ranks=getattr(args, "skv4_debug_indices", False),
+            export_ranks=export,
         )
-        (selection,) = op
-        add(f"{name}_sfpu_select", selection)
+        launch = score.build(
+            tt,
+            device,
+            index._spec,
+            static,
+            stages,
+            pool,
+            scores[bits],
+            selection=selection,
+            inherited=scores.get(4) if bits == 8 else None,
+        )
+        add(f"{name}_score_select", launch)
         if prefix is not None:
             join = rank.union(
                 tt,
@@ -113,6 +132,7 @@ def prepare(tt, device, q, index, args, layout, static, first, visible_end):
                 inputs[bits * 2],
                 prefix=prefix,
                 masks=masks,
+                pieces=staging if bits == 2 else None,
             )
             add(f"{name}_gather", join[0])
             add(f"{name}_union", join[1])
@@ -170,7 +190,9 @@ def metadata(state):
     waves = len(state["stages"])
     inputs = shared["pools"]
     return {
-        "implementation": "Fine CID union per KV, paged global selection and score-reuse attention",
+        "implementation": "Fine CID union per KV, fused scoring and paged selection, score-reuse attention",
+        "score_select_fused": True,
+        "score_handoff": "BF16 producer CB to rank CB via NoC",
         "trace_programs": list(shared["names"]),
         "full_chain_program_count": len(shared["programs"]),
         "query_waves": waves,
@@ -183,7 +205,7 @@ def metadata(state):
             name.startswith(("cluster_", "stage15_")) for name in shared["names"]
         ),
         "stage15_cluster_ingest": {
-            "owner": f"one mask per query row and {ingest.POSTING_WORKERS // layout.n_kv_heads} posting workers per KV head",
+            "owner": f"one mask per query row and {pools.POSTING_WORKERS // layout.n_kv_heads} posting workers per KV head",
             "program_count": 4,
             "dedup": "union of selected CIDs in global posting order",
         },
@@ -194,10 +216,13 @@ def metadata(state):
         "stage16_dynamic_input_count": True,
         "stage2_candidates": inputs[8].capacity,
         "stage2_score_dtype": "BF16",
-        "stage2_intermediate_scores": "FP32 partials in GDDR",
+        "stage2_intermediate_scores": "FP32 partials in L1",
         "stage2_partial_bytes": layout.n_heads * inputs[4].stride * 4,
+        "staging_l1_bytes": prod(shared["scores"][4].partial.shape) * 4,
         "score_bytes": sum(
-            prod(item.rows.shape) * 2 for item in shared["scores"].values()
+            prod(item.rows.shape) * 2
+            for item in shared["scores"].values()
+            if item.rows is not None
         ),
         "candidate_pool_scope": "KV-wide across all Q tiles and waves",
         "attention_overlap": state["selector"]["attention_overlap"],

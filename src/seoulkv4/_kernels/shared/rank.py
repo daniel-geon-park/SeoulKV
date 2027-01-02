@@ -1,15 +1,23 @@
 """Merge page winners before applying any logical-head union or final cutoff."""
 
+from enum import IntEnum, unique
+
 from seoulkv4._build.dm import allocate, dataflow_program
 from seoulkv4._kernels.codegen.shared_rank import (
     FILTER_SHARDS,
     PACK_SHARDS,
     GATHER_PREFIX,
 )
-from seoulkv4._kernels.shared.ingest import POSTING_WORKERS, compact
+from seoulkv4._kernels.common.semaphore_layout import cpp_defines
+from seoulkv4._kernels.shared.ingest import compact
 from seoulkv4._kernels.shared import rank_sfpu
-from seoulkv4._kernels.shared.pools import program, ROWS
+from seoulkv4._kernels.shared.pools import POSTING_WORKERS, ROWS, prefix_stride, program
 from seoulkv4.config import STAGE16_PER_HEAD
+
+
+@unique
+class FilterSemaphore(IntEnum):
+    FILTER_READY = 0
 
 
 def prefix_masks(tt, device, layout, pool):
@@ -23,7 +31,7 @@ def prefix_masks(tt, device, layout, pool):
     )
 
 
-def select(
+def prepare(
     tt,
     device,
     layout,
@@ -36,6 +44,7 @@ def select(
     prefix=0,
     export_ranks=True,
 ):
+    """Allocate the frontier and describe the rank consumer of score runs."""
     final = scores.bits == 8
     if not 12288 <= page <= 24576 or page % 768 or not 0 < keep <= 2048:
         raise ValueError("invalid page or frontier size for global selection")
@@ -54,17 +63,26 @@ def select(
         (8, 100),
     ):
         raise ValueError("unexpected refinement score width, cutoff or mask")
-    op = rank_sfpu.build(tt, device, layout, pool, scores, result, masks, prefix)
-    return (op,), result
+    plan = rank_sfpu.plan(tt, device, layout, pool, scores, result, masks, prefix)
+    return plan, result
 
 
-def _prefix(tt, device, layout, pool, output, masks):
+def select(tt, device, layout, pool, scores, **kwargs):
+    """Standalone test hook for injecting precomputed BF16 scores."""
+    if scores.rows is None:
+        raise ValueError("standalone selection requires materialized scores")
+    plan, result = prepare(tt, device, layout, pool, scores, **kwargs)
+    return (rank_sfpu.build(tt, device, layout, plan),), result
+
+
+def _prefix(tt, device, layout, pool, output, masks, pieces):
     workers = POSTING_WORKERS // layout.n_kv_heads
     owners = layout.n_kv_heads * workers
-    stride = (pool.pages + workers - 1) // workers
+    stride = prefix_stride(layout, pool)
     max_mask = (stride + 30) // 16
     parts = allocate(tt, device, owners, 16, tt.uint32, l1=True)
-    pieces = allocate(tt, device, owners * stride, ROWS, tt.uint32)
+    if pieces is None:
+        pieces = allocate(tt, device, owners * stride, ROWS, tt.uint32, l1=True)
     # Control, all head slices including headers, OR, source batch, ID page.
     scratch = 128 + (layout.group * (max_mask + 1) + max_mask) * 64 + 32 * 128 + 128
     gather = dataflow_program(
@@ -110,10 +128,14 @@ def filter_counts(group, workers, keep):
     return [1 + int(lane >= cut) for lane in range(group)]
 
 
-def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
+def union(
+    tt, device, layout, pool, frontier, output, *, prefix, masks=None, pieces=None
+):
     if output.positions is None:
         assert masks is not None
-        return _prefix(tt, device, layout, pool, output, masks)
+        return _prefix(tt, device, layout, pool, output, masks, pieces)
+    if pieces is not None:
+        raise ValueError("Stage 1.6 union needs the FP32 partials to stay live")
     keep = frontier.shape[-1]
     assert keep == prefix == STAGE16_PER_HEAD
     group = layout.group
@@ -158,7 +180,8 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
         jobs=jobs,
         writer_jobs=jobs,
         scratch=scratch + (64 + keep if paired else 0),
-        preamble=f"#define SKV4_CODEGEN_SPLIT {int(paired)}\n",
+        preamble=cpp_defines(FilterSemaphore)
+        + f"#define SKV4_CODEGEN_SPLIT {int(paired)}\n",
     )
     if paired:
         desc = tt.ProgramDescriptor(
@@ -166,7 +189,9 @@ def union(tt, device, layout, pool, frontier, output, *, prefix, masks=None):
             cbs=desc.cbs,
             semaphores=[
                 tt.SemaphoreDescriptor(
-                    id=0, core_ranges=desc.kernels[0].core_ranges, initial_value=0
+                    id=int(FilterSemaphore.FILTER_READY),
+                    core_ranges=desc.kernels[0].core_ranges,
+                    initial_value=0,
                 )
             ],
         )

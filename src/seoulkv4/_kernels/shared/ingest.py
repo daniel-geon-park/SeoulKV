@@ -8,22 +8,26 @@ from seoulkv4._kernels.codegen.shared_ingest import (
     INGEST,
     COMPACT,
 )
-from seoulkv4._kernels.shared.pools import ROWS, program
+from seoulkv4._kernels.shared.pools import (
+    POSTING_WORKERS,
+    ROWS,
+    posting_stride,
+    program,
+)
 from seoulkv4.config import STAGE16_PER_HEAD
 
 
-POSTING_WORKERS = 96
-
-
-def build(tt, device, layout, stages, spec, static, output):
+def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
     # Split by ranks of distinct CIDs, never raw CID ranges. A posting has
     # at most 64 entries, so each lane needs at most two ID pages per CID.
     workers = POSTING_WORKERS // layout.n_kv_heads
-    capacity = max(min(c.p * layout.group, c.ncentroids) for c in spec.cells)
-    pages_per_worker = 2 * ((capacity + workers - 1) // workers)
+    pages_per_worker = posting_stride(layout, spec)
     owners = layout.n_kv_heads * workers
     parts = allocate(tt, device, owners, 16, tt.uint32, l1=True)
-    pieces = allocate(tt, device, owners * pages_per_worker, ROWS, tt.uint32)
+    if pieces is None:
+        pieces = allocate(
+            tt, device, owners * pages_per_worker, ROWS, tt.uint32, l1=True
+        )
     io, kernels, cbs = [], [], []
     fine = [tensor for stage in stages for tensor in stage["cluster_ids"]]
     checks = [stage["query_prepare"]["status"] for stage in stages]
@@ -93,6 +97,7 @@ def build(tt, device, layout, stages, spec, static, output):
         )
         pages = {name: int(tensor.shape[-1]) * 4 for name, tensor in inputs.items()}
         pages["records"] = posting["pages"].shape[-1]
+        pages["pieces"] = ROWS * 4
         jobs = [
             dict(
                 kv=kv,

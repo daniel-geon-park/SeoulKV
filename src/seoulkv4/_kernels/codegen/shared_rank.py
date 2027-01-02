@@ -125,12 +125,12 @@ FILTER_SHARDS = r"""
         const uint32_t x=get_arg_val<uint32_t>(BUILD_RT_X), y=get_arg_val<uint32_t>(BUILD_RT_Y);
         noc_async_write(message,get_noc_addr(x,y,message),K+64);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(x,y,get_semaphore(0)),1);
+        noc_semaphore_inc(get_noc_addr(x,y,get_semaphore(SKV4_SEM_FILTER_READY)),1);
         cb_pop_front(0,1);
         return;
     }
     if(paired) {
-        noc_semaphore_wait(reinterpret_cast<Words>(get_semaphore(0)),1);
+        noc_semaphore_wait(reinterpret_cast<Words>(get_semaphore(SKV4_SEM_FILTER_READY)),1);
         __sync_synchronize();
         error|=*reinterpret_cast<Words>(message);
     }

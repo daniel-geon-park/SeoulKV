@@ -38,7 +38,7 @@ TRANSFER = r"""
     const uint32_t kv=get_arg_val<uint32_t>(BUILD_RT_KV);
     [[maybe_unused]] const uint32_t tile=get_arg_val<uint32_t>(BUILD_RT_TILE);
     const uint32_t lane=get_arg_val<uint32_t>(BUILD_RT_LANE);
-    const uint32_t base=get_write_ptr(BUILD_SCRATCH);
+    const uint32_t base=get_write_ptr(SKV4_CB_JOB+BUILD_SCRATCH);
     using Words = volatile tt_l1_ptr uint32_t*;
     noc_async_read(counts.get_noc_addr(kv),base,64);
 #if BUILD_SCRATCH == 0
@@ -63,12 +63,19 @@ TRANSFER = r"""
 #endif
     noc_async_read_barrier();
     const uint32_t n=*reinterpret_cast<Words>(base);
+#if defined(SKV4_SCORE_COLUMNS)
+    fused_live=n;
+#endif
     const uint32_t chunks=(n+31)/32;
     const uint32_t start=chunks*lane/WORKERS, end=chunks*(lane+1)/WORKERS;
 #if BUILD_SCRATCH == 0
     cb_push_back(SKV4_CB_QUERY,SKV4_TILES);
     cb_reserve_back(SKV4_CB_LIVE_CONTROL,1);
-    *reinterpret_cast<Words>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=end-start;
+    uint32_t ctl=end-start;
+#if defined(SKV4_SCORE_COLUMNS)
+    ctl|=get_arg_val<uint32_t>(BUILD_RT_HELPER)<<16;
+#endif
+    *reinterpret_cast<Words>(get_write_ptr(SKV4_CB_LIVE_CONTROL))=ctl;
     cb_push_back(SKV4_CB_LIVE_CONTROL,1);
     [[maybe_unused]] constexpr uint32_t ROW=SKV4_PLANE;
 #if SKV4_CODEGEN_BITS < 8
@@ -84,7 +91,7 @@ TRANSFER = r"""
 #endif
     for(uint32_t chunk=start;chunk<end;++chunk) {
         const uint32_t rows=n-chunk*32<32 ? n-chunk*32 : 32;
-        cb_reserve_back(0,1);
+        cb_reserve_back(SKV4_CB_JOB,1);
         const uint32_t page=kv*PAGES+chunk;
         noc_async_read(ids.get_noc_addr(page),base+64,128);
 #if SKV4_CODEGEN_BITS == 8
@@ -108,7 +115,7 @@ TRANSFER = r"""
         // Share the IDs and reserved destination until the two reads
         // are complete. Use a separate half of row scratch on each RISC.
         reinterpret_cast<Words>(base)[4]=dst;
-        cb_push_back(0,1);
+        cb_push_back(SKV4_CB_JOB,1);
         const uint32_t mine=SKV4_CODEGEN_BITS==2 && rows>16 ? 16 : rows;
         for(uint32_t i=0;i<mine;++i) {
 #if SKV4_CODEGEN_BITS < 8
@@ -143,8 +150,8 @@ TRANSFER = r"""
             for(uint32_t h=0;h<HEADS;++h) partial[col+16*h]=src[16*h];
         }
 #endif
-        cb_wait_front(1,1);
-        cb_pop_front(1,1);
+        cb_wait_front(SKV4_CB_ACK,1);
+        cb_pop_front(SKV4_CB_ACK,1);
         cb_push_back(input,units);
     }
 #else
@@ -157,12 +164,16 @@ TRANSFER = r"""
     const uint32_t key_base=kv*get_compile_time_arg_val(BUILD_CT_CONTEXT);
     ResidualRows<SKV4_CODEGEN_BITS==8 ? 2*ROW : ROW,SKV4_CODEGEN_BITS==4,4096> plane;
 #endif
-    // Run one input ahead of the oldest score waiting for a write.
+    // Only FP32 cache pages leave a fused scoring core before rank selection.
+#if defined(SKV4_SCORE_COLUMNS) && SKV4_CODEGEN_BITS != 4
+    constexpr uint32_t ahead=0;
+#else
     constexpr uint32_t ahead=1;
+#endif
     for(uint32_t step=0;step<end-start+ahead;++step) {
         if(step<end-start) {
-            cb_wait_front(0,1);
-            const uint32_t job=get_read_ptr(0);
+            cb_wait_front(SKV4_CB_JOB,1);
+            const uint32_t job=get_read_ptr(SKV4_CB_JOB);
             auto tokens=reinterpret_cast<Words>(job+64);
             const uint32_t dst=reinterpret_cast<Words>(job)[4];
             const uint32_t left=n-(start+step)*32, rows=left<32 ? left : 32;
@@ -189,12 +200,14 @@ TRANSFER = r"""
 #endif
             noc_async_read_barrier();
             plane.finish(dest,count);
-            cb_pop_front(0,1);
-            cb_reserve_back(1,1);
-            cb_push_back(1,1);
+            cb_pop_front(SKV4_CB_JOB,1);
+            cb_reserve_back(SKV4_CB_ACK,1);
+            cb_push_back(SKV4_CB_ACK,1);
         }
+#if !defined(SKV4_SCORE_COLUMNS) || SKV4_CODEGEN_BITS == 4
         if(step<ahead) continue;
         const uint32_t chunk=start+step-ahead;
+#if !defined(SKV4_SCORE_COLUMNS)
         cb_wait_front(SKV4_CB_HEAD_SCORE_ROWS,1);
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
         constexpr uint32_t PER_RUN=get_compile_time_arg_val(BUILD_CT_SCORE_CHUNKS);
@@ -203,6 +216,7 @@ TRANSFER = r"""
         const uint32_t offset_in_run=chunk%PER_RUN*64;
         for(uint32_t h=0;h<HEADS;++h)
             noc_async_write(src+h*64,scores.get_noc_addr(first_page+h*STRIDE)+offset_in_run,64);
+#endif
 #if SKV4_CODEGEN_BITS == 4
         cb_wait_front(SKV4_CB_PARTIAL_CACHE,1);
         // Stage II reads one 64-byte row per full face group and token.
@@ -211,9 +225,12 @@ TRANSFER = r"""
                 cache.get_noc_addr((tile*4/FACE_ROWS+f)*PAGES+chunk),FACE_ROWS*128);
 #endif
         noc_async_write_barrier();
+#if !defined(SKV4_SCORE_COLUMNS)
         cb_pop_front(SKV4_CB_HEAD_SCORE_ROWS,1);
+#endif
 #if SKV4_CODEGEN_BITS == 4
         cb_pop_front(SKV4_CB_PARTIAL_CACHE,1);
+#endif
 #endif
     }
 #endif
@@ -233,7 +250,11 @@ inline void copy_cache_faces() {
 }
 }
 #endif
+#if defined(SKV4_SCORE_COLUMNS)
+inline uint32_t score_tiles() {
+#else
 void kernel_main() {
+#endif
     constexpr uint32_t keys=SKV4_CB_DECODED_KEYS, q=SKV4_CB_QUERY;
     [[maybe_unused]] constexpr uint32_t output=SKV4_CB_HEAD_SCORE_ROWS, partial=SKV4_CB_PARTIAL_CACHE;
     constexpr uint32_t input=SKV4_CODEGEN_BITS==2 ? SKV4_CB_PACKED_PREFIX : SKV4_CB_PACKED_CANDIDATES;
@@ -241,11 +262,16 @@ void kernel_main() {
     compute_kernel_hw_startup(input,q,keys);
     MATH((llk_math_reconfig_remap(true)));
     cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
-    const uint32_t chunks=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
+    const uint32_t control=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
+    const uint32_t chunks=control&0xffffu;
     cb_pop_front(SKV4_CB_LIVE_CONTROL,1);
     cb_wait_front(q,SKV4_TILES);
     MATH(SFPU_UNARY_INIT(unused));
     MATH(ckernel::sfpu::init_shared_levels<SKV4_CODEGEN_BITS>());
+#if defined(SKV4_SCORE_COLUMNS)
+    // One publication covers the full private CB, including empty columns.
+    cb_reserve_back(output,SKV4_SCORE_COLUMNS);
+#endif
     for(uint32_t c=0;c<chunks;++c) {
         cb_wait_front(input,units);
         copy_tile_to_dst_init_short_with_dt(keys,input);
@@ -297,16 +323,27 @@ void kernel_main() {
         pack_tile(SKV4_CODEGEN_Q_ROWS>=16 ? 1 : 0,partial);
         cb_push_back(partial,1);
 #endif
+#if defined(SKV4_SCORE_COLUMNS)
+        init_head_row_pack(SKV4_SCORE_COLUMNS*32);
+        pack_untilize_dest<1,1>(output,1,c,0);
+#else
         cb_reserve_back(output,1);
         init_head_row_pack(32);
         pack_untilize_dest<1,1>(output,1,0,0);
+#endif
         pack_untilize_uninit(output);
         pack_init(keys);
         tile_regs_release();
+#if !defined(SKV4_SCORE_COLUMNS)
         cb_push_back(output,1);
+#endif
         cb_pop_front(keys,SKV4_TILES);
         cb_pop_front(input,units);
     }
     cb_pop_front(q,SKV4_TILES);
+#if defined(SKV4_SCORE_COLUMNS)
+    cb_push_back(output,SKV4_SCORE_COLUMNS);
+    return control>>16;
+#endif
 }
 """
