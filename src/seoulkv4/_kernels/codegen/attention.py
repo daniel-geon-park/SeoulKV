@@ -8,9 +8,9 @@ from seoulkv4._kernels.stage16.attention_abi import cpp_defines as arg_defines
 from seoulkv4._kernels.stage16.fusion_abi import AttentionSemaphore
 
 
-def _header(profile):
+def _header(profile, *, cb=RefinementCB):
     return (
-        cb_defines(RefinementCB)
+        cb_defines(cb)
         + sem_defines(AttentionSemaphore)
         + arg_defines()
         + profile_defines(profile=profile)

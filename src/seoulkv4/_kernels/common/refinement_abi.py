@@ -51,6 +51,30 @@ class RefinementCB(IntEnum):
     SHARED_SCRATCH = 31
 
 
+# Keep slots 0..18 for ranking. The upstream tilizer requires both
+# operands below 32, even on Blackhole.
+_TILIZED = (
+    RefinementCB.ATTENTION_QUERY_ROW,
+    RefinementCB.SPARSE_KV_TILES,
+    RefinementCB.SPARSE_KV_RECORDS,
+    RefinementCB.LOCAL_FRONTIERS,
+    RefinementCB.PACKED_CANDIDATES,
+    RefinementCB.DECODED_KEYS,
+    RefinementCB.PACKED_MIDDLE,
+    RefinementCB.ATTENTION_OUT_INTERMEDIATE,
+    RefinementCB.ATTENTION_OUT_ROW,
+)
+InlineAttentionCB = IntEnum(
+    "InlineAttentionCB",
+    {
+        slot.name: i
+        for i, slot in enumerate(
+            (*_TILIZED, *(v for v in RefinementCB if v not in _TILIZED)), 19
+        )
+    },
+)
+
+
 @unique
 class RefinementSemaphore(IntEnum):
     """Combined Stage1.6/II ABI, reused by sequential split programs.

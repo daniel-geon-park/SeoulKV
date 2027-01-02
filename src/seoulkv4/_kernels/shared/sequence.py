@@ -20,11 +20,8 @@ class Refinement:
         grid = device.compute_with_storage_grid_size()
         capacity = min(110, grid.x * grid.y)
         groups = layout.n_heads // rows
-        attention = layout.n_heads
-        while capacity - attention < layout.n_heads:
-            attention //= 2
-        lanes = (capacity - attention) // groups
-        return cls(lanes * groups, attention, (pool.pages + lanes - 1) // lanes)
+        lanes = capacity // groups
+        return cls(lanes * groups, layout.n_heads, (pool.pages + lanes - 1) // lanes)
 
 
 class Fence(IntEnum):
@@ -108,7 +105,7 @@ class Flow:
             worker_offset=worker_offset,
         )
 
-    def launch(self, tt, device, ops, score, *, twin=False):
+    def launch(self, tt, device, ops, score, *, tail=None):
         """Keep the matrix/RANK worker set and reuse each RISC's scratch page."""
         grid = device.compute_with_storage_grid_size()
         count = max(len(s.rows) for s in self.steps)
@@ -120,46 +117,66 @@ class Flow:
             coords=[(c.x, c.y) for c in coords],
             group=grid.x,
         )
-        args = tt.RuntimeArgs()
-        for i, point in enumerate(points):
-            row = [i]
-            for step in self.steps:
-                row.extend(step.rows[i] if i < len(step.rows) else [0] * step.rt.words)
-            if len(row) > 341:
-                raise ValueError("wave arguments exceed the runtime slot")
-            args.append(point, row)
+        roots = tail.roots(self.steps[-1]) if tail else {}
         ct = [v for step in self.steps for v in step.words]
-        movers = [
-            tt.KernelDescriptor(
-                kernel_source=wave.sequence(steps=self.steps, scratch=cb, fence=fence),
-                source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=cores,
-                compile_time_args=ct,
-                runtime_args=args,
-                config=config,
+        code = ("", "")
+        if tail:
+            rt = 1 + sum(step.rt.words for step in self.steps)
+            reader, _, writer = tail.plan.sources(ct_base=len(ct), rt_base=rt + 1)
+            code = (fusion.END_SCORE + reader, fusion.END_SCORE + writer)
+        movers = []
+        for cb, config in zip(
+            dm.BuildCB,
+            (tt.ReaderConfigDescriptor(), tt.WriterConfigDescriptor()),
+            strict=True,
+        ):
+            args = tt.RuntimeArgs()
+            for i, point in enumerate(points):
+                row = [i]
+                for step in self.steps:
+                    row.extend(
+                        step.rows[i] if i < len(step.rows) else [0] * step.rt.words
+                    )
+                if tail:
+                    row.append(int(i in roots))
+                    if i in roots:
+                        row.extend(roots[i][cb])
+                if len(row) > 341:
+                    raise ValueError("wave arguments exceed the runtime slot")
+                args.append(point, row)
+            movers.append(
+                tt.KernelDescriptor(
+                    kernel_source=wave.sequence(
+                        steps=self.steps, scratch=cb, fence=fence, attention=code[cb]
+                    ),
+                    source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=cores,
+                    compile_time_args=ct + (tail.ct[cb] if tail else []),
+                    runtime_args=args,
+                    config=config,
+                )
             )
-            for cb, config in zip(
-                dm.BuildCB,
-                (tt.ReaderConfigDescriptor(), tt.WriterConfigDescriptor()),
-                strict=True,
-            )
-        ]
         desc = score["descriptor"]
-        scratch = dm.cb_descriptors(
-            *key,
-            tuple((cb, tt.uint8, self.scratch, 1) for cb in dm.BuildCB),
-        )
-        extra = (*fusion.ResumeSignal, *rank.WaveFilter) if twin else ()
+        scoring = list(desc.cbs)[2:]
+        if tail:
+            buffers = tail.plan.reuse(tt, cores, self.scratch, scoring)
+        else:
+            scratch = dm.cb_descriptors(
+                *key,
+                tuple((cb, tt.uint8, self.scratch, 1) for cb in dm.BuildCB),
+            )
+            buffers = [*scratch, *scoring]
+        extra = (*fusion.ResumeSignal, *rank.WaveFilter) if tail else ()
         semaphores = [
             tt.SemaphoreDescriptor(id=int(v), core_ranges=cores, initial_value=0)
             for v in (*fusion.Signal, *Fence, *extra)
         ]
         return pools.program(
             tt,
-            [t for op in ops for t in op["io"]],
+            [t for op in ops for t in op["io"]] + (tail.io if tail else []),
             tt.ProgramDescriptor(
                 kernels=[movers[0], desc.kernels[1], movers[1]],
-                cbs=[*scratch, *list(desc.cbs)[2:]],
+                cbs=buffers,
                 semaphores=semaphores,
             ),
         )

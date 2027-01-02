@@ -353,7 +353,17 @@ TRANSFER = (
     constexpr uint32_t cut=KEEP/2;
     const uint32_t first=BUILD_SCRATCH==0 ? cut : 0;
     const uint32_t end=BUILD_SCRATCH==0 || slabs!=1 || used<KEEP ? used : cut;
+#if SKV4_CODEGEN_TWIN
+    // NCRISC handles the upper ranks on a full single slab. BRISC
+    // publishes the packet only after joining both ID gathers.
+#if BUILD_SCRATCH == 1
+    cb_reserve_back(SKV4_CB_LOCAL_PACKET,1);
+#endif
+    const uint32_t packet=get_write_ptr(SKV4_CB_LOCAL_PACKET);
+    const uint32_t tmp=loc+512;
+#else
     const uint32_t packet=loc+512, tmp=packet+768;
+#endif
     auto tokens=reinterpret_cast<Words>(packet);
     auto logits=reinterpret_cast<volatile tt_l1_ptr uint16_t*>(packet+512);
 #endif
@@ -524,6 +534,10 @@ TRANSFER = (
             logits[i]=0xff80u;
         }
         noc_async_write(packet,result.get_noc_addr(h),768);
+#if SKV4_CODEGEN_TWIN
+        __sync_synchronize();
+        cb_push_back(SKV4_CB_LOCAL_PACKET,1);
+#endif
 #endif
 #elif !SKV4_CODEGEN_MASK_ONLY
         noc_async_write(loc,result.get_noc_addr(h),KEEP*4);

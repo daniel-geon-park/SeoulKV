@@ -100,6 +100,7 @@ def build(
     selection=None,
     flow=dataflow_program,
     schedule=None,
+    attention=None,
 ):
     dim = spec.head_dim
     bits = scores.bits
@@ -193,8 +194,6 @@ def build(
             selection,
             signals=fusion.ResumeSignal if twin and bits == 8 else fusion.Signal,
         )
-        if twin and bits == 8:
-            peers += fusion.bind_packets(tt, device, jobs, schedule)
         preamble, body, compute = fusion.sources(
             preamble=preamble,
             body=body,
@@ -204,6 +203,7 @@ def build(
             peers=peers,
             export=scores.rows is not None,
             resume=twin and bits == 4,
+            attention=attention.sources()[1] if attention else "",
         )
         inputs.update(selection.tensors)
         pages.update(selection.pages)
@@ -234,9 +234,11 @@ def build(
         kernel_source=compute,
         source_type=tt.KernelDescriptor.SourceType.SOURCE_CODE,
         core_ranges=cores,
-        compile_time_args=[],
+        compile_time_args=attention.compute_ct() if attention else [],
         runtime_args=tt.RuntimeArgs(),
-        config=tt.ComputeConfigDescriptor(
+        config=attention.compute_config(tt)
+        if attention
+        else tt.ComputeConfigDescriptor(
             math_fidelity=tt.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
@@ -278,6 +280,7 @@ def build(
         # Both RISCs consume the final K512 page, but only BRISC consumed
         # the variable-length middle list. Give them a fresh common origin.
         cbs.append(cb(slots.FINAL_RUN, tt.uint32, 4096))
+        cbs.append(cb(slots.LOCAL_PACKET, tt.uint32, 768))
         cbs.append(cb(slots.PACKED_PREFIX, tt.uint32, dim * 16, 4))
         cbs.append(
             cb(slots.PACKED_CANDIDATES, tt.uint32, max(dim * 16, q_rows * 128), 4)

@@ -78,7 +78,7 @@ END_PRECISION = r"""
 """
 
 
-def sequence(*, steps, scratch, fence):
+def sequence(*, steps, scratch, fence, attention=""):
     header = layout("worker")
     ct_base = 0
     rt_base = header.words
@@ -118,4 +118,7 @@ def sequence(*, steps, scratch, fence):
         )
         ct_base += len(step.words)
         rt_base += step.rt.words
+    if attention:
+        blocks.append(attention)
+        calls.append(f"if(get_arg_val<uint32_t>({rt_base})) consume_attention();")
     return "".join(blocks) + "\n".join(calls) + "\n}\n"

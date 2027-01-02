@@ -44,6 +44,9 @@ def prepare(
     )
     scores, frontiers, scoring, unions = {}, {}, {}, {}
     placement = Refinement.plan(device, layout, inputs[4], score.groups(stages)[0])
+    tail = attention.Attention(
+        index._spec.head_dim, first["attention_zones"], visible_end is not None
+    )
     export = getattr(args, "skv4_debug_indices", False)
     for bits, flow, keep, prefix in (
         (2, stage15, args.skv4_stage15_m, args.skv4_stage15_union_m),
@@ -86,6 +89,7 @@ def prepare(
             scores[bits],
             selection=selection,
             flow=flow,
+            attention=tail if bits == 4 else None,
             schedule=placement if bits != 2 else None,
             inherited=scores.get(4) if bits == 8 else None,
         )
@@ -105,28 +109,13 @@ def prepare(
             )
 
     select = stage15.launch(tt, device, [*posting, scoring[2], *unions[2]], scoring[2])
-    op = refinement.launch(
-        tt, device, [scoring[4], *unions[4], scoring[8]], scoring[4], twin=True
-    )
     packets = frontiers[8]
     output = attention.outputs(tt, device, layout, index._spec.head_dim)
-    consumer = attention.build(
-        tt, device, stages, static, packets, output, visible_end, schedule=placement
+    consumer = tail.bind(tt, stages, static, packets, output, visible_end)
+    op = refinement.launch(
+        tt, device, [scoring[4], *unions[4], scoring[8]], scoring[4], tail=consumer
     )
-    descs = (op["descriptor"], consumer["descriptor"])
-    programs = (
-        *initial,
-        select,
-        pools.program(
-            tt,
-            op["io"] + consumer["io"],
-            tt.ProgramDescriptor(
-                kernels=[x for d in descs for x in d.kernels],
-                cbs=[x for d in descs for x in d.cbs],
-                semaphores=[x for d in descs for x in d.semaphores],
-            ),
-        ),
-    )
+    programs = (*initial, select, op)
     # Prime only the four descriptors that will be captured.
     for op in programs:
         op["run"]()
@@ -164,6 +153,7 @@ def prepare(
             debug_indices=packets if args.skv4_debug_indices else None,
             attention_overlap=dict(
                 enabled=True,
+                local_packet=True,
                 zones=first["attention_zones"].metadata(),
                 workers=placement.attention,
                 waves=layout.n_heads // placement.attention,

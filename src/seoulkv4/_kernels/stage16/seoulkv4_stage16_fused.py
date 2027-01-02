@@ -1311,7 +1311,7 @@ def _stage16_groups(ttnn, device, slots, core_points=None):
     )
 
 
-def attention_compute_ct(D):
+def attention_compute_ct(D, *, slots=CB):
     from seoulkv4._kernels.common.refinement_abi import SPARSE_SDPA_CT
 
     scale_bits = struct.unpack("<I", struct.pack("<f", D**-0.5))[0]
@@ -1321,31 +1321,31 @@ def attention_compute_ct(D):
         v_dht=D // 32,
         skt=PADDED_TOPK // 32,
         scale=scale_bits,
-        cb_q_rm=CB.ATTENTION_QUERY_ROW,
-        cb_q_in=CB.DECODED_KEYS,
-        cb_k_rm=CB.SPARSE_KV_RECORDS,
-        cb_k_in=CB.SPARSE_KV_TILES,
-        cb_neginf=CB.ATTENTION_NEG_INF,
-        cb_mask_part=CB.ATTENTION_MASK,
-        cb_scale=CB.ATTENTION_SCALE,
-        cb_qk_im=CB.ATTENTION_QK,
-        cb_max_a=CB.ATTENTION_MAX_A,
-        cb_max_b=CB.ATTENTION_MAX_B,
-        cb_sum_a=CB.ATTENTION_SUM_A,
-        cb_sum_b=CB.ATTENTION_SUM_B,
-        cb_out_a=CB.ATTENTION_OUT_A,
-        cb_out_b=CB.ATTENTION_OUT_B,
-        cb_corr=CB.ATTENTION_CORRECTION,
-        cb_out_im=CB.ATTENTION_OUT_INTERMEDIATE,
-        cb_out_rm=CB.ATTENTION_OUT_ROW,
-        cb_ctrl=CB.LIVE_CONTROL,
-        cb_col_identity=CB.ATTENTION_COLUMN_IDENTITY,
-        cb_recip_scratch=CB.ATTENTION_RECIPROCAL,
+        cb_q_rm=slots.ATTENTION_QUERY_ROW,
+        cb_q_in=slots.DECODED_KEYS,
+        cb_k_rm=slots.SPARSE_KV_RECORDS,
+        cb_k_in=slots.SPARSE_KV_TILES,
+        cb_neginf=slots.ATTENTION_NEG_INF,
+        cb_mask_part=slots.ATTENTION_MASK,
+        cb_scale=slots.ATTENTION_SCALE,
+        cb_qk_im=slots.ATTENTION_QK,
+        cb_max_a=slots.ATTENTION_MAX_A,
+        cb_max_b=slots.ATTENTION_MAX_B,
+        cb_sum_a=slots.ATTENTION_SUM_A,
+        cb_sum_b=slots.ATTENTION_SUM_B,
+        cb_out_a=slots.ATTENTION_OUT_A,
+        cb_out_b=slots.ATTENTION_OUT_B,
+        cb_corr=slots.ATTENTION_CORRECTION,
+        cb_out_im=slots.ATTENTION_OUT_INTERMEDIATE,
+        cb_out_rm=slots.ATTENTION_OUT_ROW,
+        cb_ctrl=slots.LIVE_CONTROL,
+        cb_col_identity=slots.ATTENTION_COLUMN_IDENTITY,
+        cb_recip_scratch=slots.ATTENTION_RECIPROCAL,
         scaled_kv=0,
-        cb_k_rope_rm=CB.MATRIX_QUERY,
-        cb_k_scale_bcast=CB.DECODE_SCRATCH,
-        cb_k_latent_tile=CB.PACKED_CANDIDATES,
-        cb_k_rope_tile=CB.PACKED_MIDDLE,
+        cb_k_rope_rm=slots.MATRIX_QUERY,
+        cb_k_scale_bcast=slots.DECODE_SCRATCH,
+        cb_k_latent_tile=slots.PACKED_CANDIDATES,
+        cb_k_rope_tile=slots.PACKED_MIDDLE,
         math_approx_mode=0,
         query_subblock=1,
         packed_row_bytes=0,
@@ -1387,7 +1387,9 @@ def build_full_stage16(
     """Build sharded Stage 1.6 / Stage II / attention program chain."""
     D = kv.shape[-1] // 2
     if group != GQA_GROUP or workers != 4:
-        raise ValueError("spatial Stage 1.6 requires four-row query operands and four candidate shards")
+        raise ValueError(
+            "spatial Stage 1.6 requires four-row query operands and four candidate shards"
+        )
     if profile_stop not in range(1, 11):
         raise ValueError("profile_stop must be in [1,10]")
     if sfpu_planes not in range(1, 9):
@@ -1935,7 +1937,9 @@ def build_full_stage16(
         "run": run,
         "outputs": outputs,
         "attention_bindings": dict(
-            query=q_attention[0], kv=kv, handoff=_union_handoff,
+            query=q_attention[0],
+            kv=kv,
+            handoff=_union_handoff,
             handoff_bytes=max(4096, ((local16 + 1) * 4 + 63) // 64 * 64),
         ),
         "debug_indices": debug_output if debug_indices else None,
