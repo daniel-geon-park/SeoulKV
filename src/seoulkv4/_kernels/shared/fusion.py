@@ -81,7 +81,7 @@ def rank_lanes(rows, workers, assists, sharing):
     return lanes
 
 
-def bind(tt, device, jobs, rows, workers, config, *, signals=Signal):
+def bind(tt, device, jobs, rows, workers, config, *, signals=Signal, active=None):
     grid = device.compute_with_storage_grid_size()
     coords = [
         device.worker_core_from_logical_core(tt.CoreCoord(i % grid.x, i // grid.x))
@@ -91,11 +91,14 @@ def bind(tt, device, jobs, rows, workers, config, *, signals=Signal):
         raise ValueError("worker coordinates must fit the packed NoC table")
     if config.assists > Signal.JOIN:
         raise ValueError("rank helper signals overlap the score join")
-    lanes = rank_lanes(rows, workers, config.assists, config.sharing)
+    active = rows if active is None else active
+    if not 0 < active <= rows:
+        raise ValueError("active rank rows outside physical query tile")
+    lanes = rank_lanes(active, workers, config.assists, config.sharing)
     for index, job in enumerate(jobs):
         lane = job["lane"]
         head, helper = lanes[lane] if lane < len(lanes) else (0, IDLE)
-        job.update(head=job["tile"] * TILE_ROWS + head, helper=helper)
+        job.update(head=job["tile"] * TILE_ROWS // rows * active + head, helper=helper)
         if config.assists:
             root = index - lane + head
             copies = config.sharing if 0 < helper < IDLE else 1
@@ -104,6 +107,7 @@ def bind(tt, device, jobs, rows, workers, config, *, signals=Signal):
     table = ",".join(str(c.x | (c.y << 8)) for c in coords)
     return (
         cpp_defines(signals)
+        + f"#define SKV4_RANK_ACTIVE {active}\n"
         + f"#define SKV4_RANK_LANES {len(lanes)}\n"
         + f"constexpr uint16_t score_xy[]={{{table}}};\n"
     )
@@ -198,7 +202,7 @@ EXCHANGE = r"""
     const uint32_t base_row=storage.fifo_limit-storage.fifo_size;
     const uint32_t pages=(fused_live+31)/32;
     auto gather_scores=[&](uint32_t source,uint32_t page,uint32_t count,uint32_t addr) {
-        const uint32_t row=base_row+(source%rows)*SKV4_SCORE_COLUMNS*64;
+        const uint32_t row=base_row+(source%SKV4_RANK_ACTIVE)*SKV4_SCORE_COLUMNS*64;
         const uint32_t stop=page+count;
         while(page<stop) {
             // Invert [floor(pages*i/workers),floor(pages*(i+1)/workers)).

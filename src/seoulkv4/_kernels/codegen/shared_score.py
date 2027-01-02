@@ -213,9 +213,13 @@ TRANSFER = r"""
         const uint32_t src=get_read_ptr(SKV4_CB_HEAD_SCORE_ROWS);
         constexpr uint32_t PER_RUN=get_compile_time_arg_val(BUILD_CT_SCORE_CHUNKS);
         constexpr uint32_t STRIDE=get_compile_time_arg_val(BUILD_CT_SCORE_STRIDE);
-        const uint32_t first_page=tile*4*STRIDE+chunk/PER_RUN;
+        // The standalone score export has one run per logical Q. The
+        // FP32 cache below retains the physical row stride for Stage II.
+        constexpr uint32_t ACTIVE=get_compile_time_arg_val(BUILD_CT_ACTIVE);
+        static_assert(ACTIVE>0 && ACTIVE<=HEADS);
+        const uint32_t first_page=tile*4/HEADS*ACTIVE*STRIDE+chunk/PER_RUN;
         const uint32_t offset_in_run=chunk%PER_RUN*64;
-        for(uint32_t h=0;h<HEADS;++h)
+        for(uint32_t h=0;h<ACTIVE;++h)
             noc_async_write(src+h*64,scores.get_noc_addr(first_page+h*STRIDE)+offset_in_run,64);
 #endif
 #if SKV4_CODEGEN_BITS == 4

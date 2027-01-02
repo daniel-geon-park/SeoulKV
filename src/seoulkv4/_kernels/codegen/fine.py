@@ -2544,7 +2544,11 @@ uint32_t skv_sum_FP_W_SCORE_STORE;
             for(uint32_t j=0;j<8;++j) pos[j]=native[lane+16*j]&65535u;
             #pragma GCC unroll 8
             for(uint32_t j=0;j<8;++j) {
+#if SKV4_CODEGEN_PADDED_ROWS
+                positions[first+j]=(SKV4_CODEGEN_LIVE_MASK&(1u<<head)) ? pos[j] : 0xffffffffu;
+#else
                 positions[first+j]=pos[j];
+#endif
                 entry[j]=pos[j]<LIVE ? tags_in[pos[j]] : 0;
             }
             // Invalid positions and ineligible heads must still poison the
@@ -2557,7 +2561,11 @@ uint32_t skv_sum_FP_W_SCORE_STORE;
         if (!head) {
             auto header=cids+P;
             for(uint32_t i=0;i<16;++i) header[i]=0;
+#if SKV4_CODEGEN_PADDED_ROWS
+            header[0]=__builtin_popcount(SKV4_CODEGEN_LIVE_MASK)*P;
+#else
             header[0]=4*P;
+#endif
             __sync_synchronize();
             noc_async_write(dest+P*4,output.get_noc_addr(0),64);
         }

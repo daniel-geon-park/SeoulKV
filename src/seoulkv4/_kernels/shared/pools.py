@@ -76,7 +76,7 @@ def staging_shape(layout, spec, inputs):
     pages = max(
         POSTING_WORKERS * posting_stride(layout, spec),
         POSTING_WORKERS * prefix_stride(layout, inputs[2]),
-        layout.n_heads * inputs[4].pages,
+        len(layout.tiles) * TILE_ROWS * inputs[4].pages,
     )
     return (pages + rows - 1) // rows, rows * ROWS
 

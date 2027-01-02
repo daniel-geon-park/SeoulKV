@@ -184,17 +184,14 @@ class SeoulKV4Index:
   Decode derives the aligned request length from the count. A separate
   table holds one D/4-byte prefix per retrieval token. Blocks start on
   absolute token IDs divisible by four. Rows outside the retrieval range
-  in the first and last blocks are zero. Stage 1.5 splits posting ownership
-  checks between BRISC and NCRISC when the per-worker posting bound fits
-  half of the bitmap exchange buffer. Larger bounds use the original
-  ingest scratch. Both cases preserve Fine order.
+  in the first and last blocks are zero. The two data movement processors
+  split the selected cluster ranks within each worker. A posting whose
+  lower-numbered mate is also present is discarded. The surviving tokens
+  are compacted in cluster order before scoring.
 
-  Once the worker's token IDs are ready, NCRISC and BRISC start reading
-  the upper two bits on opposite NoCs. NCRISC reads even 32-key tiles
-  and BRISC reads odd tiles, starting with tiles 0 and 1. A worker with
-  at most one tile only needs NCRISC. Each consecutive run in a four-row
-  block needs one read, even across a tile boundary. The RISC that starts
-  the run copies all its rows. NCRISC publishes the tiles in order on CB25.
+  For each 32-key tile, NCRISC reads up to 16 two-bit prefixes on one NoC.
+  BRISC reads the remaining prefixes on the other NoC. The producer
+  publishes a tile after both halves are ready.
   On device, Q scaling uses 16 pages of 256 bytes per KV head. Each page contains
   four query rows of a 16-column face. Query preparation scatters those
   pages into its existing tile buffers while computing query norms.
@@ -267,10 +264,10 @@ class SeoulKV4Config:
 
 ### Candidate capacity and scheduling
 
-Each tile holds up to four live Q rows. The remaining rows never contribute
-to a mask, a union or the returned values. Define `J = ceil(G/4)` tiles per
-KV, `W = ceil(K*J/4)` waves and R retrieval keys. The configuration parameter
-`L = stage15_capacity` must be a multiple of 768 between 12,288 and 24,576.
+Each tile holds up to four live Q rows. Padded rows contribute no candidates
+or results. Define `J = ceil(G/4)` tiles per KV, `W = ceil(K*J/4)` waves
+and R retrieval keys. `L = stage15_capacity` is a multiple of 768 between
+12,288 and 24,576.
 
 | Per-KV input | Maximum live entries |
 |---|---:|
@@ -278,91 +275,56 @@ KV, `W = ceil(K*J/4)` waves and R retrieval keys. The configuration parameter
 | U15, union after 2-bit scoring | `min(len(A), G*1600)` |
 | U16, union after 4-bit scoring | `min(len(U15), G*256)` |
 
-A live pool below 256 distinct tokens or above its capacity raises an error.
-Selection retains up to 2,048 entries per Q. The first 1,600 live entries
-in the native Stage 1.5 frontier order contribute to U15. Stage 1.6 keeps
-256 per Q and Stage II emits 100 IDs with their unscaled BF16 logits.
+A live pool below 256 distinct tokens or above its capacity raises an
+error. Every head layout uses the same four retrieval programs. Device
+query binding can enqueue additional copy or layout operations.
 
-* With a single tile per KV, one trace contains four programs, including
-  the fused refinement and attention program. Stage 1.5 uses six scorer
-  shards. This also covers the original 16/4 layout.
-* With multiple tiles per KV, all Fine lists are joined by cluster ID.
-  Each posting contributes only on its first encounter in the KV group.
-  All Q tiles score the same A, U15 and U16. For each precision, one
-  program computes the scores and selects the winners. Each score worker
-  packs its own columns of BF16 scores into a private circular buffer in
-  L1. After the workers for that query tile finish packing, each rank
-  reader gathers one run over the NoC into the sorter's input buffer.
-  Each root loads its helpers' sorted runs before packing the merged run
-  over a consumed slot. The next helpers write to higher slots.
-  Each head merges sorted runs by ordered BF16 key, breaking ties by
-  global source position. U15 follows source order. U16 follows the four
-  source partitions, then head and rank within each partition. Positions
-  and token IDs remain separate 32-bit values.
+1. `query_prepare_coarse` assigns Q and Coarse workers to disjoint
+   rectangles. It processes the wave batches in a single launch.
+2. `fine` distributes the active 32-centroid tiles across both NoC groups.
+   Each wave uses the same selection boundaries for every slot, derived
+   from the smallest codebook and worker group. After all score producers
+   publish their rows, each root maps the surviving positions to CIDs.
+3. `stage15` merges the Fine lists of **every** tile for each KV. It
+   visits each selected CID in increasing order and includes each token
+   at its first encounter. The matrix workers score that entire list A.
+   Each Q retains up to 2,048 scores. The union of the first 1,600 live
+   positions per Q forms U15 in source order.
+4. `refinement_attention` scores U15 at four bits, then selects 256
+   positions per Q. U16 follows the four source partitions and then head
+   and rank within each partition. Only after constructing U16 for all
+   Q tiles does the program compute the eight-bit scores. Each final
+   rank root uses its local Top-100 IDs and unscaled BF16 logits for
+   sparse attention.
 
-  Production keeps intermediate postings, prefix lists and score handoffs
-  on chip. Stage II needs the FP32 dot products even for candidates that
-  entered U16 through a different query tile. The Stage 1.6 cache needs
-  `4 * H * round_up(min(R, J*L, G*1600), 32)` bytes of interleaved L1
-  (at most 25 MiB across the device). This allocation is reused in order
-  for posting fragments, U15 prefix fragments and finally the FP32 cache.
-  Each compaction first publishes its complete ID list in a separate
-  buffer. `staging_l1_bytes` reports the shared allocation before bank
-  padding. It includes the FP32 cache reported in `stage2_partial_bytes`.
-  Each live engine owns its own staging space, including engines using
-  the same index. Budget it per resident layer in addition to the other
-  tensors and the program's per-core circular buffers.
-  Only debug runs export the BF16 matrices and full Stage 1.5 ranks to
-  DRAM. `score_bytes` counts the exported BF16 tensors.
+A single wave follows the same plan without a wave transition. In the
+score phases each worker processes an interval of 32-key pages and packs
+BF16 rows into its own circular buffer. A rank reader gathers one run
+over the NoC. The root consumes its helpers' runs before reusing a slot
+to pack the merged result. The score key orders signed BF16 values.
+The earlier source position wins a tie, including ties across slabs.
+Earlier single-tile builds used a different shard order, so tied scores
+can select different tokens on those builds.
 
-  The trace contains W Fine launches, the reported number of Coarse
-  launches, and 12 further programs. These comprise four for posting
-  ingestion, three for fused scoring and selection, four for the two
-  unions and one for attention. At 128K with paired Coarse waves the total
-  is 18 for 64/1 and 15 for 32/4. Read `trace_programs` for the schedule.
+Intermediate postings, prefix lists and score transfers use L1. Stage II
+needs the FP32 partial of every head, even for a candidate admitted by
+another Q tile. Its storage requires
+`4 * K * J * 4 * round_up(min(R, J*L, G*1600), 32)` bytes, including
+physical row padding. The same allocation first holds posting fragments
+and then U15 prefix fragments. Each compaction publishes the complete ID
+list separately before the next phase reuses the storage.
+`staging_l1_bytes` reports the allocation before bank padding and
+includes `stage2_partial_bytes`. Budget each instance's workspace in
+addition to the per-core circular buffers. Debug builds export the BF16
+matrices and full Stage 1.5 ranks to DRAM. `score_bytes` counts only the
+exported BF16 matrices.
 
-The index supplies `nprobe`, `lam` and the sink and local ranges.
-
-For D=128, 192 and 256, Stage I Fine distributes scoring across both NoC
-groups on every query. Each worker reads the active Coarse survivor counts in its wave.
-The scheduler minimizes the largest number of 32-centroid tiles assigned to
-one worker. It keeps work within each group whenever that achieves the same
-maximum. In the full 108-worker layout, 21 to 45 workers can score one KV
-head. The original owners still select and merge the scores in the same
-order. This runs inside Fine without reading counts back to the host.
-
-For partially filled tiles, multiple tiles per KV or unequal probe budgets,
-Fine uses the same selection boundaries in every slot. A full-sized codebook
-uses six logical partitions. Extra physical workers still score and take
-part in the merge tree. The public metadata records the partition counts
-in `stage1.fine_partitions`.
-
-When every KV owns one full tile and all probe budgets match, Fine keeps
-the original per-slot K512 boundaries for compatibility with existing
-results. Tied BF16 values at the probe cutoff may resolve differently if
-you reorder the index and move a cell between slots with different
-boundaries. Keep the original KV order to reproduce the same IDs. Replays
-with a fixed order use the same boundaries.
-
-Fine reads the FP32 scale pages between each worker's first and last
-surviving centroid. The two data movers gather the upper and lower bits
-concurrently. For each tile, BRISC issues the upper block reads before
-waiting once for the tile. Its 32-slot L1 ring uses 32, 48 or 64 KiB per
-Fine worker at D=128, 192 or 256, respectively. These buffers are temporary.
-When multiple tiles share a KV head, the upper and lower gather areas
-share storage with the subsequent centroid ID remap. The scale buffer
-covers the largest mask and scale-page span of any eligible input slot.
-The index format and append capacity are unchanged.
-
-For a static index with all four slots active and one tile per KV,
-Stage 1.5 fills up to three complete 32-key tiles of
-the middle two bits for each of the 64 refinement readers. Both data movers
-on each of the 96 Stage 1.5 workers gather one tile at most. The readers
-reuse those pages in the same L1 cache and fetch any remaining keys,
-including partial tiles, from the index. The BRISC copies the first two
-thirds of the selected upper prefix rows at D=128 and all rows at D=192
-and D=256. This schedule is automatic. With append enabled, Stage 1.6
-fills the entire middle cache in GDDR.
+The index supplies `nprobe`, `lam` and the sink and local ranges. Read
+`metadata()["trace_programs"]` for launch order, `coarse_iterations`
+and `fine_iterations` for iteration counts, and
+`stage1.fine_partitions` for the number of logical selection partitions
+per slot. The physical workers can redistribute Fine scoring while those
+partitions stay fixed.
 
 `debug=True` enables extra buffers for diagnostics. Both the ordinary and
 debug 128K profiles were validated with 1,323,136 bytes of worker L1 per

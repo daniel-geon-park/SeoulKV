@@ -201,7 +201,7 @@ def prepare(
 
     tag_tensors = [state["selection"]["output"] for state in coarse["states"]]
     upper_tensors = [state["upper"] for state in coarse["states"]]
-    partitions = selection_partitions(layout, cells)
+    partitions = selection_partitions(cells)
     fine = build_fine(
         tt,
         device,
@@ -215,7 +215,7 @@ def prepare(
         external_queries=prepared_query["fine"],
         capture_scores=False,
         partitions=partitions,
-        direct_cids=layout.requires_tile_join,
+        direct_cids=destinations is not None or layout.requires_tile_join,
         static_buffers=[static_buffers["fine"][job.kv] for job in tasks],
         scratch_in_dram=getattr(args, "append_enabled", False),
     )

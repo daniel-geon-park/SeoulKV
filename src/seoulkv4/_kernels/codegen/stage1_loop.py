@@ -23,15 +23,27 @@ static void stage1_join(uint32_t epoch) {
     };
     noc_async_write_barrier();
     noc_async_atomic_barrier();
-    send(0);
-    noc_async_atomic_barrier();
-    noc_semaphore_wait_min(reinterpret_cast<Word>(addr),me ? epoch : 2*n*epoch);
+    // One semaphore fits beside all Coarse channels. The root counts
+    // two arrivals per local worker and one per other group. Other
+    // leaders count local arrivals plus a release from the root.
+    constexpr uint32_t width=SKV4_WAVE_GROUP, groups=(n+width-1)/width;
+    const uint32_t leader=me/width*width;
+    const uint32_t count=n-leader<width ? n-leader : width;
+    const uint32_t threshold=epoch*(leader ? 2*count+1 : 2*count+groups-1);
+    send(leader);
+    auto wait=[=](uint32_t target) {
+        noc_semaphore_wait_min(reinterpret_cast<Word>(addr),target);
+    };
 #if SKV4_CODEGEN_WAVE_WRITER
-    if(!me) {
-        for(uint32_t i=1;i<n;++i) send(i);
-        noc_async_atomic_barrier();
+    if(me==leader) {
+        if(me) { wait(threshold-1); send(0); }
+        wait(threshold);
+        if(!me) for(uint32_t i=width;i<n;i+=width) send(i);
+        for(uint32_t i=1;i<count;++i) send(me+i);
     }
 #endif
+    noc_async_atomic_barrier();
+    wait(me==leader ? threshold : epoch);
 }
 #endif
 static void run_stage1_wave(Stage1Job job);

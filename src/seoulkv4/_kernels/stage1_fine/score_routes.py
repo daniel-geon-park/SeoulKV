@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 
-from seoulkv4._heads import TILE_ROWS
 from seoulkv4._kernels.common.mask_handoff import HEADER_WORDS, tag_offset
 
 
@@ -10,20 +9,8 @@ HOME = (28, 28, 28, 24)
 MIN_WORKERS = 21
 
 
-def selection_partitions(layout, cells):
-    """Use the same Fine cuts across padded, multi-tile and mixed-budget tasks.
-
-    A native K512 local tie depends on its 512-lane origin. A homogeneous
-    direct handoff of full operands keeps the original index-slot boundaries.
-    When we mask, split or change the probe budget, the same logical job must
-    keep its boundaries even as the work moves between physical slots.
-    Only the selection split changes. Every worker still scores and merges.
-    """
-    full_operands = all(
-        tile.block == 0 and tile.rows == TILE_ROWS for tile in layout.tiles
-    )
-    if full_operands and len({cell["p"] for cell in cells}) == 1:
-        return 0
+def selection_partitions(cells):
+    """Keep every K512 origin stable when a KV moves to another worker slot."""
     return min(
         min(HOME) // 4,
         *(max(1, (cell["ncentroids"] + 31) // 32 // 4) for cell in cells),

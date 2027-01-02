@@ -28,6 +28,7 @@ class Attention:
     dim: int
     zones: AttentionZones
     growing: bool
+    live_mask: int = 15
 
     def sources(self, *, ct_base=0, rt_base=0):
         return hybrid.sources(
@@ -35,6 +36,7 @@ class Attention:
             self.zones,
             growing=self.growing,
             packets_ready=True,
+            live_mask=self.live_mask,
             local_packet=fusion.FusedCB.LOCAL_PACKET,
             ct_base=ct_base,
             rt_base=rt_base,

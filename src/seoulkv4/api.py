@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from seoulkv4 import _runtime
-from seoulkv4._heads import HeadLayout, TILE_ROWS, validate_q_heads
+from seoulkv4._heads import HeadLayout, validate_q_heads
 from seoulkv4._spec import validate_context
 from seoulkv4._build.suffix import write_record
 from seoulkv4.config import SeoulKV4Config, _KernelOptions
@@ -91,7 +91,9 @@ class SeoulKV4:
         validate_device_query(_runtime._ttnn(), q, device=device, head_dim=head_dim)
 
     def _check_query(self, q):
-        self._validate_query(q, device=self._device, head_dim=self._index._spec.head_dim)
+        self._validate_query(
+            q, device=self._device, head_dim=self._index._spec.head_dim
+        )
         h = int(q.shape[2])
         if self._args.n_heads is None:
             HeadLayout(h, self._args.n_kv_heads)
@@ -142,7 +144,8 @@ class SeoulKV4:
         for row in (k, v):
             if (
                 not isinstance(row, torch.Tensor)
-                or row.shape != (self._index._spec.n_kv_heads, self._index._spec.head_dim)
+                or row.shape
+                != (self._index._spec.n_kv_heads, self._index._spec.head_dim)
                 or row.device.type != "cpu"
                 or row.dtype != torch.bfloat16
                 or not torch.isfinite(row).all()
@@ -264,8 +267,8 @@ class SeoulKV4:
             raise RuntimeError("no valid decode result available")
         ids = self._tt.to_torch(state["selector"]["debug_indices"])
         layout = state["layout"]
-        pages = ids.reshape(layout.n_kv_heads, layout.blocks * TILE_ROWS, -1)
-        return {"selected_ids": pages[:, :layout.group, :self._args.topk].long()}
+        pages = ids.reshape(layout.n_kv_heads, -1, ids.shape[-1])
+        return {"selected_ids": pages[:, : layout.group, : self._args.topk].long()}
 
     def close(self) -> None:
         """Release this instance's references after pending work; never close the device."""

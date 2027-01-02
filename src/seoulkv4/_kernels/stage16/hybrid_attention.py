@@ -505,9 +505,19 @@ void kernel_main() {
     // Only [block, head, head] is a query result. Clear all padding before
     // the ID handoff so the native tensor has no uninitialized rows.
     static_assert(2 * D <= MEM_ZEROS_SIZE);
+#if SKV4_CODEGEN_INLINE_ATTN && SKV4_CODEGEN_LIVE_MASK != 15
+    // Only live heads have consumers. Share the unused columns evenly
+    // between those writers and clear every off-diagonal element.
+    constexpr uint32_t active=__builtin_popcount(SKV4_CODEGEN_LIVE_MASK);
+    for(uint32_t col=head;col<4;col+=active)
+        for(uint32_t row=0;row<32;++row)
+            if(col!=head || row!=head)
+                noc_async_write(MEM_ZEROS_BASE,out.get_noc_addr(base+row*4+col),2*D);
+#else
     for (uint32_t row = 0; row < 32; ++row)
         if (row != head)
             noc_async_write(MEM_ZEROS_BASE, out.get_noc_addr(base + row * 4 + head), 2 * D);
+#endif
     noc_async_write_barrier();
     cb_wait_front(READY,1);
     auto req=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(READY));

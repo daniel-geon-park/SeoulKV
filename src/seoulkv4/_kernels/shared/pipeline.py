@@ -3,6 +3,7 @@
 from math import prod
 
 from seoulkv4._build.dm import allocate
+from seoulkv4._heads import TILE_ROWS
 from seoulkv4._kernels.shared.sequence import Flow, Refinement
 from seoulkv4._kernels.shared import attention, ingest, pools, rank, score
 
@@ -45,7 +46,10 @@ def prepare(
     scores, frontiers, scoring, unions = {}, {}, {}, {}
     placement = Refinement.plan(device, layout, inputs[4], score.groups(stages)[0])
     tail = attention.Attention(
-        index._spec.head_dim, first["attention_zones"], visible_end is not None
+        index._spec.head_dim,
+        first["attention_zones"],
+        visible_end is not None,
+        layout.tiles[0].mask,
     )
     export = getattr(args, "skv4_debug_indices", False)
     for bits, flow, keep, prefix in (
@@ -193,7 +197,7 @@ def metadata(state):
         "stage2_candidates": inputs[8].capacity,
         "stage2_score_dtype": "BF16",
         "stage2_intermediate_scores": "FP32 partials in L1",
-        "stage2_partial_bytes": layout.n_heads * inputs[4].stride * 4,
+        "stage2_partial_bytes": len(layout.tiles) * TILE_ROWS * inputs[4].stride * 4,
         "staging_l1_bytes": prod(shared["scores"][4].partial.shape) * 4,
         "score_bytes": sum(
             prod(item.rows.shape) * 2

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 
+from seoulkv4._heads import TILE_ROWS
 from seoulkv4._build import dm
 from seoulkv4._kernels.codegen import wave
 from seoulkv4._kernels.common.argument_abi import CompileABI, Layout, layout
@@ -19,7 +20,7 @@ class Refinement:
     def plan(cls, device, layout, pool, rows):
         grid = device.compute_with_storage_grid_size()
         capacity = min(110, grid.x * grid.y)
-        groups = layout.n_heads // rows
+        groups = len(layout.tiles) * TILE_ROWS // rows
         lanes = capacity // groups
         return cls(lanes * groups, layout.n_heads, (pool.pages + lanes - 1) // lanes)
 
@@ -27,8 +28,7 @@ class Refinement:
 class Fence(IntEnum):
     LOCAL_JOIN = 8
     TREE_JOIN = 9
-    TREE_GO = 10
-    LOCAL_GO = 11
+    LOCAL_GO = 10
 
 
 @dataclass

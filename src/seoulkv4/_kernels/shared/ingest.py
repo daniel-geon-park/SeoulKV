@@ -93,7 +93,8 @@ def build(
         ),
         jobs=jobs,
         writer_jobs=jobs,
-        scratch=64 * (layout.group + layout.group // 2 + 2 * rounds),
+        scratch=64
+        * (layout.blocks * TILE_ROWS + layout.blocks * TILE_ROWS // 2 + 2 * rounds),
     )
     for kv, (cell, posting) in enumerate(
         zip(spec.cells, static["postings"], strict=True)

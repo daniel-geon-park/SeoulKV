@@ -105,6 +105,7 @@ def repeat(tt, device, launches):
             SKV4_WAVE_RANK=width,
             SKV4_WAVE_PEERS=len(ct) + len(offsets),
             SKV4_WAVE_SIZE=len(peers),
+            SKV4_WAVE_GROUP=device.compute_with_storage_grid_size().x,
             SKV4_CODEGEN_WAVE_DM=int(mover),
             SKV4_CODEGEN_WAVE_WRITER=int(role == "writer"),
             SKV4_SEM_WAVE=int(Signal.WAVE),

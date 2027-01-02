@@ -352,8 +352,10 @@ def build(
         select and score and dynamic_external and shared_upper is not None
     ):
         raise ValueError("direct head rows require live dual-reader Fine selection")
-    if direct_cids and (not direct_rows or cell.get("live_mask", 15) != 15):
-        raise ValueError("direct CIDs need a full live tile and direct rows")
+    if direct_cids:
+        mask = cell.get("live_mask", 15)
+        if not direct_rows or not 0 < mask < 16 or mask & (mask + 1):
+            raise ValueError("direct CIDs need a prefix of live rows")
     native = static_buffers is not None and dynamic_external
     if native:
         if (

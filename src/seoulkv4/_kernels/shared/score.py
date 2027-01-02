@@ -41,7 +41,7 @@ def buffers(tt, device, layout, pool, bits, *, fused=False, export=False, partia
     stride, run = score_pages(bits, pool.stride)
     rows = None
     if not fused or export:
-        rows = allocate(tt, device, tiles * TILE_ROWS * stride, run, tt.bfloat16)
+        rows = allocate(tt, device, layout.n_heads * stride, run, tt.bfloat16)
     if partial is not None:
         if (
             bits != 4
@@ -147,7 +147,7 @@ def build(
     jobs = [
         dict(
             kv=job.kv,
-            tile=job.first // TILE_ROWS,
+            tile=i * (q_rows // TILE_ROWS),
             lane=lane,
             q_start=(
                 slot // fold * 8
@@ -162,6 +162,7 @@ def build(
         for i, (wave, slot, job) in enumerate(tasks)
         for lane in range(workers)
     ]
+    active = tasks[0][2].rows * (q_rows // TILE_ROWS)
     slots = ScoreCB if selection is None else fusion.FusedCB
     preamble, body, compute = sources(
         dim=dim, bits=bits, cb=slots, q_rows=q_rows, twin=twin
@@ -181,7 +182,9 @@ def build(
     )
     columns = 2
     extra = []
-    if selection is not None:
+    if selection is None:
+        scalars["active"] = active
+    else:
         columns = (pool.pages + workers - 1) // workers
         if twin:
             columns = schedule.columns
@@ -192,6 +195,7 @@ def build(
             q_rows,
             workers,
             selection,
+            active=active,
             signals=fusion.ResumeSignal if twin and bits == 8 else fusion.Signal,
         )
         preamble, body, compute = fusion.sources(
