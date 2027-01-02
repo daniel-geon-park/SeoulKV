@@ -24,7 +24,10 @@ TEAM = r"""
     // Assign a suffix to each helper, processing an adjacent head on the
     // same KV when sharing. All five processors use the same partition.
     [[maybe_unused]] const uint32_t copies=helper ? SHARING : 1;
-    [[maybe_unused]] auto help_count=[](uint32_t count) {
+    [[maybe_unused]] auto help_count=[=](uint32_t count) {
+#if defined(SKV4_SELECT_COMPUTE) && SKV4_CODEGEN_TWIN
+        if(solo) return uint32_t(0);
+#endif
         return ASSISTS ? count/(ASSISTS*SHARING+1) : 0u;
     };
 """
@@ -60,11 +63,20 @@ inline void local_key(uint32_t dst,uint32_t top) {
 #endif
 
 #if defined(SKV4_SELECT_COMPUTE)
-inline void select_tiles([[maybe_unused]] uint32_t role) {
+inline void select_tiles([[maybe_unused]] uint32_t role
+#if SKV4_CODEGEN_TWIN
+    ,[[maybe_unused]] bool solo=false
+#endif
+) {
 #else
 void kernel_main() {
 #endif
-    constexpr uint32_t ctl=2, input=3, out=4, K=SKV4_CODEGEN_RUN;
+    constexpr uint32_t ctl=2, input=3, K=SKV4_CODEGEN_RUN;
+#if SKV4_CODEGEN_TWIN
+    const uint32_t out=solo ? SKV4_CB_FINAL_RUN : 4;
+#else
+    constexpr uint32_t out=4;
+#endif
     constexpr uint32_t WIDTH=K==2048 ? 2 : 1, STEPS=16384/K;
 """
     + TEAM
@@ -314,7 +326,12 @@ TRANSFER = (
 #endif
 #if BUILD_SCRATCH != 0 || SKV4_CODEGEN_FINAL
     constexpr uint32_t PAGES=get_compile_time_arg_val(BUILD_CT_PAGES);
-    constexpr uint32_t out=4, KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
+#if SKV4_CODEGEN_TWIN && SKV4_CODEGEN_FINAL
+    constexpr uint32_t out=SKV4_CB_FINAL_RUN;
+#else
+    constexpr uint32_t out=4;
+#endif
+    constexpr uint32_t KEEP=get_compile_time_arg_val(BUILD_CT_KEEP);
     static_assert(KEEP<=K);
     const uint32_t used=n<KEEP ? n : KEEP;
     const uint32_t slabs=(n+16383)/16384;
@@ -555,11 +572,11 @@ class RankPlan:
     compute_cbs: list
 
 
-def plan(tt, device, layout, pool, scores, result, masks, prefix):
+def plan(tt, device, layout, pool, scores, result, masks, prefix, *, budget=110):
     grid = device.compute_with_storage_grid_size()
     n = layout.n_heads
     assists, sharing = (
-        rank_teams(n, layout.group, min(110, grid.x * grid.y))
+        rank_teams(n, layout.group, min(budget, grid.x * grid.y))
         if scores.bits != 8
         else (0, 1)
     )

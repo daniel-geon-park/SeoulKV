@@ -5,6 +5,7 @@ from enum import IntEnum, unique
 from seoulkv4._heads import TILE_ROWS
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines
 from seoulkv4._kernels.shared import rank_sfpu
+from seoulkv4._kernels.codegen.shared_score import RESUME
 
 
 @unique
@@ -20,6 +21,7 @@ class FusedCB(IntEnum):
     DECODED_KEYS = 14
     PARTIAL_CACHE = 15
     HEAD_SCORE_ROWS = 16
+    FINAL_RUN = 17
 
 
 @unique
@@ -29,6 +31,17 @@ class Signal(IntEnum):
     HELPER_1 = 1
     JOIN = 2
     SCORES = 3
+
+
+@unique
+class ResumeSignal(IntEnum):
+    JOIN = 5
+    SCORES = 6
+
+
+@unique
+class PacketSignal(IntEnum):
+    PACKET_BASE = 12
 
 
 IDLE = 255
@@ -72,7 +85,7 @@ def rank_lanes(rows, workers, assists, sharing):
     return lanes
 
 
-def bind(tt, device, jobs, rows, workers, config):
+def bind(tt, device, jobs, rows, workers, config, *, signals=Signal):
     grid = device.compute_with_storage_grid_size()
     coords = [
         device.worker_core_from_logical_core(tt.CoreCoord(i % grid.x, i // grid.x))
@@ -94,13 +107,34 @@ def bind(tt, device, jobs, rows, workers, config):
             job.update(x0=a.x, y0=a.y, x1=b.x, y1=b.y)
     table = ",".join(str(c.x | (c.y << 8)) for c in coords)
     return (
-        cpp_defines(Signal)
+        cpp_defines(signals)
         + f"#define SKV4_RANK_LANES {len(lanes)}\n"
         + f"constexpr uint16_t score_xy[]={{{table}}};\n"
     )
 
 
-def sources(*, preamble, body, compute, config, columns, peers, export):
+def bind_packets(tt, device, jobs, schedule):
+    grid = device.compute_with_storage_grid_size()
+    for job in jobs:
+        wave, lane = divmod(job["head"], schedule.attention)
+        i = schedule.score + lane
+        p = device.worker_core_from_logical_core(tt.CoreCoord(i % grid.x, i // grid.x))
+        job.update(consumer_x=p.x, consumer_y=p.y, wave=wave)
+    return cpp_defines(PacketSignal)
+
+
+NOTIFY = r"""
+#if SKV4_CODEGEN_TWIN && SKV4_CODEGEN_FINAL && BUILD_SCRATCH == 1
+    // All 768 bytes are globally visible after the rank writer's barrier.
+    noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(BUILD_RT_CONSUMER_X),
+        get_arg_val<uint32_t>(BUILD_RT_CONSUMER_Y),
+        get_semaphore(SKV4_SEM_PACKET_BASE+get_arg_val<uint32_t>(BUILD_RT_WAVE))),1);
+    noc_async_atomic_barrier();
+#endif
+"""
+
+
+def sources(*, preamble, body, compute, config, columns, peers, export, resume=False):
     common = f"#define SKV4_SCORE_COLUMNS {columns}\n#define SKV4_RANK_IDLE {IDLE}\n"
     return (
         common
@@ -114,9 +148,11 @@ def sources(*, preamble, body, compute, config, columns, peers, export):
         + EXCHANGE
         + "{\n"
         + rank_sfpu.TRANSFER
+        + NOTIFY
         + "}\n",
         common
         + compute
+        + (RESUME if resume else "")
         + config.define
         + "#define SKV4_SELECT_COMPUTE 1\n"
         + rank_sfpu.SELECT
@@ -130,6 +166,10 @@ void kernel_main() {
     // The three TRISCs received the same role from the score control CB.
     // topk_xl_copy_tile_init reconfigures unpack and math for raw UInt32.
     if(role!=SKV4_RANK_IDLE) select_tiles(role);
+#if SKV4_CODEGEN_TWIN
+    const uint32_t final_role=resume_tiles();
+    if(final_role!=SKV4_RANK_IDLE) select_tiles(final_role,true);
+#endif
 }
 """
 

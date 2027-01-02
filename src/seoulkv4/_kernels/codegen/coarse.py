@@ -1,5 +1,6 @@
 """Explicit native Coarse and selector source generation. No completed source edits."""
 
+from seoulkv4._kernels.codegen.stage1_loop import ENTRY
 from seoulkv4._spec import kernel_layout
 from seoulkv4._kernels.stage1_coarse.abi import CoarseSemaphore as SEM
 from seoulkv4._kernels.common.semaphore_layout import cpp_defines as semaphore_defines
@@ -101,7 +102,9 @@ uint32_t skv_sum_CO_R_MASK; uint32_t skv_end_CO_R_MASK; bool skv_valid_CO_R_MASK
 """
             + DENSE_MASKS
             + r"""#endif
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_sum_CO_R_METADATA=0;skv_sum_CO_R_QUERY=0;skv_sum_CO_R_UPPER_STREAM=0;skv_sum_CO_R_FRONTIER=0;skv_sum_CO_R_MASK=0;skv_valid_CO_R_METADATA=false;skv_valid_CO_R_QUERY=false;skv_valid_CO_R_UPPER_STREAM=false;skv_valid_CO_R_FRONTIER=false;skv_valid_CO_R_MASK=false;
@@ -219,8 +222,18 @@ void kernel_main() {
 #if SKV4_CODEGEN_WAIT_QUERY
     // The producer publishes both disjoint Q halves and norm/sum before
     // this signal. Never issue a read against last replay's operands.
+#if SKV4_CODEGEN_WAVES >= 2
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+#else
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        get_semaphore(SKV4_SEM_QUERY_READY)), 1);
+#endif
+        get_semaphore(SKV4_SEM_QUERY_READY)),
+#if SKV4_CODEGEN_WAVES >= 2
+        skv4_job.wave+1
+#else
+        1
+#endif
+    );
 #endif
     noc_async_read(qnorm.get_noc_addr(0), table + CHUNKS * 64, 64);
 #if SKV4_CODEGEN_SELECT
@@ -831,7 +844,9 @@ inline void expand_operand() {
     tile_regs_release();
     cb_push_back(SKV4_CB_DECODED_KEYS, SKV4_TILES);
 }
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_CODEGEN_SELECT
 #if SKV4_PROFILE
     skv_sum_CO_C_SCORE=0;skv_sum_CO_C_DECODE=0;skv_sum_CO_C_OPERAND_WAIT=0;skv_sum_CO_C_MATMUL=0;skv_sum_CO_C_INTERVAL=0;skv_sum_CO_C_PACK=0;skv_sum_CO_C_LOCAL_TOPK=0;skv_sum_CO_C_TREE=0;
@@ -846,6 +861,13 @@ void kernel_main() {
     constexpr uint32_t N = get_compile_time_arg_val(SKV4_ARG_CT_N);
 #endif
     constexpr uint32_t PHASE = get_compile_time_arg_val(SKV4_ARG_CT_PHASE);
+#if SKV4_CODEGEN_WAVES >= 2
+    if(skv4_job.wave) {
+        reconfig_full_operand(SKV4_CB_PACKED_UPPER,SKV4_CB_QUERY);
+        pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
+        pack_init(SKV4_CB_DECODED_KEYS);
+    } else
+#endif
     compute_kernel_hw_startup(SKV4_CB_PACKED_UPPER,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
     uint32_t table_base = 0;
 #if SKV4_CODEGEN_SELECT
@@ -1269,7 +1291,9 @@ uint32_t skv_sum_CO_W_REPLAY_CLEANUP; uint32_t skv_end_CO_W_REPLAY_CLEANUP; bool
 """
             + DENSE_MASKS
             + r"""#endif
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_CODEGEN_SELECT
 #if !SKV4_CODEGEN_READY_KEYS
     // The BRISC runs independently of the early packed reads. Every

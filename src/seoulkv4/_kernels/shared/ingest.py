@@ -17,7 +17,18 @@ from seoulkv4._kernels.shared.pools import (
 from seoulkv4.config import STAGE16_PER_HEAD
 
 
-def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
+def build(
+    tt,
+    device,
+    layout,
+    stages,
+    spec,
+    static,
+    output,
+    *,
+    pieces=None,
+    flow=dataflow_program,
+):
     # Split by ranks of distinct CIDs, never raw CID ranges. A posting has
     # at most 64 entries, so each lane needs at most two ID pages per CID.
     workers = POSTING_WORKERS // layout.n_kv_heads
@@ -36,7 +47,7 @@ def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
     mask_bytes = width * 4
     # Split each packet into independent page ranges. The directory
     # combines their masks before any posting or mate is examined.
-    handles, desc = dataflow_program(
+    handles, desc = flow(
         tt,
         device,
         TILE_MASK,
@@ -69,7 +80,7 @@ def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
         for lane in range(shards)
     ]
     rounds = (pages_per_kv + shards - 1) // shards
-    counts = dataflow_program(
+    counts = flow(
         tt,
         device,
         DIRECTORY,
@@ -109,7 +120,7 @@ def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
             )
             for lane in range(workers)
         ]
-        handles, desc = dataflow_program(
+        handles, desc = flow(
             tt,
             device,
             INGEST,
@@ -151,6 +162,7 @@ def build(tt, device, layout, stages, spec, static, output, *, pieces=None):
             workers=workers,
             too_few=16,
             too_many=16,
+            flow=flow,
         ),
     )
 
@@ -167,10 +179,11 @@ def compact(
     workers,
     too_few,
     too_many,
+    flow=dataflow_program,
 ):
     """Stitch adjacent intervals in source order. A single writer owns each ID page."""
     owners = layout.n_kv_heads * workers
-    pack = dataflow_program(
+    pack = flow(
         tt,
         device,
         COMPACT,

@@ -1,6 +1,8 @@
 """Stream attention on the published global Top-100 packet of each logical Q."""
 
 from seoulkv4._heads import TILE_ROWS
+from seoulkv4._kernels.common.semaphore_layout import cpp_defines
+from seoulkv4._kernels.shared.fusion import PacketSignal
 from seoulkv4._kernels.common.core_ranges import core_ranges
 from seoulkv4._kernels.common.cb_layout import direct_fp32_config
 from seoulkv4._kernels.common.refinement_abi import RefinementCB
@@ -22,9 +24,9 @@ def outputs(tt, device, layout, dim):
     ]
 
 
-def build(tt, device, stages, static, packets, output, visible_end):
+def build(tt, device, stages, static, packets, output, visible_end, *, schedule=None):
     # Attention reads only the final packets and one compact Q row per
-    # logical head. Every Q worker fits at once on the same grid.
+    # logical head. Reuse the dedicated workers across complete waves.
     zones = stages[0]["attention_zones"]
     growing = visible_end is not None
     dim = static["kv8"].shape[-1] // 2
@@ -36,9 +38,12 @@ def build(tt, device, stages, static, packets, output, visible_end):
         for slot, task in enumerate(stage["tasks"])
         for lane in range(task.rows)
     ]
-    if len(work) > min(110, grid.x * grid.y):
+    start = schedule.score if schedule else 0
+    width = schedule.attention if schedule else len(work)
+    waves, tail = divmod(len(work), width)
+    if tail or start + width > min(110, grid.x * grid.y):
         raise ValueError("attention heads exceed the usable worker grid")
-    points = [(i % grid.x, i // grid.x) for i in range(len(work))]
+    points = [(i % grid.x, i // grid.x) for i in range(start, start + width)]
     targets = core_ranges(tt, points)
     reads = dict(
         query=queries[0],
@@ -54,22 +59,26 @@ def build(tt, device, stages, static, packets, output, visible_end):
     rargs, wargs = tt.RuntimeArgs(), tt.RuntimeArgs()
     addresses = {name: t.buffer_address() for name, t in reads.items()}
     query_bases = [query.buffer_address() for query in queries]
-    for (x, y), (wave, slot, task, lane) in zip(points, work, strict=True):
+    reader, writer = [[[] for _ in points] for _ in range(2)]
+    for i, (wave, slot, task, lane) in enumerate(work):
         addresses["query"] = query_bases[wave]
-        rargs[x][y] = rr.pack(
+        reader[i % width] += rr.pack(
             **addresses,
             slot=task.kv,
             head=lane,
             query_slot=slot,
             packet_slot=task.first // TILE_ROWS,
         )
-        wargs[x][y] = wr.pack(
+        writer[i % width] += wr.pack(
             values=addresses["values"],
             output=output[task.kv].buffer_address(),
             slot=task.kv,
             head=lane,
             block=task.block,
         )
+    for (x, y), r, w in zip(points, reader, writer, strict=True):
+        rargs[x][y] = r
+        wargs[x][y] = w
     writes = dict(values=static["kv8"], output=output[0])
     configs = (
         tt.ReaderConfigDescriptor(),
@@ -98,7 +107,14 @@ def build(tt, device, stages, static, packets, output, visible_end):
             config=cfg,
         )
         for src, words, args, cfg in zip(
-            hybrid.sources(dim, zones, growing=growing, packets_ready=True),
+            hybrid.sources(
+                dim,
+                zones,
+                growing=growing,
+                packets_ready=True,
+                waves=waves if schedule else 0,
+                signals=cpp_defines(PacketSignal),
+            ),
             ct,
             (rargs, tt.RuntimeArgs(), wargs),
             configs,
@@ -106,8 +122,14 @@ def build(tt, device, stages, static, packets, output, visible_end):
         )
     ]
     cbs = hybrid.circular_buffers(tt, targets, dim, zones, growing)
+    sems = [
+        tt.SemaphoreDescriptor(
+            id=int(PacketSignal.PACKET_BASE) + i, core_ranges=targets, initial_value=0
+        )
+        for i in range(waves if schedule else 0)
+    ]
     return program(
         tt,
         [*reads.values(), *queries[1:], *output],
-        tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]),
+        tt.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems),
     )

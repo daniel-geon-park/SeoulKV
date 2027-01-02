@@ -111,8 +111,9 @@ class CompileABI:
             result.extend(tt.TensorAccessorArgs(tensors[name]).get_compile_time_args())
         return result
 
-    def cpp_defines(self, prefix):
-        start = self.scalars.words
+    def cpp_defines(self, prefix, *, base=0):
+        start = base + self.scalars.words
         return (
-            self.scalars.cpp_defines(prefix) + f"#define {prefix}_ACCESSORS {start}\n"
+            self.scalars.cpp_defines(prefix, base=base)
+            + f"#define {prefix}_ACCESSORS {start}\n"
         )

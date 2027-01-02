@@ -20,6 +20,10 @@ class FilterSemaphore(IntEnum):
     FILTER_READY = 0
 
 
+class WaveFilter(IntEnum):
+    FILTER_READY = 4
+
+
 def prefix_masks(tt, device, layout, pool):
     return allocate(
         tt,
@@ -43,6 +47,7 @@ def prepare(
     masks=None,
     prefix=0,
     export_ranks=True,
+    budget=110,
 ):
     """Allocate the frontier and describe the rank consumer of score runs."""
     final = scores.bits == 8
@@ -63,7 +68,9 @@ def prepare(
         (8, 100),
     ):
         raise ValueError("unexpected refinement score width, cutoff or mask")
-    plan = rank_sfpu.plan(tt, device, layout, pool, scores, result, masks, prefix)
+    plan = rank_sfpu.plan(
+        tt, device, layout, pool, scores, result, masks, prefix, budget=budget
+    )
     return plan, result
 
 
@@ -75,7 +82,7 @@ def select(tt, device, layout, pool, scores, **kwargs):
     return (rank_sfpu.build(tt, device, layout, plan),), result
 
 
-def _prefix(tt, device, layout, pool, output, masks, pieces):
+def _prefix(tt, device, layout, pool, output, masks, pieces, flow):
     workers = POSTING_WORKERS // layout.n_kv_heads
     owners = layout.n_kv_heads * workers
     stride = prefix_stride(layout, pool)
@@ -85,7 +92,7 @@ def _prefix(tt, device, layout, pool, output, masks, pieces):
         pieces = allocate(tt, device, owners * stride, ROWS, tt.uint32, l1=True)
     # Control, all head slices including headers, OR, source batch, ID page.
     scratch = 128 + (layout.group * (max_mask + 1) + max_mask) * 64 + 32 * 128 + 128
-    gather = dataflow_program(
+    gather = flow(
         tt,
         device,
         GATHER_PREFIX,
@@ -113,6 +120,7 @@ def _prefix(tt, device, layout, pool, output, masks, pieces):
         workers=workers,
         too_few=128,
         too_many=64,
+        flow=flow,
     )
     return program(tt, *gather), pack
 
@@ -129,17 +137,29 @@ def filter_counts(group, workers, keep):
 
 
 def union(
-    tt, device, layout, pool, frontier, output, *, prefix, masks=None, pieces=None
+    tt,
+    device,
+    layout,
+    pool,
+    frontier,
+    output,
+    *,
+    prefix,
+    masks=None,
+    pieces=None,
+    flow=dataflow_program,
+    budget=110,
 ):
     if output.positions is None:
         assert masks is not None
-        return _prefix(tt, device, layout, pool, output, masks, pieces)
+        return _prefix(tt, device, layout, pool, output, masks, pieces, flow)
     if pieces is not None:
         raise ValueError("Stage 1.6 union needs the FP32 partials to stay live")
     keep = frontier.shape[-1]
     assert keep == prefix == STAGE16_PER_HEAD
     group = layout.group
-    workers = POSTING_WORKERS // layout.n_kv_heads
+    workers = min(POSTING_WORKERS, budget) // layout.n_kv_heads
+    signals = FilterSemaphore if flow is dataflow_program else WaveFilter
     parts = allocate(tt, device, layout.n_heads, 16, tt.uint32, l1=True)
     pieces = allocate(tt, device, layout.n_heads * 4, keep, tt.uint32, l1=True)
     # Use a power-of-two mark table with an extra sentinel. Invalid
@@ -148,7 +168,9 @@ def union(
     # The two dataflow processors own disjoint mark tables. The reader
     # hands off a completed table through its single scratch page.
     grid = device.compute_with_storage_grid_size()
-    counts = filter_counts(group, min(110, grid.x * grid.y) // layout.n_kv_heads, keep)
+    counts = filter_counts(
+        group, min(budget, grid.x * grid.y) // layout.n_kv_heads, keep
+    )
     paired = max(counts) > 1
     jobs = []
     for i in range(layout.n_heads):
@@ -170,7 +192,7 @@ def union(
                 )
             jobs.append(job)
     scratch = 64 + (group // 2 + 5) * keep * 4 + marks
-    io, desc = dataflow_program(
+    io, desc = flow(
         tt,
         device,
         FILTER_SHARDS,
@@ -180,8 +202,7 @@ def union(
         jobs=jobs,
         writer_jobs=jobs,
         scratch=scratch + (64 + keep if paired else 0),
-        preamble=cpp_defines(FilterSemaphore)
-        + f"#define SKV4_CODEGEN_SPLIT {int(paired)}\n",
+        preamble=cpp_defines(signals) + f"#define SKV4_CODEGEN_SPLIT {int(paired)}\n",
     )
     if paired:
         desc = tt.ProgramDescriptor(
@@ -189,7 +210,7 @@ def union(
             cbs=desc.cbs,
             semaphores=[
                 tt.SemaphoreDescriptor(
-                    id=int(FilterSemaphore.FILTER_READY),
+                    id=int(signals.FILTER_READY),
                     core_ranges=desc.kernels[0].core_ranges,
                     initial_value=0,
                 )
@@ -198,7 +219,7 @@ def union(
     gather = (io, desc)
     # Pack pages independently. Preserve the coordinates used by the FP32 cache.
     rows = (output.pages + workers - 1) // workers * ROWS
-    pack = dataflow_program(
+    pack = flow(
         tt,
         device,
         PACK_SHARDS,

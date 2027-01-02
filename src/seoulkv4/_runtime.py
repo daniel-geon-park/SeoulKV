@@ -81,22 +81,24 @@ def initialize(ttnn, device, q, index, args):
         )
 
         static = prepare_operands(ttnn, device, static, d)
-    stage1_state = stage1_live.prepare(
-        ttnn, device, q, args, index=index, static_buffers=static
-    )
+    from seoulkv4._kernels.shared import stage1
+
+    stages, initial = stage1.prepare(ttnn, device, q, index, args, layout, static)
+    stage1_state = stages[0]
     if layout.requires_tile_join:
         from seoulkv4._kernels.shared import pipeline
 
         state = pipeline.prepare(
             ttnn,
             device,
-            q,
             index,
             args,
             layout,
             static,
-            stage1_state,
+            stages,
+            initial,
             _visible_end(ttnn, device, args),
+            names=PRODUCTION_PROGRAMS,
         )
         state["shared"]["coarse_key_bytes"] = sum(
             prod(cell["expanded"].shape)
@@ -104,7 +106,11 @@ def initialize(ttnn, device, q, index, args):
             if "expanded" in cell
         )
         check_status(state)
+        state["programs"] = tuple(state["shared"]["programs"])
         return state
+    for program in initial:
+        program["run"]()
+    ttnn.synchronize_device(device)
     candidates = stage1_state["candidates"]
     stage15_cluster_lookup = stage1_state["cluster_ids"]
 
@@ -203,6 +209,7 @@ def initialize(ttnn, device, q, index, args):
     _chain_mark("prepare B complete")
     return {
         "ttnn": ttnn,
+        "programs": (*initial, selector15, selector),
         "stage1_state": stage1_state,
         "device": device,
         "kv8": kv8,
@@ -233,15 +240,9 @@ def bind_query(state, q, args):
 
 
 def enqueue(state):
-    if "shared" in state:
-        for program in state["shared"]["programs"]:
-            program["run"]()
-        return
-    state["stage1_state"]["run"]()
-    _chain_mark("run A enqueue")
-    state["selector15"]["run"]()
-    _chain_mark("run B enqueue")
-    state["selector"]["run"]()
+    for name, op in zip(PRODUCTION_PROGRAMS, state["programs"], strict=True):
+        _chain_mark(f"enqueue {name}")
+        op["run"]()
 
 
 def _derived_query_bytes(query):
@@ -332,10 +333,7 @@ def metadata(state):
 
         stages = state["stages"]
         parallel = stages[0]["coarse_parallel"]
-        common["stage1"]["program_count"] = sum(
-            name.startswith(("query_prepare_coarse_w", "fine_w"))
-            for name in state["shared"]["names"]
-        )
+        common["stage1"]["program_count"] = len(state["stage1_state"]["programs"])
         # Keep the first-launch placement and expose all per-wave counts
         # separately. Uneven codebooks can clip different slot groups.
         common["stage1"]["query_prepare_workers"] = sum(

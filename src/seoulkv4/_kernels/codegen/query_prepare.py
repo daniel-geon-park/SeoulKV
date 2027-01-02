@@ -1,5 +1,6 @@
 """Explicit QueryPrepare sources; no edits of rendered kernels."""
 
+from seoulkv4._kernels.codegen.stage1_loop import ENTRY
 from seoulkv4._spec import TilePlan
 from seoulkv4._kernels.common.cb_layout import cpp_defines
 from seoulkv4._kernels.query_prepare import abi
@@ -86,7 +87,9 @@ inline void qp_clear(uint32_t dst) {
 READER = (
     _LOCAL_ZEROS
     + r"""
-void kernel_main() {
+"""
+    + ENTRY
+    + r"""
     QP_BEGIN(R_SETUP)
     constexpr auto qa = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();
     constexpr auto sa = TensorAccessorArgs<qa.next_compile_time_args_offset()>();
@@ -188,7 +191,8 @@ void kernel_main() {
 """
 )
 
-COMPUTE = r"""
+COMPUTE = (
+    r"""
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reg_api.h"
@@ -262,10 +266,19 @@ inline void qp_clear_sum() {
 }
 }
 #endif
-void kernel_main() {
+"""
+    + ENTRY
+    + r"""
     QP_DECLARE_POINT(C_FIRST_COPY_ISSUED)
     QP_DECLARE_POINT(C_FIRST_SQUARE_RETURNED)
     QP_BEGIN(C_SETUP)
+#if SKV4_CODEGEN_WAVES >= 2
+    if(skv4_job.wave) {
+        reconfig_full_operand(SKV4_CB_QUERY_TILES,SKV4_CB_QUERY_TILES);
+        pack_reconfig_data_format(SKV4_CB_NORM_TILE);
+        pack_init(SKV4_CB_NORM_TILE);
+    } else
+#endif
     compute_kernel_hw_startup(SKV4_CB_QUERY_TILES, SKV4_CB_QUERY_TILES, SKV4_CB_NORM_TILE);
     QP_END(C_SETUP)
     QP_BEGIN(C_WAIT)
@@ -334,6 +347,7 @@ void kernel_main() {
     QP_DUMP_POINT(C_FIRST_SQUARE_RETURNED)
 }
 """
+)
 
 WRITER = (
     _LOCAL_ZEROS
@@ -468,7 +482,9 @@ inline uint16_t lower_query(uint32_t product) {
     if (overflow_product(product)) return uint16_t(product);
     return bf16(downscale(product, 8));
 }
-void kernel_main() {
+"""
+    + ENTRY
+    + r"""
     QP_BEGIN(W_SETUP)
     const uint32_t worker = get_arg_val<uint32_t>(SKV4_ARG_QP_RT_WORKER);
     constexpr auto ca = TensorAccessorArgs<SKV4_ARG_QP_CT_ACCESSORS>();

@@ -9,9 +9,10 @@ from seoulkv4._kernels.codegen.refinement_planes import LOW_NIBBLE, RESIDUAL_ROW
 from seoulkv4._kernels.stage16.seoulkv4_stage16_matrix import native_helpers
 
 
-def sources(*, dim, bits, cb, q_rows):
+def sources(*, dim, bits, cb, q_rows, twin=False):
     defs = kernel_layout(dim) + cpp_defines(cb) + f"#define SKV4_CODEGEN_BITS {bits}\n"
     defs += f"#define SKV4_CODEGEN_Q_ROWS {q_rows}\n"
+    defs += f"#define SKV4_CODEGEN_TWIN {int(twin)}\n"
     return (
         defs + RESIDUAL_ROWS,
         TRANSFER,
@@ -103,7 +104,7 @@ TRANSFER = r"""
 #if SKV4_CODEGEN_BITS == 2
         constexpr uint32_t input=SKV4_CB_PACKED_PREFIX, units=1;
 #elif SKV4_CODEGEN_BITS == 4
-        constexpr uint32_t input=SKV4_CB_PACKED_CANDIDATES, units=1;
+        constexpr uint32_t input=SKV4_CODEGEN_TWIN ? SKV4_CB_PACKED_PREFIX : SKV4_CB_PACKED_CANDIDATES, units=1;
 #else
         constexpr uint32_t input=SKV4_CB_PACKED_CANDIDATES, units=2;
 #endif
@@ -237,7 +238,7 @@ TRANSFER = r"""
 """
 
 
-COMPUTE = r"""
+COMPUTE_HEADERS_LOCAL = r"""
 #include "api/compute/transpose_dest.h"
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -250,6 +251,9 @@ inline void copy_cache_faces() {
 }
 }
 #endif
+"""
+
+SCORE_TILES = r"""
 #if defined(SKV4_SCORE_COLUMNS)
 inline uint32_t score_tiles() {
 #else
@@ -257,9 +261,18 @@ void kernel_main() {
 #endif
     constexpr uint32_t keys=SKV4_CB_DECODED_KEYS, q=SKV4_CB_QUERY;
     [[maybe_unused]] constexpr uint32_t output=SKV4_CB_HEAD_SCORE_ROWS, partial=SKV4_CB_PARTIAL_CACHE;
-    constexpr uint32_t input=SKV4_CODEGEN_BITS==2 ? SKV4_CB_PACKED_PREFIX : SKV4_CB_PACKED_CANDIDATES;
+    constexpr uint32_t input=SKV4_CODEGEN_BITS==2 || (SKV4_CODEGEN_TWIN && SKV4_CODEGEN_BITS==4)
+        ? SKV4_CB_PACKED_PREFIX : SKV4_CB_PACKED_CANDIDATES;
     constexpr uint32_t units=SKV4_CODEGEN_BITS==8 ? 2 : 1;
+#if SKV4_CODEGEN_TWIN && SKV4_CODEGEN_BITS == 8
+    // The preceding K512 sort leaves the packer on a UInt32 untilize run.
+    // Keep the original hardware synchronization and reload both operands.
+    reconfig_full_operand(input,q);
+    pack_reconfig_data_format(keys);
+    pack_init(keys);
+#else
     compute_kernel_hw_startup(input,q,keys);
+#endif
     MATH((llk_math_reconfig_remap(true)));
     cb_wait_front(SKV4_CB_LIVE_CONTROL,1);
     const uint32_t control=ckernel::read_tile_value(SKV4_CB_LIVE_CONTROL,0,0);
@@ -347,3 +360,10 @@ void kernel_main() {
 #endif
 }
 """
+
+
+COMPUTE = COMPUTE_HEADERS_LOCAL + SCORE_TILES
+RESUME = (
+    "#undef SKV4_CODEGEN_BITS\n#define SKV4_CODEGEN_BITS 8\n"
+    "#define score_tiles resume_tiles\n" + SCORE_TILES + "#undef score_tiles\n"
+)

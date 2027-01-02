@@ -76,6 +76,20 @@ class HeadLayout:
         )
 
     @property
+    def resident_waves(self):
+        """Keep each worker slot on one KV even with unequal codebooks and P."""
+        width = min(self.blocks, SLOTS // self.n_kv_heads)
+        tiles = self.tiles
+        return tuple(
+            tuple(
+                tiles[kv * self.blocks + start + lane]
+                for kv in range(self.n_kv_heads)
+                for lane in range(width)
+            )
+            for start in range(0, self.blocks, width)
+        )
+
+    @property
     def waves(self):
         tiles = self.tiles
         return tuple(tiles[i : i + SLOTS] for i in range(0, len(tiles), SLOTS))

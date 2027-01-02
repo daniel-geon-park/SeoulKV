@@ -112,6 +112,9 @@ inline void tilize_fp8_chunk() {
 }
 
 void kernel_main() {
+#if SKV4_CODEGEN_ATTN_WAVES
+    for(uint32_t wave=0;wave<SKV4_CODEGEN_ATTN_WAVES;++wave) {
+#endif
     constexpr uint32_t T=SKV4_TILES;
     constexpr uint32_t input=SKV4_CB_SPARSE_KV_RECORDS, v=SKV4_CB_LOCAL_FRONTIERS;
     constexpr uint32_t q=SKV4_CB_SPARSE_KV_TILES, k=SKV4_CB_DECODED_KEYS;
@@ -124,6 +127,13 @@ void kernel_main() {
     CircularBuffer old_max(SKV4_CB_ATTENTION_MAX_A),cur_max(SKV4_CB_ATTENTION_MAX_B);
     CircularBuffer old_sum(SKV4_CB_ATTENTION_SUM_A),cur_sum(SKV4_CB_ATTENTION_SUM_B);
     CircularBuffer old_out(SKV4_CB_ATTENTION_OUT_A),cur_out(SKV4_CB_ATTENTION_OUT_B);
+#if SKV4_CODEGEN_ATTN_WAVES
+    if(wave) {
+        reconfig_full_operand(query,query);
+        pack_reconfig_data_format(q);
+        pack_init(q);
+    } else
+#endif
     compute_kernel_hw_startup(query,q);
     compute_kernel_lib::tilize<T,query,q>(1,32);
     cb_wait_front(scale,1);
@@ -270,9 +280,19 @@ void kernel_main() {
             old_sum.get_cb_id(),old_out.get_cb_id(),1);
     old_max.pop_front(1);
     cb_pop_front(q,T);
+#if SKV4_CODEGEN_ATTN_WAVES
+    }
+#endif
 }
 """
 COMMON = r"""
+#if SKV4_CODEGEN_ATTN_WAVES
+#define SKV4_RARG(k) get_arg_val<uint32_t>(wave*RR_END+k)
+#define SKV4_WARG(k) get_arg_val<uint32_t>(wave*WR_END+k)
+#else
+#define SKV4_RARG(k) get_arg_val<uint32_t>(k)
+#define SKV4_WARG(k) get_arg_val<uint32_t>(k)
+#endif
 constexpr uint32_t D=SKV4_DIM;
 constexpr uint32_t SCRATCH=SKV4_CB_SHARED_SCRATCH;
 constexpr uint32_t KEYS=SKV4_CB_PACKED_CANDIDATES;
@@ -329,16 +349,19 @@ inline void gather_values(const Pages &pages, uint32_t slot, uint32_t context,
 
 READER = r"""
 void kernel_main() {
+#if SKV4_CODEGEN_ATTN_WAVES
+    for(uint32_t wave=0;wave<SKV4_CODEGEN_ATTN_WAVES;++wave) {
+#endif
     constexpr auto qa=TensorAccessorArgs<RC_ACCESSORS>();
     constexpr auto ia=TensorAccessorArgs<qa.next_compile_time_args_offset()>();
     constexpr auto da=TensorAccessorArgs<ia.next_compile_time_args_offset()>();
     constexpr auto ma=TensorAccessorArgs<da.next_compile_time_args_offset()>();
-    const auto q=TensorAccessor(qa,get_arg_val<uint32_t>(RR_QUERY),2*D);
-    const auto ids=TensorAccessor(ia,get_arg_val<uint32_t>(RR_IDS),get_compile_time_arg_val(RC_HANDOFF_BYTES));
-    const auto dense=TensorAccessor(da,get_arg_val<uint32_t>(RR_DENSE),2*D);
-    const auto values=TensorAccessor(ma,get_arg_val<uint32_t>(RR_VALUES),2*D);
+    const auto q=TensorAccessor(qa,SKV4_RARG(RR_QUERY),2*D);
+    const auto ids=TensorAccessor(ia,SKV4_RARG(RR_IDS),get_compile_time_arg_val(RC_HANDOFF_BYTES));
+    const auto dense=TensorAccessor(da,SKV4_RARG(RR_DENSE),2*D);
+    const auto values=TensorAccessor(ma,SKV4_RARG(RR_VALUES),2*D);
     constexpr uint32_t N=get_compile_time_arg_val(RC_CONTEXT);
-    const uint32_t slot=get_arg_val<uint32_t>(RR_SLOT),head=get_arg_val<uint32_t>(RR_HEAD);
+    const uint32_t slot=SKV4_RARG(RR_SLOT),head=SKV4_RARG(RR_HEAD);
     constexpr uint32_t query=SKV4_CB_ATTENTION_QUERY_ROW, supplied=SKV4_CB_SCORE_TILES;
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_AOV_Q_B",0);
@@ -349,8 +372,8 @@ void kernel_main() {
     noc.async_write_zeros(qrows,32*2*D,{.offset_bytes=0});
     noc.write_zeros_l1_barrier();
 #if SKV4_CODEGEN_PACKETS_READY
-    const uint32_t query_slot=get_arg_val<uint32_t>(RR_QUERY_SLOT);
-    const uint32_t packet_slot=get_arg_val<uint32_t>(RR_PACKET_SLOT);
+    const uint32_t query_slot=SKV4_RARG(RR_QUERY_SLOT);
+    const uint32_t packet_slot=SKV4_RARG(RR_PACKET_SLOT);
 #else
     const uint32_t query_slot=slot,packet_slot=slot;
 #endif
@@ -368,7 +391,7 @@ void kernel_main() {
 #else
 #if SKV4_GROWING_WINDOW
     constexpr auto ea=TensorAccessorArgs<ma.next_compile_time_args_offset()>();
-    const auto end=TensorAccessor(ea,get_arg_val<uint32_t>(RR_VISIBLE_END),64);
+    const auto end=TensorAccessor(ea,SKV4_RARG(RR_VISIBLE_END),64);
     noc_async_read(end.get_noc_addr(0),scratch,4);
     noc_async_read_barrier();
     const uint32_t count=SKV4_SINK+*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)-SKV4_LOCAL_BEGIN;
@@ -412,7 +435,12 @@ void kernel_main() {
 #if SKV4_PROFILE
     DeviceTimestampedData("SKV_AOV_READY_B",0);
 #endif
-#if !SKV4_CODEGEN_PACKETS_READY
+#if SKV4_CODEGEN_ATTN_WAVES
+    // A later packet can finish before this one. Never count heads on the
+    // same signal when a consumer handles multiple waves.
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        get_semaphore(SKV4_SEM_PACKET_BASE+wave)),1);
+#elif !SKV4_CODEGEN_PACKETS_READY
     auto ready=reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SKV4_SEM_ATTENTION_IDS_READY));
     noc_semaphore_wait(ready,1);
     noc_semaphore_set(ready,0);
@@ -438,6 +466,9 @@ void kernel_main() {
     cb_wait_front(ACK,1);
     cb_pop_front(ACK,1);
     cb_push_back(RETRIEVED,128);
+#if SKV4_CODEGEN_ATTN_WAVES
+    }
+#endif
 }
 """
 
@@ -445,16 +476,25 @@ WRITER = r"""
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 void kernel_main() {
+#if SKV4_CODEGEN_ATTN_WAVES
+    for(uint32_t wave=0;wave<SKV4_CODEGEN_ATTN_WAVES;++wave) {
+#endif
     constexpr auto va=TensorAccessorArgs<WC_ACCESSORS>();
     constexpr auto oa=TensorAccessorArgs<va.next_compile_time_args_offset()>();
-    const auto values=TensorAccessor(va,get_arg_val<uint32_t>(WR_VALUES),2*D);
-    const auto out=TensorAccessor(oa,get_arg_val<uint32_t>(WR_OUTPUT),2*D);
-    const uint32_t slot=get_arg_val<uint32_t>(WR_SLOT),head=get_arg_val<uint32_t>(WR_HEAD);
+    const auto values=TensorAccessor(va,SKV4_WARG(WR_VALUES),2*D);
+    const auto out=TensorAccessor(oa,SKV4_WARG(WR_OUTPUT),2*D);
+    const uint32_t slot=SKV4_WARG(WR_SLOT),head=SKV4_WARG(WR_HEAD);
     constexpr uint32_t N=get_compile_time_arg_val(WC_CONTEXT);
     constexpr uint32_t v=SKV4_CB_SPARSE_KV_RECORDS;
+#if SKV4_CODEGEN_ATTN_WAVES
+    if(!wave) {
+#endif
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         SKV4_CB_ATTENTION_SCALE, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW, 1>();
     generate_bcast_col_scalar(CircularBuffer(SKV4_CB_ATTENTION_COLUMN_IDENTITY),0x3f803f80u);
+#if SKV4_CODEGEN_ATTN_WAVES
+    }
+#endif
 #if SKV4_DEFAULT_WINDOW
     dense_chunk<v>(values,slot*N);
     dense_chunk<v>(values,slot*N+N-256);
@@ -467,7 +507,7 @@ void kernel_main() {
     dense_chunks<v,false>(values,slot,N,count);
 #endif
 #if SKV4_CODEGEN_PACKETS_READY
-    const uint32_t base=get_arg_val<uint32_t>(WR_BLOCK)*32*4;
+    const uint32_t base=SKV4_WARG(WR_BLOCK)*32*4;
 #else
     constexpr uint32_t base=0;
 #endif
@@ -502,6 +542,9 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     cb_pop_front(output,SKV4_TILES);
+#if SKV4_CODEGEN_ATTN_WAVES
+    }
+#endif
 }
 """
 
@@ -517,7 +560,17 @@ def default_window(zones, growing):
     return not growing and (zones.sink, zones.local, zones.padding) == (128, 256, 0)
 
 
-def sources(dim, zones, *, growing=False, profile=False, live_mask=15, packets_ready=False):
+def sources(
+    dim,
+    zones,
+    *,
+    growing=False,
+    profile=False,
+    live_mask=15,
+    packets_ready=False,
+    waves=0,
+    signals="",
+):
     rc, rr = (RC_GROW, RR_GROW) if growing else (RC, RR)
     from seoulkv4._spec import dense_pages
 
@@ -527,6 +580,8 @@ def sources(dim, zones, *, growing=False, profile=False, live_mask=15, packets_r
         wr = wr.then(OUTPUT_BLOCK)
     defs = (
         kernel_layout(dim)
+        + signals
+        + f"#define SKV4_CODEGEN_ATTN_WAVES {waves}\n"
         + f"#define SKV4_CODEGEN_PACKETS_READY {int(packets_ready)}\n"
         + f"#define SKV4_CODEGEN_LIVE_MASK {live_mask}\n"
         + f"#define SKV4_WIDE_ACCUMULATION {int(wide_accumulation(zones))}\n"
@@ -547,7 +602,17 @@ def sources(dim, zones, *, growing=False, profile=False, live_mask=15, packets_r
 
 
 def descriptors(
-    tt, program, points, targets, old_roots, dense_k, zones, visible_end, profile, *, live_mask=15
+    tt,
+    program,
+    points,
+    targets,
+    old_roots,
+    dense_k,
+    zones,
+    visible_end,
+    profile,
+    *,
+    live_mask=15,
 ):
     """Use only the split builder's output handles and common SDPA formats."""
     from seoulkv4._spec import dense_pages

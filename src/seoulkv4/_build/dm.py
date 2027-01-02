@@ -54,6 +54,26 @@ def _source(body, preamble, names, page_sizes, scalars, fields):
     """Cache only the static ABI and source. Addresses and scalar values stay live."""
     rt = layout(*names, *fields)
     ct = CompileABI(layout(*scalars), names)
+    declarations, handles = tensor_fragments(names, page_sizes)
+    source = (
+        DATAFLOW_HEADER
+        + preamble
+        + declarations
+        + "\nvoid kernel_main() {\n"
+        + handles
+        + "\n"
+        + body
+        + "\n}\n"
+    )
+    defines = ct.cpp_defines("BUILD_CT") + rt.cpp_defines("BUILD_RT")
+    sources = tuple(
+        defines + f"#define BUILD_SCRATCH {int(cb)}\n" + source for cb in BuildCB
+    )
+    return rt, ct, sources
+
+
+def tensor_fragments(names, page_sizes):
+    """Declare accessors in the caller's scope, then bind the job's addresses."""
     accessors = []
     previous = None
     for name in names:
@@ -70,8 +90,10 @@ def _source(body, preamble, names, page_sizes, scalars, fields):
         f"[[maybe_unused]] const auto {n} = TensorAccessor({n}_args, LEAF_ARG(BUILD_RT_{n.upper()}), {size});"
         for n, size in zip(names, page_sizes, strict=True)
     )
-    source = (
-        r"""
+    return "\n".join(accessors), handles
+
+
+DATAFLOW_HEADER = r"""
 #include "api/dataflow/dataflow_api.h"
 union FloatWord { uint32_t u; float f; };
 inline float from_bf16(uint16_t x) { FloatWord v; v.u=uint32_t(x)<<16; return v.f; }
@@ -99,19 +121,6 @@ inline float invnorm(float sum, float epsilon=1e-9f) {
     return y;
 }
 """
-        + preamble
-        + "\n".join(accessors)
-        + "\nvoid kernel_main() {\n"
-        + handles
-        + "\n"
-        + body
-        + "\n}\n"
-    )
-    defines = ct.cpp_defines("BUILD_CT") + rt.cpp_defines("BUILD_RT")
-    sources = tuple(
-        defines + f"#define BUILD_SCRATCH {int(cb)}\n" + source for cb in BuildCB
-    )
-    return rt, ct, sources
 
 
 @lru_cache(maxsize=256)

@@ -88,7 +88,18 @@ def groups(stages):
 
 
 def build(
-    tt, device, spec, static, stages, pool, scores, *, inherited=None, selection=None
+    tt,
+    device,
+    spec,
+    static,
+    stages,
+    pool,
+    scores,
+    *,
+    inherited=None,
+    selection=None,
+    flow=dataflow_program,
+    schedule=None,
 ):
     dim = spec.head_dim
     bits = scores.bits
@@ -96,7 +107,8 @@ def build(
     key = "stage15" if bits == 2 else "matrix"
     queries = [stage["query_prepare"][key] for stage in stages]
     grid = device.compute_with_storage_grid_size()
-    workers = min(110, grid.x * grid.y) // len(tasks)
+    twin = schedule is not None
+    workers = (schedule.score if twin else min(110, grid.x * grid.y)) // len(tasks)
     fold = min(q_rows, 16) // TILE_ROWS
     if workers == 0:
         raise ValueError("a score group needs at least one available worker")
@@ -150,11 +162,13 @@ def build(
         for lane in range(workers)
     ]
     slots = ScoreCB if selection is None else fusion.FusedCB
-    preamble, body, compute = sources(dim=dim, bits=bits, cb=slots, q_rows=q_rows)
+    preamble, body, compute = sources(
+        dim=dim, bits=bits, cb=slots, q_rows=q_rows, twin=twin
+    )
     # A partial face needs a temporary scatter buffer. Full faces
     # arrive one 64-byte token row at a time directly in the input CB.
     scratch = 192
-    if bits == 8:
+    if bits == 8 or twin:
         scratch = 320 + (ROWS * q_rows * 64 if q_rows < 16 else 0)
     scalars = dict(
         pages=pool.pages,
@@ -168,7 +182,19 @@ def build(
     extra = []
     if selection is not None:
         columns = (pool.pages + workers - 1) // workers
-        peers = fusion.bind(tt, device, jobs, q_rows, workers, selection)
+        if twin:
+            columns = schedule.columns
+        peers = fusion.bind(
+            tt,
+            device,
+            jobs,
+            q_rows,
+            workers,
+            selection,
+            signals=fusion.ResumeSignal if twin and bits == 8 else fusion.Signal,
+        )
+        if twin and bits == 8:
+            peers += fusion.bind_packets(tt, device, jobs, schedule)
         preamble, body, compute = fusion.sources(
             preamble=preamble,
             body=body,
@@ -177,6 +203,7 @@ def build(
             columns=columns,
             peers=peers,
             export=scores.rows is not None,
+            resume=twin and bits == 4,
         )
         inputs.update(selection.tensors)
         pages.update(selection.pages)
@@ -186,7 +213,7 @@ def build(
             (slots.ACK, tt.uint8, scratch, 1),
         ]
         scratch = selection.scratch
-    io, pair = dataflow_program(
+    io, pair = flow(
         tt,
         device,
         body,
@@ -247,7 +274,15 @@ def build(
         cb(slots.DECODED_KEYS, tt.bfloat16, 2048, dim // 32),
         cb(slots.HEAD_SCORE_ROWS, tt.bfloat16, 64 * q_rows, columns, (q_rows, 32)),
     ]
-    if bits == 2:
+    if twin:
+        # Both RISCs consume the final K512 page, but only BRISC consumed
+        # the variable-length middle list. Give them a fresh common origin.
+        cbs.append(cb(slots.FINAL_RUN, tt.uint32, 4096))
+        cbs.append(cb(slots.PACKED_PREFIX, tt.uint32, dim * 16, 4))
+        cbs.append(
+            cb(slots.PACKED_CANDIDATES, tt.uint32, max(dim * 16, q_rows * 128), 4)
+        )
+    elif bits == 2:
         cbs.append(cb(slots.PACKED_PREFIX, tt.uint32, dim * 8, 2, (32, 16)))
     else:
         # The preliminary FP32 scores and the low plane occupy consecutive

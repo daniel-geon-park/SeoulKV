@@ -1,5 +1,6 @@
 """Explicit Fine source generation for packed input, live selection and diagnostics."""
 
+from seoulkv4._kernels.codegen.stage1_loop import ENTRY
 from seoulkv4._spec import FINE_BLOCK_ROWS, kernel_layout
 from seoulkv4._kernels.codegen.dense_masks import ENUMERATE
 from seoulkv4._kernels.common.mask_handoff import DIRECTORY_DEFINES
@@ -129,7 +130,9 @@ uint32_t skv_sum_FNR_Q_FIRST_FENCE, skv_end_FNR_Q_FIRST_FENCE; bool skv_valid_FN
 #endif
 #endif
 #endif
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_CODEGEN_SHARED_UPPER
 #if SKV4_CODEGEN_SELECT
@@ -1669,7 +1672,9 @@ inline void fine_fuse_positions1(uint32_t base) {
 }
 #endif
 #endif
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_PROFILE_WAIT_CLOCKS
 #ifdef TRISC_MATH
@@ -1682,6 +1687,13 @@ void kernel_main() {
     constexpr uint32_t N=get_compile_time_arg_val(SKV4_ARG_CT_N), PHASE=get_compile_time_arg_val(SKV4_ARG_CT_PHASE);
 #if SKV4_PROFILE_PACKED_CLOCKS
     uint32_t tp_FP_C_STARTUP=skv_tick();
+#endif
+#if SKV4_CODEGEN_WAVES >= 2
+    if(skv4_job.wave) {
+        reconfig_full_operand(SKV4_CB_PACKED_KEY_PLANES,SKV4_CB_QUERY);
+        pack_reconfig_data_format(SKV4_CB_DECODED_KEYS);
+        pack_init(SKV4_CB_DECODED_KEYS);
+    } else
 #endif
     compute_kernel_hw_startup(SKV4_CB_PACKED_KEY_PLANES,SKV4_CB_QUERY,SKV4_CB_DECODED_KEYS);
 #if SKV4_CODEGEN_DIRECT_ROWS
@@ -2064,7 +2076,9 @@ uint32_t skv_sum_FP_W_SCORE_WAIT;
 uint32_t skv_sum_FP_W_SCORE_STORE;
 #endif
 #endif
-void kernel_main() {
+"""
+            + ENTRY
+            + r"""
 #if SKV4_PROFILE_PACKED_CLOCKS
 #if SKV4_CODEGEN_SELECT
 #if SKV4_CODEGEN_SHARED_UPPER

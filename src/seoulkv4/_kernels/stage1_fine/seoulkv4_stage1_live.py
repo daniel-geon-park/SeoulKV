@@ -119,12 +119,24 @@ def _read_handoff(tt, cells, coarse_states, fine_states, args):
     return coarse_tags, selected, pools, counts, padded
 
 
-def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
+def prepare(
+    tt,
+    device,
+    q,
+    args,
+    *,
+    index,
+    static_buffers,
+    wave=0,
+    raw=None,
+    destinations=None,
+    initialize=True,
+):
     """Build both Stage-I programs before observing any runtime survivor count."""
     if (args.n_conc, args.seq_len) != (1, 1):
         raise ValueError("live Stage I requires batch and sequence length one")
     layout = HeadLayout(args.n_heads, args.n_kv_heads)
-    tasks = layout.waves[wave]
+    tasks = (layout.waves if destinations is None else layout.resident_waves)[wave]
     slots = len(tasks)
     attention_zones = index._zones
     if getattr(args, "visible_length", None) is not None:
@@ -150,6 +162,7 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
         layout=layout,
         wave=wave,
         raw=raw,
+        destinations=destinations,
         profile=os.environ.get("SKV4_QUERY_PREPARE_PROFILE", "0") == "1",
         core_points=query_points,
         writers=writers,
@@ -209,9 +222,10 @@ def prepare(tt, device, q, args, *, index, static_buffers, wave=0, raw=None):
 
     # Initialize the programs without reconstructing a host candidate pool.
     # Fine itself was already built without observing these runtime counts.
-    run_coarse()
-    fine["run"]()
-    tt.synchronize_device(device)
+    if initialize:
+        run_coarse()
+        fine["run"]()
+        tt.synchronize_device(device)
 
     def run():
         run_coarse()

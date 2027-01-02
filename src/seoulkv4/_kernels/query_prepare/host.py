@@ -102,10 +102,12 @@ def build(
     layout=None,
     wave=0,
     raw=None,
+    destinations=None,
 ):
     if layout is None:
         layout = HeadLayout(len(lambdas) * TILE_ROWS, len(lambdas))
-    tasks = layout.waves[wave]
+    logical = layout.waves[wave]
+    tasks = logical if destinations is None else layout.resident_waves[wave]
     slots = len(tasks)
     if len(lambdas) != layout.n_kv_heads or (
         scales is not None and tuple(scales.shape) != (layout.n_kv_heads, head_dim)
@@ -141,7 +143,9 @@ def build(
         raw = allocate(raw_shape, dram=True)
     elif tuple(raw.shape) != raw_shape:
         raise ValueError("raw Q page count or stride changed")
-    status = allocate_status(tt, device, slots)
+    # The resident worker assignment can differ from the packed matrix
+    # order. Issue disjoint row writes directly to the final logical pages.
+    outputs = {} if destinations is None else destinations
     scale = (
         static_scale
         if static_scale is not None
@@ -168,12 +172,22 @@ def build(
     # four rows and adjacent same-KV producers write disjoint slices.
     fold = min(layout.blocks, 16 // TILE_ROWS)
     if slots % fold or any(
-        job.kv != tasks[i // fold * fold].kv for i, job in enumerate(tasks)
+        job.kv != logical[i // fold * fold].kv for i, job in enumerate(logical)
     ):
         raise ValueError("score query faces must be full and KV-local")
-    stage15 = allocate((1, slots // fold, 32, 256), tiled=True)
-    matrix = allocate((1, slots // fold, 64, 256), tiled=True)
-    compact = allocate((1, 1, slots * TILE_ROWS, head_dim))
+
+    def destination(batch):
+        if batch not in outputs:
+            outputs[batch] = dict(
+                status=allocate_status(tt, device, slots),
+                stage15=allocate((1, slots // fold, 32, 256), tiled=True),
+                matrix=allocate((1, slots // fold, 64, 256), tiled=True),
+                compact=allocate((1, 1, slots * TILE_ROWS, head_dim)),
+            )
+        return outputs[batch]
+
+    own = destination(wave)
+    touched = {wave}
     grid = device.compute_with_storage_grid_size()
     writer_count = slots * writers
     scratch_bytes = 5 * abi.packet_bytes(writers) + 64
@@ -238,15 +252,18 @@ def build(
         )
     ]
     for group, (x, y) in enumerate(owners):
+        batch, row = divmod(tasks[group].first // layout.page_rows, slots)
+        target = destination(batch)
+        touched.add(batch)
         tensors = dict(
             coarse=coarse[group],
             fine=fine[group],
             norm=norm[group],
-            stage15=stage15,
-            matrix=matrix,
-            compact=compact,
+            stage15=target["stage15"],
+            matrix=target["matrix"],
+            compact=target["compact"],
         )
-        input_tensors = dict(raw_query=raw, scales=scale, status=status)
+        input_tensors = dict(raw_query=raw, scales=scale, status=target["status"])
         peers = [
             coord
             for point in groups[group][1:]
@@ -276,7 +293,7 @@ def build(
                 abi.READER_CT,
                 input_tensors,
                 dict(
-                    group=group,
+                    group=row,
                     page=tasks[group].first // layout.page_rows,
                     kv=tasks[group].kv,
                 ),
@@ -299,7 +316,7 @@ def build(
                 abi.WRITER_RT,
                 abi.WRITER_CT,
                 tensors,
-                dict(group=group, peers=peers, worker=0, **owner_fields),
+                dict(group=row, peers=peers, worker=0, **owner_fields),
                 dict(consumer_ready_semaphore=consumer_ready_semaphore),
                 tt.WriterConfigDescriptor(),
             ),
@@ -315,7 +332,7 @@ def build(
                         abi.WRITER_RT,
                         abi.WRITER_CT,
                         tensors,
-                        dict(group=group, peers=peers, worker=worker, **owner_fields),
+                        dict(group=row, peers=peers, worker=worker, **owner_fields),
                         dict(consumer_ready_semaphore=consumer_ready_semaphore),
                         tt.WriterConfigDescriptor(),
                     ),
@@ -367,20 +384,21 @@ def build(
             for sem in abi.QueryPrepareSemaphore
         ],
     )
-    io = [raw, scale, *coarse, *fine, *norm, stage15, matrix, compact, status]
+    io = [raw, scale, *coarse, *fine, *norm]
+    for batch in sorted(touched):
+        io.extend(
+            outputs[batch][key] for key in ("stage15", "matrix", "compact", "status")
+        )
     return dict(
         raw=raw,
         page_rows=layout.page_rows,
         fold=fold,
         tasks=tasks,
-        status=status,
+        **own,
         scales=scale,
         coarse=coarse,
         fine=fine,
         norm=norm,
-        stage15=stage15,
-        matrix=matrix,
-        compact=compact,
         program=program,
         kernel_count=len(kernels),
         core_points=points,
