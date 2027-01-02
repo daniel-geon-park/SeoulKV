@@ -31,25 +31,23 @@ COMPUTE = (
 namespace ckernel::sfpu {
 // Keep signed zeros distinct. Load the pair as opaque UInt32 all the
 // way to Dst. Float expansion would canonicalize the sign before sorting.
-inline sfpi::vUInt ordered(sfpi::vUInt raw) {
-    sfpi::vUInt key=sfpi::shft(raw,14) & 0x1fffc000u;
-    v_if ((raw&32768u)!=0) {
-        key=sfpi::vUInt(0x3fffc000u)-key;
-    } v_else {
-        key+=0x40000000u;
-    } v_endif;
-    return key;
+// Arithmetic shift broadcasts the sign bit. The shift and XOR
+// turn negative BF16 into -(magnitude+1), including negative zero.
+inline sfpi::vUInt ordered(sfpi::vUInt high) {
+    const sfpi::vInt sign=sfpi::as<sfpi::vInt>(high)>>31;
+    const sfpi::vUInt mag=sfpi::shft(high,-16)&0x7fffu;
+    return sfpi::shft(mag^sign,14);
 }
 inline void local_key(uint32_t dst,uint32_t top) {
     // One vector addresses even or odd pair indices from four face rows.
     // The next vector starts two scores later, then advances to the next 128.
     const sfpi::vUInt lane=sfpi::as<sfpi::vUInt>(sfpi::vConstTileId);
-    sfpi::vUInt tail=sfpi::vUInt(top)-sfpi::shft(lane,1);
+    sfpi::vUInt tail=sfpi::vUInt(top+0x40000000u)-sfpi::shft(lane,1);
     #pragma GCC unroll 4
     for(uint32_t i=0;i<SKV4_CODEGEN_RUN/64;++i) {
         const sfpi::vUInt pair=sfpi::dst_reg[128+i].mode<sfpi::DataLayout::U32>();
-        sfpi::dst_reg[dst+2*i].mode<sfpi::DataLayout::U32>()=ordered(pair)+tail;
-        sfpi::dst_reg[dst+2*i+1].mode<sfpi::DataLayout::U32>()=ordered(sfpi::shft(pair,-16))+tail-1u;
+        sfpi::dst_reg[dst+2*i].mode<sfpi::DataLayout::U32>()=ordered(sfpi::shft(pair,16))+tail;
+        sfpi::dst_reg[dst+2*i+1].mode<sfpi::DataLayout::U32>()=ordered(pair)+tail-1u;
         tail-=i%2 ? 126u : 2u;
     }
 }
